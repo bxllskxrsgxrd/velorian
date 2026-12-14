@@ -1,0 +1,310 @@
+[
+  {
+    "method": "GET",
+    "path": "/api/auth/me",
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "x-request-id": "read-baseline"
+    },
+    "body": {
+      "error": {
+        "code": "AUTH_REQUIRED",
+        "message": "Необходимо войти в аккаунт",
+        "request_id": "read-baseline"
+      }
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/conversations",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "x-request-id": "read-baseline"
+    },
+    "body": {
+      "conversation": {
+        "id": "<conversation>",
+        "title": "Этап 1",
+        "createdAt": "<timestamp>",
+        "updatedAt": "<timestamp>",
+        "deletedAt": null
+      }
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/api/conversations/{conversation_id}/stream",
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-ndjson",
+      "x-request-id": "chat-baseline",
+      "cache-control": "no-cache",
+      "x-accel-buffering": "no"
+    },
+    "body": [
+      {
+        "type": "meta",
+        "conversationId": "<conversation>",
+        "conversationTitle": "Этап 1",
+        "userMessage": {
+          "id": "<user-message>",
+          "role": "user",
+          "content": "Поздоровайся",
+          "status": "done",
+          "searchMode": "none",
+          "modelId": "gpt-oss-120b",
+          "knowledgeSources": [],
+          "error": null,
+          "branchGroupId": "<user-message>",
+          "replyToId": null,
+          "isActive": true,
+          "createdAt": "<timestamp>",
+          "attachments": [],
+          "rating": null,
+          "knowledgeItem": null
+        },
+        "assistantMessageId": "<assistant-message>",
+        "generationRunId": "<run>",
+        "requestId": "chat-baseline"
+      },
+      {
+        "type": "delta",
+        "content": "Привет",
+        "sequence": 1,
+        "generationRunId": "<run>"
+      },
+      {
+        "type": "delta",
+        "content": ", мир!",
+        "sequence": 2,
+        "generationRunId": "<run>"
+      },
+      {
+        "type": "done",
+        "messageId": "<assistant-message>",
+        "message": {
+          "id": "<assistant-message>",
+          "role": "assistant",
+          "content": "Привет, мир!",
+          "status": "done",
+          "searchMode": "none",
+          "modelId": "gpt-oss-120b",
+          "knowledgeSources": [],
+          "error": null,
+          "branchGroupId": null,
+          "replyToId": "<user-message>",
+          "isActive": true,
+          "createdAt": "<timestamp>",
+          "attachments": [],
+          "rating": null,
+          "knowledgeItem": null
+        },
+        "sequence": 2,
+        "generationRunId": "<run>"
+      }
+    ]
+  },
+  {
+    "method": "POST",
+    "path": "/api/conversations/{conversation_id}/stream",
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-ndjson",
+      "x-request-id": "chat-baseline",
+      "cache-control": "no-cache",
+      "x-accel-buffering": "no"
+    },
+    "body": [
+      {
+        "type": "meta",
+        "conversationId": "<conversation>",
+        "conversationTitle": "Этап 1",
+        "userMessage": {
+          "id": "<user-message>",
+          "role": "user",
+          "content": "Поздоровайся",
+          "status": "done",
+          "searchMode": "none",
+          "modelId": "gpt-oss-120b",
+          "knowledgeSources": [],
+          "error": null,
+          "branchGroupId": "<user-message>",
+          "replyToId": null,
+          "isActive": true,
+          "createdAt": "<timestamp>",
+          "attachments": [],
+          "rating": null,
+          "knowledgeItem": null
+        },
+        "assistantMessageId": "<assistant-message>",
+        "generationRunId": "<run>",
+        "requestId": "chat-baseline"
+      },
+      {
+        "type": "done",
+        "messageId": "<assistant-message>",
+        "message": {
+          "id": "<assistant-message>",
+          "role": "assistant",
+          "content": "Привет, мир!",
+          "status": "done",
+          "searchMode": "none",
+          "modelId": "gpt-oss-120b",
+          "knowledgeSources": [],
+          "error": null,
+          "branchGroupId": null,
+          "replyToId": "<user-message>",
+          "isActive": true,
+          "createdAt": "<timestamp>",
+          "attachments": [],
+          "rating": null,
+          "knowledgeItem": null
+        }
+      }
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/api/conversations/{conversation_id}",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "x-request-id": "read-baseline"
+    },
+    "body": {
+      "conversation": {
+        "id": "<conversation>",
+        "title": "Этап 1",
+        "createdAt": "<timestamp>",
+        "updatedAt": "<timestamp>",
+        "deletedAt": null,
+        "messages": [
+          {
+            "id": "<user-message>",
+            "role": "user",
+            "content": "Поздоровайся",
+            "status": "done",
+            "searchMode": "none",
+            "modelId": "gpt-oss-120b",
+            "knowledgeSources": [],
+            "error": null,
+            "branchGroupId": "<user-message>",
+            "replyToId": null,
+            "isActive": true,
+            "createdAt": "<timestamp>",
+            "attachments": [],
+            "rating": null,
+            "knowledgeItem": null
+          },
+          {
+            "id": "<assistant-message>",
+            "role": "assistant",
+            "content": "Привет, мир!",
+            "status": "done",
+            "searchMode": "none",
+            "modelId": "gpt-oss-120b",
+            "knowledgeSources": [],
+            "error": null,
+            "branchGroupId": null,
+            "replyToId": "<user-message>",
+            "isActive": true,
+            "createdAt": "<timestamp>",
+            "attachments": [],
+            "rating": null,
+            "knowledgeItem": null
+          }
+        ]
+      }
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/conversations/{conversation_id}/generation",
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "x-request-id": "read-baseline"
+    },
+    "body": {
+      "generation": {
+        "runId": "<run>",
+        "conversationId": "<conversation>",
+        "branchAnchorMessageId": "<user-message>",
+        "assistantMessageId": "<assistant-message>",
+        "status": "completed",
+        "content": "Привет, мир!",
+        "sequence": 0,
+        "errorCode": null,
+        "requestId": "chat-baseline",
+        "message": {
+          "id": "<assistant-message>",
+          "role": "assistant",
+          "content": "Привет, мир!",
+          "status": "done",
+          "searchMode": "none",
+          "modelId": "gpt-oss-120b",
+          "knowledgeSources": [],
+          "error": null,
+          "branchGroupId": null,
+          "replyToId": "<user-message>",
+          "isActive": true,
+          "createdAt": "<timestamp>",
+          "attachments": [],
+          "rating": null,
+          "knowledgeItem": null
+        }
+      }
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/generation-runs/{run_id}/stream?conversation_id={conversation_id}&assistant_message_id={assistant_message_id}",
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-ndjson",
+      "x-request-id": "read-baseline",
+      "cache-control": "no-cache",
+      "x-accel-buffering": "no"
+    },
+    "body": [
+      {
+        "type": "snapshot",
+        "generationRunId": "<run>",
+        "assistantMessageId": "<assistant-message>",
+        "sequence": 0,
+        "status": "completed",
+        "content": "Привет, мир!",
+        "errorCode": null,
+        "requestId": "chat-baseline",
+        "message": {
+          "id": "<assistant-message>",
+          "role": "assistant",
+          "content": "Привет, мир!",
+          "status": "done",
+          "searchMode": "none",
+          "modelId": "gpt-oss-120b",
+          "knowledgeSources": [],
+          "error": null,
+          "branchGroupId": null,
+          "replyToId": "<user-message>",
+          "isActive": true,
+          "createdAt": "<timestamp>",
+          "attachments": [],
+          "rating": null,
+          "knowledgeItem": null
+        }
+      }
+    ]
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/conversations/{conversation_id}",
+    "status": 204,
+    "headers": {
+      "x-request-id": "read-baseline"
+    },
+    "body": null
+  }
+]
