@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.providers import chat_providers
 from app.admin.admin_users import router as admin_users_router
+from app.admin.analytics import router as admin_analytics_router
 from app.knowledge.approaches import router as approaches_router
 from app.auth.auth import get_current_user
 from app.auth.auth_routes import router as auth_router
@@ -133,6 +134,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.include_router(admin_users_router)
+app.include_router(admin_analytics_router)
 app.include_router(profile_router)
 app.include_router(ratings_router)
 app.include_router(knowledge_router)

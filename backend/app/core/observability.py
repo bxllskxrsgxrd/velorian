@@ -292,16 +292,19 @@ def _known_sum(value: object, request_count: int) -> object:
 	return value if value is not None else (0 if request_count == 0 else None)
 
 
-def aggregate_ai_usage(
-	db: Session,
-	*,
-	user_id: str,
-	start: datetime | None = None,
-) -> dict[str, object]:
-	filters = [AIUsageEvent.user_id == user_id]
+def _usage_filters(user_id=None, start=None, provider=None, model=None, purpose=None, status=None):
+	filters = []
+	for column, value in ((AIUsageEvent.user_id, user_id), (AIUsageEvent.provider, provider),
+		(AIUsageEvent.model, model), (AIUsageEvent.purpose, purpose), (AIUsageEvent.status, status)):
+		if value is not None:
+			filters.append(column == value)
 	if start is not None:
 		filters.append(AIUsageEvent.created_at >= start)
-	row = db.execute(select(
+	return filters
+
+
+def _usage_columns():
+	return (
 		func.count(AIUsageEvent.id),
 		func.sum(case((AIUsageEvent.status == "success", 1), else_=0)),
 		func.sum(case((AIUsageEvent.status == "error", 1), else_=0)),
@@ -313,9 +316,12 @@ def aggregate_ai_usage(
 		func.sum(AIUsageEvent.estimated_cost_usd),
 		func.sum(case((AIUsageEvent.estimated_cost_usd.is_(None), 1), else_=0)),
 		func.sum(case((AIUsageEvent.total_tokens.is_(None), 1), else_=0)),
-	).where(*filters)).one()
+	)
+
+
+def _usage_totals(row):
 	request_count = int(row[0] or 0)
-	totals = {
+	return {
 		"request_count": request_count,
 		"success_count": int(row[1] or 0),
 		"error_count": int(row[2] or 0),
@@ -328,6 +334,23 @@ def aggregate_ai_usage(
 		"unknown_cost_count": int(row[9] or 0),
 		"unknown_token_count": int(row[10] or 0),
 	}
+
+
+def aggregate_ai_usage(
+	db: Session,
+	*,
+	user_id: str | None,
+	start: datetime | None = None,
+	provider: str | None = None,
+	model: str | None = None,
+	purpose: str | None = None,
+	status: str | None = None,
+) -> dict[str, object]:
+	filters = _usage_filters(user_id=user_id, provider=provider, model=model, purpose=purpose, status=status)
+	if start is not None:
+		filters.append(AIUsageEvent.created_at >= start)
+	row = db.execute(select(*_usage_columns()).where(*filters)).one()
+	totals = _usage_totals(row)
 
 	def grouped(*columns) -> list[dict[str, object]]:
 		rows = db.execute(select(
@@ -358,23 +381,18 @@ def aggregate_ai_usage(
 def paginate_ai_usage_events(
 	db: Session,
 	*,
-	user_id: str,
+	user_id: str | None,
 	page: int,
 	page_size: int,
 	start: datetime | None = None,
+	provider: str | None = None,
 	model: str | None = None,
 	purpose: str | None = None,
 	status: str | None = None,
 ) -> tuple[list[AIUsageEvent], int]:
-	filters = [AIUsageEvent.user_id == user_id]
+	filters = _usage_filters(user_id=user_id, provider=provider, model=model, purpose=purpose, status=status)
 	if start is not None:
 		filters.append(AIUsageEvent.created_at >= start)
-	if model:
-		filters.append(AIUsageEvent.model == model)
-	if purpose:
-		filters.append(AIUsageEvent.purpose == purpose)
-	if status:
-		filters.append(AIUsageEvent.status == status)
 	total = int(db.scalar(select(func.count(AIUsageEvent.id)).where(*filters)) or 0)
 	events = list(db.scalars(
 		select(AIUsageEvent)
@@ -389,13 +407,13 @@ def paginate_ai_usage_events(
 def paginate_activity_events(
 	db: Session,
 	*,
-	user_id: str,
+	user_id: str | None,
 	page: int,
 	page_size: int,
 	start: datetime | None = None,
 	event_type: str | None = None,
 ) -> tuple[list[ActivityEvent], int]:
-	filters = [ActivityEvent.user_id == user_id]
+	filters = [] if user_id is None else [ActivityEvent.user_id == user_id]
 	if start is not None:
 		filters.append(ActivityEvent.created_at >= start)
 	if event_type:
@@ -465,3 +483,14 @@ def technical_events_by_correlation_id(
 			if isinstance(payload, dict) and payload.get("correlation_id") == correlation_id:
 				result.append(payload)
 	return result
+
+
+def paginate_ai_usage_users(db: Session, *, page: int, page_size: int, **filters):
+	groups = select(AIUsageEvent.user_id.label("user_id"), *_usage_columns()).where(
+		*_usage_filters(**filters)
+	).group_by(AIUsageEvent.user_id).subquery()
+	total = int(db.scalar(select(func.count()).select_from(groups)) or 0)
+	rows = db.execute(select(groups).order_by(
+		groups.c[1].desc(), groups.c.user_id.asc().nulls_last()
+	).offset((page - 1) * page_size).limit(page_size)).all()
+	return [(row[0], _usage_totals(row[1:])) for row in rows], total

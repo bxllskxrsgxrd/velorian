@@ -80,23 +80,30 @@ def get_profile_usage(
 ):
 	start = _period_start(period)
 	usage = aggregate_ai_usage(db, user_id=user.id, start=start)
-	totals = usage["totals"]
+	return _usage_payload(usage, period, start)
+
+
+def _usage_totals_payload(totals):
+	return {
+		"requestCount": totals["request_count"],
+		"successCount": totals["success_count"],
+		"errorCount": totals["error_count"],
+		"cancelledCount": totals["cancelled_count"],
+		"inputTokens": totals["input_tokens"],
+		"outputTokens": totals["output_tokens"],
+		"cachedTokens": totals["cached_tokens"],
+		"totalTokens": totals["total_tokens"],
+		"knownCostUsd": _cost_payload(totals["estimated_cost_usd"]),
+		"unknownCostCount": totals["unknown_cost_count"],
+		"unknownTokenCount": totals["unknown_token_count"],
+	}
+
+
+def _usage_payload(usage, period, start):
 	return {
 		"period": period,
 		"from": start.isoformat() if start is not None else None,
-		"totals": {
-			"requestCount": totals["request_count"],
-			"successCount": totals["success_count"],
-			"errorCount": totals["error_count"],
-			"cancelledCount": totals["cancelled_count"],
-			"inputTokens": totals["input_tokens"],
-			"outputTokens": totals["output_tokens"],
-			"cachedTokens": totals["cached_tokens"],
-			"totalTokens": totals["total_tokens"],
-			"knownCostUsd": _cost_payload(totals["estimated_cost_usd"]),
-			"unknownCostCount": totals["unknown_cost_count"],
-			"unknownTokenCount": totals["unknown_token_count"],
-		},
+		"totals": _usage_totals_payload(usage["totals"]),
 		"models": [{
 			"provider": item["keys"][0],
 			"model": item["keys"][1],

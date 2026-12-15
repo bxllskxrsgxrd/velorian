@@ -11,7 +11,11 @@ BASELINE = Path(__file__).resolve().parents[2] / "docs/backend-architecture/stag
 
 
 def test_openapi_matches_stage_1():
-	assert app.openapi() == json.loads((BASELINE / "openapi.json").read_text(encoding="utf-8"))
+	baseline = json.loads((BASELINE / "openapi.json").read_text(encoding="utf-8"))
+	current = app.openapi()
+	additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity"}
+	assert set(current["paths"]) == set(baseline["paths"]) | additions
+	assert {**current, "paths": {path: value for path, value in current["paths"].items() if path not in additions}} == baseline
 
 
 def test_http_examples_match_stage_1(client, monkeypatch):
