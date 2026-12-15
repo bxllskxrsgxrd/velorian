@@ -4,14 +4,14 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
-from app import admin_cli
-from app.admin_cli import BootstrapOwnerError, bootstrap_owner
-from app.auth import require_admin, require_owner
-from app.database import SessionLocal
-from app.errors import AppError
-from app.migrations import _add_user_roles
-from app.models import User
-from app.roles import UserRole
+from app.admin import admin_cli
+from app.admin.admin_cli import BootstrapOwnerError, bootstrap_owner
+from app.auth.auth import require_admin, require_owner
+from app.core.database import SessionLocal
+from app.core.errors import AppError
+from app.core.migrations import _add_user_roles
+from app.core.models import User
+from app.auth.roles import UserRole
 
 
 def _legacy_user_engine(tmp_path):

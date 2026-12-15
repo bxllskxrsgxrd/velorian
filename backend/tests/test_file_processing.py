@@ -3,7 +3,7 @@ import io
 
 from PIL import Image
 
-from app.file_processing import extract_text, image_to_data_url
+from app.documents.file_processing import extract_text, image_to_data_url
 
 
 def test_image_is_prepared_as_bounded_jpeg_data_url():

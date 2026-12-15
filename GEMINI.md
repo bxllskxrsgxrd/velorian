@@ -25,11 +25,11 @@ Changes to API payloads, streaming events, authentication, files, or persisted m
 
 Do not assume layers that do not exist.
 
-- Backend auth, conversations, attachments, and chat streaming currently live mainly in `backend/app/main.py`.
-- Knowledge and ratings use `APIRouter` modules in `backend/app/knowledge.py` and `backend/app/ratings.py`.
-- SQLAlchemy models and sessions are in `backend/app/models.py` and `backend/app/database.py`.
-- Schema evolution uses the custom registry in `backend/app/migrations.py`; Alembic is not installed.
-- File storage is abstracted by `backend/app/storage.py` with local and S3 implementations.
+- `backend/app/main.py` composes the application; backend modules are grouped into `core`, `auth`, `admin`, `chat`, `generation`, `providers`, `knowledge`, and `documents` packages.
+- Knowledge and ratings use `APIRouter` modules in `backend/app/knowledge/knowledge.py` and `backend/app/chat/ratings.py`.
+- SQLAlchemy models and sessions are in `backend/app/core/models.py` and `backend/app/core/database.py`.
+- Schema evolution uses the custom registry in `backend/app/core/migrations.py`; Alembic is not installed.
+- File storage is abstracted by `backend/app/documents/storage.py` with local and S3 implementations.
 - Frontend API access is centralized in `frontend/src/api/httpClient.ts` and `frontend/src/api/chatApi.ts`.
 - Frontend state is split across independent domain stores in `frontend/src/stores/`.
 - `ChatPage.tsx` and `KnowledgePage.tsx` remain large orchestration components. Preserve their behavior during targeted changes; extract orchestration only as an intentional, separately verified refactor.
@@ -82,7 +82,7 @@ Guard against stale async results when routes or conversations change. Preserve 
 Before changing persisted data:
 
 1. inspect SQLAlchemy models;
-2. inspect `backend/app/migrations.py` and startup database initialization;
+2. inspect `backend/app/core/migrations.py` and startup database initialization;
 3. inspect API serializers and frontend types;
 4. inspect file-storage cleanup and ownership behavior;
 5. add regression tests.

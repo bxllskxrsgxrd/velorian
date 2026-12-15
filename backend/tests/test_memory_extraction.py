@@ -1,10 +1,12 @@
 import json
 from types import SimpleNamespace
 
-from app import chat_context, chat_providers, generation_worker
-from app.chat_context import CHAT_PROMPT
-from app.database import SessionLocal
-from app.memory import read_user_memory
+from app.chat import chat_context
+from app.providers import chat_providers
+from app.generation import generation_worker
+from app.chat.chat_context import CHAT_PROMPT
+from app.core.database import SessionLocal
+from app.chat.memory import read_user_memory
 
 
 EMPTY_PATCH = {"project": {}, "preferences": {}, "decisions": []}

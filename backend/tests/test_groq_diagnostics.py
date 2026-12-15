@@ -7,7 +7,7 @@ import httpx
 import pytest
 from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
-from app import groq_diagnostics
+from app.providers import groq_diagnostics
 
 
 def _enable_debug(monkeypatch, *, app_env: str = "development") -> None:

@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from app.config import Settings
-from app.storage import LocalFileStorage, S3FileStorage, build_storage_key
+from app.core.config import Settings
+from app.documents.storage import LocalFileStorage, S3FileStorage, build_storage_key
 
 
 def test_local_file_storage_roundtrip_and_safe_keys(tmp_path: Path):

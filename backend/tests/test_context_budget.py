@@ -2,10 +2,11 @@ from dataclasses import replace
 
 import pytest
 
-from app import branch_summaries, chat_context
-from app.database import SessionLocal
-from app.errors import AppError
-from app.models import BranchSummary, Message
+from app.chat import branch_summaries
+from app.chat import chat_context
+from app.core.database import SessionLocal
+from app.core.errors import AppError
+from app.core.models import BranchSummary, Message
 
 
 EMPTY_REGISTRY = '<protected_facts_v1>{"v":1,"entities":[],"identifiers":[],"measurements":[]}</protected_facts_v1>'

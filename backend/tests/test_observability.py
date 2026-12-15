@@ -11,13 +11,17 @@ from groq import RateLimitError
 import pytest
 from sqlalchemy import select
 
-from app import ai_usage, branch_summaries, chat_providers, generation_routes, generation_worker
+from app.providers import ai_usage
+from app.chat import branch_summaries
+from app.providers import chat_providers
+from app.generation import generation_routes
+from app.generation import generation_worker
 import app.main as main_module
-import app.observability as observability
-from app.auth import hash_password
-from app.database import SessionLocal
-from app.models import AIUsageEvent, ActivityEvent, Conversation, Message, User
-from app.observability import (
+import app.core.observability as observability
+from app.auth.auth import hash_password
+from app.core.database import SessionLocal
+from app.core.models import AIUsageEvent, ActivityEvent, Conversation, Message, User
+from app.core.observability import (
 	configure_observability_logging,
 	drain_observability_writes,
 	estimate_ai_cost_usd,

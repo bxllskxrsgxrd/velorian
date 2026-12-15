@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from app import chat_providers
+from app.providers import chat_providers
 from app.main import app
 from test_api import FakeGroq
 

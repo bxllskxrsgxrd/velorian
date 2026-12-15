@@ -4,12 +4,12 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
-from app import admin_users
-from app.auth import hash_password
-from app.database import SessionLocal
+from app.admin import admin_users
+from app.auth.auth import hash_password
+from app.core.database import SessionLocal
 from app.main import app
-from app.models import ActivityEvent, RoleChangeAudit, User
-from app.roles import UserRole
+from app.core.models import ActivityEvent, RoleChangeAudit, User
+from app.auth.roles import UserRole
 
 
 @pytest.fixture(autouse=True)

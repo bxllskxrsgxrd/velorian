@@ -5,9 +5,12 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
-from app import chat_providers, generation_routes, generation_tasks, generation_worker
-from app.database import SessionLocal
-from app.generation_runs import (
+from app.providers import chat_providers
+from app.generation import generation_routes
+from app.generation import generation_tasks
+from app.generation import generation_worker
+from app.core.database import SessionLocal
+from app.generation.generation_runs import (
 	GenerationRunConflict,
 	InvalidGenerationRunTransition,
 	finalize_generation_run,
@@ -17,8 +20,8 @@ from app.generation_runs import (
 	start_generation_run,
 	finish_generation_run,
 )
-from app.models import AIUsageEvent, Conversation, GenerationRun, GenerationRunStatus, Message
-from app.observability import drain_observability_writes
+from app.core.models import AIUsageEvent, Conversation, GenerationRun, GenerationRunStatus, Message
+from app.core.observability import drain_observability_writes
 
 
 def _seed_generation(authenticated_client, *, title: str = "Independent generation") -> dict[str, str]:

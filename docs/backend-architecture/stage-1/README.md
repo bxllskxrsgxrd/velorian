@@ -28,7 +28,7 @@ export PYTHON_DOTENV_DISABLED=1 GEMINI_API_KEY='' FILE_STORAGE_DRIVER=local
 **Два исходных падения**
 
 1. `test_chat_context_builder_limits_history_by_total_context_budget` ожидает увидеть в последнем запросе провайдеру сообщения «CCCC», «Привет, мир!» и «DD». При бюджете 225 токенов итоговый контекст со сводкой занимает 260, и последний HTTP-запрос возвращает `413 CONTEXT_TOO_LARGE`. В записанных вызовах провайдера остаётся более ранняя история. [Тест бюджета контекста](../../../backend/tests/test_api.py)
-2. `test_detailed_diagnostics_are_disabled_outside_development` ожидает пустой журнал в тестовом сценарии с настройкой production. Проверка отсутствия исходного текста исключения проходит. Проверка пустого журнала падает из-за структурированного события `GROQ_API_ERROR` в логгере `velorian.observability`. [Тест диагностики](../../../backend/tests/test_groq_diagnostics.py) · [Запись события](../../../backend/app/groq_diagnostics.py)
+2. `test_detailed_diagnostics_are_disabled_outside_development` ожидает пустой журнал в тестовом сценарии с настройкой production. Проверка отсутствия исходного текста исключения проходит. Проверка пустого журнала падает из-за структурированного события `GROQ_API_ERROR` в логгере `velorian.observability`. [Тест диагностики](../../../backend/tests/test_groq_diagnostics.py) · [Запись события](../../../backend/app/providers/groq_diagnostics.py)
 
 ### HTTP-контракты для переноса маршрутов
 
@@ -44,7 +44,7 @@ export PYTHON_DOTENV_DISABLED=1 GEMINI_API_KEY='' FILE_STORAGE_DRIVER=local
 | `DELETE /conversations/{id}`, `POST /conversations/trash/{id}/restore` | Перемещение в корзину — 204. Восстановление — 200 с `conversation.deletedAt = null`. Для активного диалога восстановление возвращает 409 `CONVERSATION_NOT_DELETED`. |
 | `DELETE /conversations/trash`, `DELETE /conversations/trash/{id}` | Окончательное удаление — 204 с пустым телом. При удалении исходного чата ранее сохранённый файл базы знаний остаётся доступен. |
 
-Ошибки приложения приходят в виде `{"error":{"code":"…","message":"…","request_id":"…"}}`. Поле `details` опционально. Ошибки валидации входа и регистрации могут включать `details.fieldErrors`. В проверенных ответах `X-Request-ID` повторяет идентификатор HTTP-запроса, при его отсутствии middleware создаёт идентификатор. При переносе авторизации и CRUD значимы также проверки владельца и события активности. [Маршруты и сериализация](../../../backend/app/main.py) · [CSRF](../../../backend/app/csrf.py) · [Тесты API](../../../backend/tests/test_api.py) · [Тесты событий](../../../backend/tests/test_observability.py)
+Ошибки приложения приходят в виде `{"error":{"code":"…","message":"…","request_id":"…"}}`. Поле `details` опционально. Ошибки валидации входа и регистрации могут включать `details.fieldErrors`. В проверенных ответах `X-Request-ID` повторяет идентификатор HTTP-запроса, при его отсутствии middleware создаёт идентификатор. При переносе авторизации и CRUD значимы также проверки владельца и события активности. [Маршруты и сериализация](../../../backend/app/main.py) · [CSRF](../../../backend/app/auth/csrf.py) · [Тесты API](../../../backend/tests/test_api.py) · [Тесты событий](../../../backend/tests/test_observability.py)
 
 ### Поток генерации
 
@@ -74,7 +74,7 @@ export PYTHON_DOTENV_DISABLED=1 GEMINI_API_KEY='' FILE_STORAGE_DRIVER=local
 | `stopped` | Терминальное | `cancelled`, сохранён частичный текст. |
 | `interrupted` | Терминальное | `cancelled`. При восстановлении после перезапуска остаётся последний сохранённый текст. |
 
-При финализации чата переход запуска и обновление сообщения фиксируются одной транзакцией. Повтор той же финализации идемпотентен. При конкурирующих исходах сохраняется первый зафиксированный результат, в том числе при Stop после записи успешного ответа. Менеджер задач и подписки рассчитаны на один процесс backend. При старте оставшиеся в БД активные запуски переходят в `interrupted`. [Переходы и восстановление](../../../backend/app/generation_runs.py) · [Тесты переходов](../../../backend/tests/test_generation_runs.py)
+При финализации чата переход запуска и обновление сообщения фиксируются одной транзакцией. Повтор той же финализации идемпотентен. При конкурирующих исходах сохраняется первый зафиксированный результат, в том числе при Stop после записи успешного ответа. Менеджер задач и подписки рассчитаны на один процесс backend. При старте оставшиеся в БД активные запуски переходят в `interrupted`. [Переходы и восстановление](../../../backend/app/generation/generation_runs.py) · [Тесты переходов](../../../backend/tests/test_generation_runs.py)
 
 ### Сравнение на этапе 2
 

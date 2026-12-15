@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.database import engine
+from app.core.database import engine
 
 
 @pytest.fixture(scope="session", autouse=True)

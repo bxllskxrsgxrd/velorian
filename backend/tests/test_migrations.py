@@ -1,6 +1,6 @@
 from sqlalchemy import create_engine, inspect, text
 
-from app.migrations import (
+from app.core.migrations import (
 	_add_user_logins,
 	_add_user_roles,
 	_create_generation_runs,

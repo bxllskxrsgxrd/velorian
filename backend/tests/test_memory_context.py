@@ -3,10 +3,11 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app import chat_branches, chat_context
-from app.database import SessionLocal
-from app.memory import add_memory_decision, upsert_preference_memory, upsert_project_memory
-from app.models import BranchSummary, Message, User
+from app.chat import chat_branches
+from app.chat import chat_context
+from app.core.database import SessionLocal
+from app.chat.memory import add_memory_decision, upsert_preference_memory, upsert_project_memory
+from app.core.models import BranchSummary, Message, User
 
 
 def _context_token_values(log: str) -> dict[str, int]:

@@ -61,7 +61,7 @@ def isolated_services():
             pytest.fail(f"Real integration services unavailable ({type(error).__name__}). No fallback to SQLite or mocks.")
         yield
     finally:
-        from app.database import engine
+        from app.core.database import engine
         engine.dispose()
         if bucket_created:
             for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET):
@@ -80,8 +80,8 @@ def isolated_services():
 def client(isolated_services):
     from fastapi.testclient import TestClient
     from app.main import app
-    from app.database import engine
-    from app.storage import S3FileStorage, get_file_storage
+    from app.core.database import engine
+    from app.documents.storage import S3FileStorage, get_file_storage
     assert engine.dialect.name == "postgresql"
     assert isinstance(get_file_storage(), S3FileStorage)
     with TestClient(app) as test_client:

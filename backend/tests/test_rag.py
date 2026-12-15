@@ -1,4 +1,4 @@
-from app.rag import chunk_text, estimate_tokens
+from app.knowledge.rag import chunk_text, estimate_tokens
 
 
 def test_chunk_text_keeps_overlap_and_content():

@@ -5,9 +5,9 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select
 
-from app.auth import hash_password
-from app.database import SessionLocal
-from app.generation_runs import (
+from app.auth.auth import hash_password
+from app.core.database import SessionLocal
+from app.generation.generation_runs import (
 	GenerationRunConflict,
 	GenerationRunNotFound,
 	GenerationRunScopeError,
@@ -19,7 +19,7 @@ from app.generation_runs import (
 	list_active_generation_runs,
 	start_generation_run,
 )
-from app.models import Conversation, GenerationRun, GenerationRunStatus, Message, User
+from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Message, User
 
 
 @pytest.fixture(autouse=True)

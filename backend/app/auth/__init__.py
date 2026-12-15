@@ -1,0 +1,1 @@
+"""Velorian auth package."""

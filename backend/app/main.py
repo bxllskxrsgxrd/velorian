@@ -15,31 +15,31 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import chat_providers
-from .admin_users import router as admin_users_router
-from .approaches import router as approaches_router
-from .auth import get_current_user
-from .auth_routes import router as auth_router
-from .chat_attachments import router as chat_attachments_router
-from .chat_branches import select_branch_variant
-from .config import settings
-from .conversation_routes import router as conversation_router
-from .conversations import message_payload as _message_payload, permanently_delete_conversation
-from .csrf import verify_csrf
-from .database import SessionLocal, engine, get_db, init_database
-from .errors import AppError
-from .generation_runs import interrupt_orphaned_generation_runs
-from .generation_routes import router as generation_router
-from .generation_tasks import _log_interrupted_generation_runs, generation_task_manager
-from .knowledge import (
+from app.providers import chat_providers
+from app.admin.admin_users import router as admin_users_router
+from app.knowledge.approaches import router as approaches_router
+from app.auth.auth import get_current_user
+from app.auth.auth_routes import router as auth_router
+from app.chat.chat_attachments import router as chat_attachments_router
+from app.chat.chat_branches import select_branch_variant
+from app.core.config import settings
+from app.chat.conversation_routes import router as conversation_router
+from app.chat.conversations import message_payload as _message_payload, permanently_delete_conversation
+from app.auth.csrf import verify_csrf
+from app.core.database import SessionLocal, engine, get_db, init_database
+from app.core.errors import AppError
+from app.generation.generation_runs import interrupt_orphaned_generation_runs
+from app.generation.generation_routes import router as generation_router
+from app.generation.generation_tasks import _log_interrupted_generation_runs, generation_task_manager
+from app.knowledge.knowledge import (
 	purge_expired_knowledge_items,
 	router as knowledge_router,
 )
-from .models import Conversation, Message, User, utc_now
-from .observability import configure_observability_logging, drain_observability_writes, log_technical_event
-from .profile import router as profile_router
-from .ratings import router as ratings_router
-from .storage import get_file_storage
+from app.core.models import Conversation, Message, User, utc_now
+from app.core.observability import configure_observability_logging, drain_observability_writes, log_technical_event
+from app.auth.profile import router as profile_router
+from app.chat.ratings import router as ratings_router
+from app.documents.storage import get_file_storage
 
 
 logger = logging.getLogger("velorian")

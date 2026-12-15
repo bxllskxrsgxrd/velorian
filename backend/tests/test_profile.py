@@ -2,10 +2,10 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 
-from app.auth import COOKIE_NAME, create_session_token, hash_password
-from app.database import SessionLocal
-from app.models import AIUsageEvent, ActivityEvent, Conversation, User, utc_now
-from app.roles import UserRole
+from app.auth.auth import COOKIE_NAME, create_session_token, hash_password
+from app.core.database import SessionLocal
+from app.core.models import AIUsageEvent, ActivityEvent, Conversation, User, utc_now
+from app.auth.roles import UserRole
 
 
 def _create_identity(prefix: str, role: UserRole = UserRole.USER) -> tuple[str, str]:

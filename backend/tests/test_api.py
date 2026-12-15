@@ -8,8 +8,13 @@ import pytest
 from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 
-from app import branch_summaries, chat_branches, chat_context, chat_providers, generation_routes, generation_worker
-from app.rag import estimate_tokens
+from app.chat import branch_summaries
+from app.chat import chat_branches
+from app.chat import chat_context
+from app.providers import chat_providers
+from app.generation import generation_routes
+from app.generation import generation_worker
+from app.knowledge.rag import estimate_tokens
 
 
 def _set_chat_settings(monkeypatch, settings):
@@ -319,8 +324,8 @@ def test_unified_chat_and_knowledge_trash(authenticated_client):
 	deleted_knowledge = authenticated_client.get("/api/knowledge/trash").json()["items"]
 	assert knowledge["id"] in {item["id"] for item in deleted_knowledge}
 	assert next(item for item in deleted_knowledge if item["id"] == knowledge["id"])["rating"] == 4
-	from app.database import SessionLocal
-	from app.knowledge_retrieval import KnowledgeSearchOptions, knowledge_retrieval_service
+	from app.core.database import SessionLocal
+	from app.knowledge.knowledge_retrieval import KnowledgeSearchOptions, knowledge_retrieval_service
 	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
 	with SessionLocal() as db:
 		retrieval = knowledge_retrieval_service.search(
@@ -359,9 +364,9 @@ def test_trash_cleanup_uses_exact_thirty_day_timestamp(authenticated_client):
 	from datetime import timedelta
 
 	import app.main as main_module
-	from app.database import SessionLocal
-	from app.knowledge import purge_expired_knowledge_items
-	from app.models import Conversation, KnowledgeItem, utc_now
+	from app.core.database import SessionLocal
+	from app.knowledge.knowledge import purge_expired_knowledge_items
+	from app.core.models import Conversation, KnowledgeItem, utc_now
 
 	chat_id = authenticated_client.post("/api/conversations", json={"title": "Точный срок"}).json()["conversation"]["id"]
 	knowledge_id = authenticated_client.post(
@@ -413,7 +418,7 @@ def test_permanent_chat_delete_preserves_saved_knowledge_file(authenticated_clie
 
 
 def test_public_config_exposes_canonical_attachment_limits(client):
-	from app.config import settings
+	from app.core.config import settings
 
 	response = client.get("/api/config")
 	assert response.status_code == 200
@@ -431,7 +436,7 @@ def test_public_config_exposes_canonical_attachment_limits(client):
 
 @pytest.mark.parametrize("web_search", [False, True])
 def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch, web_search):
-	from app.config import settings
+	from app.core.config import settings
 
 	completions = RecordingCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -450,7 +455,7 @@ def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch, web_
 
 @pytest.mark.parametrize("web_search", [False, True])
 def test_stream_uses_selected_gemini_model(authenticated_client, monkeypatch, web_search):
-	from app.config import settings
+	from app.core.config import settings
 
 	gemini = FakeGemini()
 	monkeypatch.setattr(chat_providers, "gemini_client", gemini)
@@ -506,7 +511,7 @@ def test_streaming_and_retry(authenticated_client, monkeypatch):
 
 
 def test_normalizes_broken_history():
-	from app.chat_context import _normalize_chat_history
+	from app.chat.chat_context import _normalize_chat_history
 
 	normalized = _normalize_chat_history([
 		{"role": "assistant", "content": "orphan"},
@@ -523,10 +528,10 @@ def test_normalizes_broken_history():
 
 
 def test_retries_rejected_history_with_compact_context(authenticated_client, monkeypatch, caplog):
-	from app import groq_diagnostics
-	from app.database import SessionLocal
-	from app.models import AIUsageEvent
-	from app.observability import drain_observability_writes
+	from app.providers import groq_diagnostics
+	from app.core.database import SessionLocal
+	from app.core.models import AIUsageEvent
+	from app.core.observability import drain_observability_writes
 	from sqlalchemy import select
 
 	completions = ContextRejectingCompletions()
@@ -785,8 +790,8 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 	import app.main as main_module
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	completions = BranchSummaryCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -1370,8 +1375,8 @@ def test_branch_summary_length_failure_does_not_advance_coverage(authenticated_c
 
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	completions = SummaryResultCompletions("INCOMPLETE_SUMMARY", "length")
 	summary_client = FakeGroq(completions)
@@ -1429,8 +1434,8 @@ def test_branch_summary_protected_registry_overflow_does_not_advance_coverage(
 
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	completions = SummaryResultCompletions("UNUSED_SUMMARY", "stop")
 	summary_client = FakeGroq(completions)
@@ -1627,8 +1632,8 @@ def test_large_branch_summary_is_batched_in_order_and_within_request_budget(auth
 
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	base_input_tokens = branch_summaries._branch_summary_request_input_tokens(None, [])
 	request_budget = base_input_tokens + 900
@@ -1708,8 +1713,8 @@ def test_branch_summary_recovery_resumes_after_saved_boundary(authenticated_clie
 
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Summary recovery"},
@@ -1786,8 +1791,8 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 	import app.main as main_module
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	completions = ScopedBranchSummaryCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -1902,8 +1907,8 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 def test_chat_context_uses_branch_summary_then_fresh_raw_history(authenticated_client, caplog):
 	from uuid import uuid4
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Summary context"},
@@ -1960,8 +1965,8 @@ def test_chat_context_rejects_summary_from_sibling_branch(authenticated_client):
 
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Sibling summary isolation"},
@@ -2055,9 +2060,9 @@ def test_pre_stream_context_error_finalizes_assistant_and_next_request_continues
 	import app.main as main_module
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.errors import AppError
-	from app.models import Message
+	from app.core.database import SessionLocal
+	from app.core.errors import AppError
+	from app.core.models import Message
 
 	completions = RecordingCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -2125,9 +2130,9 @@ def test_failed_turn_is_excluded_from_next_ai_history(authenticated_client, monk
 	import app.main as main_module
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.errors import AppError
-	from app.models import Message
+	from app.core.database import SessionLocal
+	from app.core.errors import AppError
+	from app.core.models import Message
 
 	completions = RecordingCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -2195,8 +2200,8 @@ def test_chat_context_builder_drops_optional_knowledge_before_required_context_a
 	import app.main as main_module
 	from sqlalchemy import select
 
-	from app.database import SessionLocal
-	from app.models import BranchSummary, Message
+	from app.core.database import SessionLocal
+	from app.core.models import BranchSummary, Message
 
 	completions = RecordingCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -2325,7 +2330,7 @@ def test_generated_file_is_attached_and_downloadable(authenticated_client, monke
 
 
 def test_qwen_generated_file_uses_selected_model_and_is_downloadable(authenticated_client, monkeypatch):
-	from app.config import settings
+	from app.core.config import settings
 
 	answer = "```file:qwen-result.txt\nQwen file content\n```\n\nФайл готов."
 	completions = FixedCompletions(answer)
@@ -2345,7 +2350,7 @@ def test_qwen_generated_file_uses_selected_model_and_is_downloadable(authenticat
 
 
 def test_file_request_pattern_recognizes_explicit_natural_phrases():
-	from app.chat_attachments import FILE_REQUEST_PATTERN
+	from app.chat.chat_attachments import FILE_REQUEST_PATTERN
 
 	for prompt in (
 		"Создай мне файлы с результатами",
@@ -2359,7 +2364,7 @@ def test_file_request_pattern_recognizes_explicit_natural_phrases():
 
 
 def test_generated_file_count_limit_returns_error_without_partial_attachments(authenticated_client, monkeypatch):
-	from app.config import settings
+	from app.core.config import settings
 
 	answer = "\n".join(
 		f"```file:result-{index}.txt\n{index}\n```"
@@ -2443,20 +2448,20 @@ def test_automatic_title_uses_semantic_summary_of_first_message(authenticated_cl
 
 
 def test_semantic_title_is_not_truncated_after_generation():
-	from app.generation_routes import _normalize_generated_title
+	from app.generation.generation_routes import _normalize_generated_title
 
 	title = "Login by email or login through one form"
 	assert _normalize_generated_title(title) == title
 
 
 def test_automatic_title_summarizes_code_request():
-	from app.conversations import clean_title as _clean_title
+	from app.chat.conversations import clean_title as _clean_title
 
 	assert _clean_title("напиши простенький скрипт на node js") == "Простой скрипт на Node.js"
 
 
 def test_sanitizes_heading_emoji_without_touching_code():
-	from app.chat_attachments import _sanitize_markdown_headings
+	from app.chat.chat_attachments import _sanitize_markdown_headings
 
 	content = "##\u202f1️⃣ 🚀 Настройка\n\n```md\n## 🚀 Код\n```"
 	assert _sanitize_markdown_headings(content) == "## 1. Настройка\n\n```md\n## 🚀 Код\n```"
@@ -2474,7 +2479,7 @@ def test_rejects_unsupported_file(authenticated_client):
 
 
 def test_rejects_attachment_count_with_structured_code_and_diagnostics(authenticated_client, monkeypatch):
-	from app.config import settings
+	from app.core.config import settings
 
 	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Лимит файлов"}).json()["conversation"]["id"]
@@ -2535,8 +2540,8 @@ def test_stream_error_is_persisted_as_error_status(authenticated_client, monkeyp
 
 
 def test_rating_upsert_delete_and_no_duplicates(authenticated_client, monkeypatch):
-	from app.database import SessionLocal
-	from app.models import MessageRating
+	from app.core.database import SessionLocal
+	from app.core.models import MessageRating
 
 	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Рейтинг"}).json()["conversation"]["id"]
@@ -2781,7 +2786,7 @@ def test_knowledge_search_handles_unicode_multiple_terms_and_literals(authentica
 def test_knowledge_schema_has_non_destructive_constraints_and_indexes():
 	from sqlalchemy import inspect
 
-	from app.database import engine
+	from app.core.database import engine
 
 	inspector = inspect(engine)
 	columns = {column["name"]: column for column in inspector.get_columns("knowledge_items")}
@@ -2822,7 +2827,7 @@ def test_knowledge_schema_has_non_destructive_constraints_and_indexes():
 
 
 def test_knowledge_file_delete_failure_preserves_database_item(authenticated_client, monkeypatch):
-	import app.knowledge as knowledge_module
+	import app.knowledge.knowledge as knowledge_module
 
 	created = authenticated_client.post(
 		"/api/knowledge/files",
@@ -2935,7 +2940,7 @@ def test_knowledge_list_intent_is_owner_scoped(client, monkeypatch):
 
 
 def test_three_active_items_retrieval_browse_toggle_and_sources(authenticated_client, monkeypatch):
-	from app.knowledge_retrieval import detect_knowledge_intent
+	from app.knowledge.knowledge_retrieval import detect_knowledge_intent
 
 	completions = RecordingCompletions()
 	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
@@ -3348,8 +3353,8 @@ def test_generated_markdown_file_to_knowledge_filters_and_retrieval(authenticate
 
 
 def test_metadata_filters_are_partial_case_insensitive_and_space_normalized(authenticated_client):
-	from app.database import SessionLocal
-	from app.knowledge_retrieval import KnowledgeSearchOptions, knowledge_retrieval_service
+	from app.core.database import SessionLocal
+	from app.knowledge.knowledge_retrieval import KnowledgeSearchOptions, knowledge_retrieval_service
 
 	item = authenticated_client.post("/api/knowledge", json={
 		"title": "Metadata partial match",
@@ -3396,7 +3401,7 @@ def test_knowledge_filters_optional_update_clear_and_legacy_record(authenticated
 
 
 def test_markdown_file_name_sanitizes_cross_platform_characters():
-	from app.markdown_files import markdown_file_name, split_markdown_title, unique_markdown_file_name
+	from app.documents.markdown_files import markdown_file_name, split_markdown_title, unique_markdown_file_name
 
 	name = markdown_file_name('Тихий / вечер\\: ?* "тест"')
 	assert name.endswith(".md")

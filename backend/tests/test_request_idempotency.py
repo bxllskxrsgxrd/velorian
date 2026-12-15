@@ -7,13 +7,15 @@ import httpx
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
-from app import chat_attachments, chat_providers, generation_routes
-from app.config import settings
-from app.database import SessionLocal, get_db
+from app.chat import chat_attachments
+from app.providers import chat_providers
+from app.generation import generation_routes
+from app.core.config import settings
+from app.core.database import SessionLocal, get_db
 from app.main import app
-from app.models import AIUsageEvent, Attachment, GenerationRun, GenerationRunStatus, Message
-from app.observability import drain_observability_writes
-from app.storage import LocalFileStorage
+from app.core.models import AIUsageEvent, Attachment, GenerationRun, GenerationRunStatus, Message
+from app.core.observability import drain_observability_writes
+from app.documents.storage import LocalFileStorage
 
 
 def test_concurrent_request_id_reuses_messages_run_provider_and_usage(authenticated_client, monkeypatch, tmp_path):

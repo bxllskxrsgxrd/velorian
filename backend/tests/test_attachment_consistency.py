@@ -5,12 +5,15 @@ import httpx
 import pytest
 from sqlalchemy import event, select
 
-from app import chat_attachments, chat_providers, generation_routes, storage as storage_module
-from app.database import SessionLocal, get_db
+from app.chat import chat_attachments
+from app.providers import chat_providers
+from app.generation import generation_routes
+from app.documents import storage as storage_module
+from app.core.database import SessionLocal, get_db
 from app.main import app
-from app.models import Attachment, DocumentChunk, GenerationRun, KnowledgeItem, Message
-from app.observability import drain_observability_writes
-from app.storage import LocalFileStorage, build_storage_key
+from app.core.models import Attachment, DocumentChunk, GenerationRun, KnowledgeItem, Message
+from app.core.observability import drain_observability_writes
+from app.documents.storage import LocalFileStorage, build_storage_key
 from test_api import FakeGroq
 
 

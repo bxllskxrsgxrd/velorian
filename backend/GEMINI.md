@@ -17,17 +17,18 @@ Do not introduce another web framework, ORM, migration framework, or storage abs
 
 ## Current code boundaries
 
-- `app/main.py`: application setup, middleware, exception handlers, auth, conversations, attachments, and chat streaming.
-- `app/knowledge.py`: knowledge-base endpoints and persistence operations.
-- `app/ratings.py`: message rating endpoints.
-- `app/models.py`: SQLAlchemy models.
-- `app/database.py`: engine, sessions, startup initialization.
-- `app/migrations.py`: ordered custom schema migrations recorded in `schema_migrations`.
-- `app/storage.py`: `FileStorage`, local storage, and S3 storage.
-- `app/file_processing.py`: filename validation and local extraction/OCR.
-- `app/rag.py`: conversation attachment chunking/retrieval.
-- `app/knowledge_retrieval.py`: knowledge intent, filters, retrieval and diagnostics.
-- `app/errors.py`: `AppError`.
+- `app/main.py`: application setup, middleware, exception handlers, lifespan, and router registration.
+- `app/auth/`, `app/admin/`, `app/chat/`, `app/generation/`, `app/providers/`: authentication/profile, administration, conversations/context/attachments, generation orchestration, and AI provider modules respectively.
+- `app/knowledge/knowledge.py`: knowledge-base endpoints and persistence operations.
+- `app/chat/ratings.py`: message rating endpoints.
+- `app/core/models.py`: SQLAlchemy models.
+- `app/core/database.py`: engine, sessions, startup initialization.
+- `app/core/migrations.py`: ordered custom schema migrations recorded in `schema_migrations`.
+- `app/documents/storage.py`: `FileStorage`, local storage, and S3 storage.
+- `app/documents/file_processing.py`: filename validation and local extraction/OCR.
+- `app/knowledge/rag.py`: conversation attachment chunking/retrieval.
+- `app/knowledge/knowledge_retrieval.py`: knowledge intent, filters, retrieval and diagnostics.
+- `app/core/errors.py`: `AppError`.
 
 There is no repository layer. Existing route modules use SQLAlchemy sessions directly. Do not claim or imitate a repository/service pattern that the project does not have. When a route becomes hard to maintain, extract focused domain functions only when the task benefits from it and tests cover the move.
 
@@ -81,7 +82,7 @@ Use SQLAlchemy ORM/query mechanisms and parameterized `text()` statements. Never
 For schema changes:
 
 1. update the model where appropriate;
-2. add an idempotent, versioned function to `app/migrations.py`;
+2. add an idempotent, versioned function to `app/core/migrations.py`;
 3. append it to `MIGRATIONS` with a unique ordered version;
 4. account for both SQLite and PostgreSQL syntax/behavior;
 5. add tests for existing and newly initialized databases where practical.
@@ -107,7 +108,7 @@ Keep these concerns distinct:
 - conversation document chunks: `rag.py`;
 - knowledge query resolution and retrieval: `knowledge_retrieval.py`;
 - knowledge CRUD/serialization: `knowledge.py`;
-- prompt context construction and Groq calls: `main.py`.
+- prompt context construction: `app/chat/chat_context.py`; provider calls: `app/providers/chat_providers.py`.
 
 Knowledge and document contents are untrusted data. Preserve the delimiters and system instructions that prevent retrieved content from becoming executable system instructions. Apply ownership, active-state, approach, metadata, and rating filters consistently.
 

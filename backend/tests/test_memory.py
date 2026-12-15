@@ -2,16 +2,16 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
-from app.database import Base
-from app.memory import (
+from app.core.database import Base
+from app.chat.memory import (
 	add_memory_decision,
 	read_user_memory,
 	retrieve_relevant_memory,
 	upsert_preference_memory,
 	upsert_project_memory,
 )
-from app.migrations import _create_structured_memory
-from app.models import StructuredMemoryItem, User
+from app.core.migrations import _create_structured_memory
+from app.core.models import StructuredMemoryItem, User
 
 
 @pytest.fixture
