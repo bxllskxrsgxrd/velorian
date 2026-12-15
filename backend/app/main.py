@@ -25,15 +25,25 @@ from google.genai import types as genai_types
 from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, or_, select, text
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from .admin_users import router as admin_users_router
 from .approaches import router as approaches_router
-from .auth import COOKIE_NAME, create_session_token, get_current_user, hash_password, normalize_email, normalize_login, verify_password
+from .auth import get_current_user
+from .auth_routes import router as auth_router
 from .config import settings
-from .csrf import CSRF_COOKIE_NAME, issue_csrf_token, verify_csrf
+from .conversation_routes import router as conversation_router
+from .conversations import (
+	EMOJI_PATTERN,
+	attachment_payload as _attachment_payload,
+	clean_title as _clean_title,
+	message_payload as _message_payload,
+	owned_conversation as _owned_conversation,
+	permanently_delete_conversation,
+)
+from .csrf import verify_csrf
 from .database import SessionLocal, engine, get_db, init_database
 from .errors import AppError
 from .file_processing import ExtractedFile, extract_text, image_to_data_url, is_image_file, validate_file_name
@@ -56,7 +66,6 @@ from .generation_runs import (
 	start_generation_run,
 )
 from .knowledge import (
-	ensure_default_approaches,
 	list_knowledge,
 	purge_expired_knowledge_items,
 	retrieve_knowledge,
@@ -79,7 +88,6 @@ from .models import (
 	DocumentChunk,
 	GenerationRun,
 	GenerationRunStatus,
-	KnowledgeItem,
 	Message,
 	StructuredMemoryItem,
 	User,
@@ -98,7 +106,6 @@ from .profile import router as profile_router
 from .rag import chunk_text, estimate_tokens, retrieve_chunks
 from .rate_limit import rate_limiter
 from .ratings import router as ratings_router
-from .roles import UserRole, parse_user_role
 from .storage import build_storage_key, get_file_storage
 
 
@@ -565,21 +572,6 @@ def _log_ai_usage(
 		)
 
 
-class RegisterPayload(BaseModel):
-	login: str = Field(min_length=3, max_length=80, pattern=r"^[^\s@]+$")
-	email: str = Field(min_length=3, max_length=320)
-	password: str = Field(min_length=8, max_length=128)
-
-
-class LoginPayload(BaseModel):
-	identifier: str = Field(min_length=3, max_length=320)
-	password: str = Field(min_length=8, max_length=128)
-
-
-class ConversationPayload(BaseModel):
-	title: str = Field(default="Новый чат", min_length=1, max_length=160)
-
-
 class MarkdownFilePayload(BaseModel):
 	name: str | None = Field(default=None, max_length=255)
 
@@ -597,90 +589,6 @@ def _error_payload(code: str, message: str, request_id: str, details: dict | Non
 
 def _event(event_type: str, **payload) -> bytes:
 	return (json.dumps({"type": event_type, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
-
-
-def _attachment_payload(attachment: Attachment) -> dict:
-	return {
-		"id": attachment.id,
-		"name": attachment.name,
-		"size": attachment.size,
-		"type": attachment.content_type,
-		"url": f"{settings.api_prefix}/attachments/{attachment.id}",
-		"downloadUrl": f"{settings.api_prefix}/attachments/{attachment.id}?download=true",
-		"extractionStatus": attachment.extraction_status,
-		"generated": attachment.extraction_status.startswith("generated"),
-		"knowledgeSaved": bool(attachment.knowledge_items),
-	}
-
-
-def _message_payload(message: Message) -> dict:
-	rating = message.ratings[0] if message.ratings else None
-	knowledge_item = max(message.knowledge_items, key=lambda item: item.updated_at) if message.knowledge_items else None
-	return {
-		"id": message.id,
-		"role": message.role,
-		"content": message.content,
-		"status": message.status,
-		"searchMode": message.search_mode,
-		"modelId": message.model_id,
-		"knowledgeSources": message.knowledge_sources or [],
-		"error": {
-			"code": message.error_code or "UNKNOWN_ERROR",
-			"requestId": message.request_id,
-		} if message.status == "error" and message.error_code else None,
-		"branchGroupId": message.branch_group_id,
-		"replyToId": message.reply_to_id,
-		"isActive": message.is_active,
-		"createdAt": message.created_at.isoformat(),
-		"attachments": [_attachment_payload(item) for item in message.attachments],
-		"rating": {
-			"id": rating.id,
-			"score": rating.score,
-			"comment": rating.comment,
-			"createdAt": rating.created_at.isoformat(),
-			"updatedAt": rating.updated_at.isoformat(),
-		} if rating else None,
-		"knowledgeItem": {
-			"id": knowledge_item.id,
-			"deletedAt": knowledge_item.deleted_at.isoformat() if knowledge_item.deleted_at else None,
-			"rating": knowledge_item.rating,
-		} if knowledge_item else None,
-	}
-
-
-def _conversation_payload(conversation: Conversation, include_messages: bool = False) -> dict:
-	payload = {
-		"id": conversation.id,
-		"title": conversation.title,
-		"createdAt": conversation.created_at.isoformat(),
-		"updatedAt": conversation.updated_at.isoformat(),
-		"deletedAt": conversation.deleted_at.isoformat() if conversation.deleted_at else None,
-	}
-	if include_messages:
-		payload["messages"] = [_message_payload(message) for message in conversation.messages]
-	return payload
-
-
-def _owned_conversation(
-	db: Session,
-	conversation_id: str,
-	user_id: str,
-	with_messages: bool = False,
-	include_deleted: bool = False,
-) -> Conversation:
-	statement = select(Conversation).where(Conversation.id == conversation_id, Conversation.user_id == user_id)
-	if not include_deleted:
-		statement = statement.where(Conversation.deleted_at.is_(None))
-	if with_messages:
-		statement = statement.options(
-			selectinload(Conversation.messages).selectinload(Message.attachments),
-			selectinload(Conversation.messages).selectinload(Message.ratings),
-			selectinload(Conversation.messages).selectinload(Message.knowledge_items),
-		)
-	conversation = db.scalar(statement)
-	if conversation is None:
-		raise AppError(404, "CONVERSATION_NOT_FOUND", "Диалог не найден")
-	return conversation
 
 
 def _provider_status_code(error: Exception) -> int | None:
@@ -845,7 +753,6 @@ def _should_retry_with_compact_context(error: Exception) -> bool:
 	return isinstance(error, APIStatusError) and (error.status_code in {400, 413, 422} or error.status_code >= 500)
 
 
-EMOJI_PATTERN = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u20E3]")
 FILE_BLOCK_PATTERN = re.compile(r"```file:([^\n`]+)\n([\s\S]*?)\n```", re.IGNORECASE)
 CODE_BLOCK_PATTERN = re.compile(r"```([\w#+.-]*)\n([\s\S]*?)\n```")
 RUSSIAN_FILE_NOUN_PATTERN = r"(?:файл(?:ы|а|ов|ом|ами|ах)?|документ(?:ы|а|ов|ом|ами|ах)?)"
@@ -1014,48 +921,6 @@ GENERIC_CHAT_TITLES = {
 	"вопрос пользователя",
 	"помощь с проблемой",
 }
-
-
-def _clean_title(source: str) -> str:
-	title = re.sub(r"[`#*_~>\[\]{}]", " ", source)
-	title = EMOJI_PATTERN.sub("", title)
-	title = re.sub(r"\s+", " ", title).strip(" .,:;!?—-")
-	title = re.sub(r"^(?:пожалуйста\s+|подробно\s+)+", "", title, flags=re.IGNORECASE)
-	how_to_patterns = {
-		"установить": "Установка", "настроить": "Настройка", "исправить": "Исправление",
-		"удалить": "Удаление", "добавить": "Добавление", "запустить": "Запуск",
-		"подключить": "Подключение", "обновить": "Обновление",
-	}
-	for verb, noun in how_to_patterns.items():
-		match = re.match(rf"^как\s+(?:мне\s+)?{verb}\s+(.+)$", title, flags=re.IGNORECASE)
-		if match:
-			title = f"{noun} {match.group(1)}"
-			break
-	else:
-		title = re.sub(
-			r"^(?:(?:пожалуйста\s+)?(?:напиши|создай|сделай|подготовь|сгенерируй|покажи|проверь)\s+(?:мне\s+)?|(?:расскажи|объясни)\s+(?:мне\s+)?(?:про|о|об)?\s*)",
-			"",
-			title,
-			flags=re.IGNORECASE,
-		)
-	title = re.sub(r"^простеньк(?:ий|ая|ое|ие)\b", "Простой", title, flags=re.IGNORECASE)
-	for accusative, nominative in {
-		"архитектуру": "Архитектура", "настройку": "Настройка", "разработку": "Разработка",
-		"реализацию": "Реализация", "установку": "Установка", "интеграцию": "Интеграция",
-	}.items():
-		title = re.sub(rf"^{accusative}\b", nominative, title, flags=re.IGNORECASE)
-	title = re.sub(r"\bnode\s*\.?\s*js\b", "Node.js", title, flags=re.IGNORECASE)
-	title = re.sub(r"\bjavascript\b", "JavaScript", title, flags=re.IGNORECASE)
-	title = re.sub(r"\btypescript\b", "TypeScript", title, flags=re.IGNORECASE)
-	title = re.sub(r"\s+", " ", title).strip(" .,:;!?—-")
-	words = title.split()
-	title = " ".join(words[:5]).rstrip(" ,;:-")
-	title = re.sub(r"\s+(?:и|или|а|но)$", "", title, flags=re.IGNORECASE)
-	if len(title) > 48:
-		title = title[:48].rsplit(" ", 1)[0] or title[:48]
-	if title:
-		title = title[0].upper() + title[1:]
-	return title or "Новый чат"
 
 
 def _normalize_generated_title(source: str) -> str | None:
@@ -2398,68 +2263,6 @@ async def _copy_message_attachments(db: Session, user_id: str, source: Message, 
 		))
 
 
-async def permanently_delete_conversation(db: Session, conversation: Conversation) -> None:
-	attachments = list(db.scalars(
-		select(Attachment).where(Attachment.conversation_id == conversation.id)
-	))
-	attachments_by_id = {attachment.id: attachment for attachment in attachments}
-	message_ids = list(db.scalars(
-		select(Message.id).where(Message.conversation_id == conversation.id)
-	))
-	knowledge_conditions = []
-	if attachments_by_id:
-		knowledge_conditions.append(KnowledgeItem.source_file_id.in_(list(attachments_by_id)))
-	if message_ids:
-		knowledge_conditions.append(KnowledgeItem.source_message_id.in_(message_ids))
-	knowledge_items = list(db.scalars(
-		select(KnowledgeItem).where(or_(*knowledge_conditions))
-	)) if knowledge_conditions else []
-	storage = get_file_storage()
-	copied_knowledge_keys: list[str] = []
-	try:
-		for item in knowledge_items:
-			source_attachment = attachments_by_id.get(item.source_file_id or "")
-			if source_attachment is not None and not item.storage_key and not item.storage_path:
-				try:
-					content = (
-						await storage.get(source_attachment.storage_key)
-						if source_attachment.storage_key
-						else await asyncio.to_thread(Path(source_attachment.storage_path).read_bytes)
-					)
-				except (FileNotFoundError, OSError) as error:
-					raise AppError(
-						409,
-						"KNOWLEDGE_FILE_DETACH_FAILED",
-						"Не удалось безопасно отделить файл базы знаний от удаляемого чата",
-					) from error
-				storage_key = build_storage_key(item.user_id, "knowledge", item.id)
-				await storage.save(storage_key, content, source_attachment.content_type)
-				copied_knowledge_keys.append(storage_key)
-				item.storage_key = storage_key
-			if item.source_file_id in attachments_by_id:
-				item.source_file_id = None
-			if item.source_message_id in message_ids:
-				item.source_message_id = None
-
-		db.delete(conversation)
-		db.commit()
-	except Exception:
-		db.rollback()
-		for storage_key in copied_knowledge_keys:
-			with suppress(Exception):
-				await storage.delete(storage_key)
-		raise
-
-	for attachment in attachments:
-		try:
-			if attachment.storage_key:
-				await storage.delete(attachment.storage_key)
-			elif attachment.storage_path:
-				await asyncio.to_thread(Path(attachment.storage_path).unlink, missing_ok=True)
-		except Exception:
-			logger.exception("Conversation attachment cleanup failed: attachment_id=%s", attachment.id)
-
-
 async def purge_expired_conversations(db: Session, now: datetime | None = None) -> None:
 	cutoff = (now or utc_now()) - TRASH_RETENTION
 	conversation_ids = list(db.scalars(select(Conversation.id).where(
@@ -2798,225 +2601,8 @@ def metrics():
 	return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
-def _set_session_cookie(response: Response, user_id: str) -> None:
-	response.set_cookie(
-		COOKIE_NAME,
-		create_session_token(user_id),
-		httponly=True,
-		secure=settings.cookie_secure,
-		samesite="lax",
-		max_age=14 * 24 * 60 * 60,
-		path="/",
-	)
-
-
-def _auth_user_payload(user: User) -> dict[str, str]:
-	return {
-		"id": user.id,
-		"email": user.email,
-		"login": user.login,
-		"role": parse_user_role(user.role).value,
-	}
-
-
-@app.get(f"{settings.api_prefix}/auth/csrf", tags=["auth"])
-def csrf_token(request: Request, response: Response):
-	return {"csrfToken": issue_csrf_token(request, response)}
-
-
-@app.post(f"{settings.api_prefix}/auth/register", tags=["auth"])
-def register(payload: RegisterPayload, request: Request, response: Response, db: Session = Depends(get_db)):
-	rate_limiter.check(f"auth:{request.client.host if request.client else 'unknown'}")
-	if not settings.allow_registration:
-		raise AppError(403, "REGISTRATION_DISABLED", "Регистрация отключена")
-	email = normalize_email(payload.email)
-	login = normalize_login(payload.login)
-	if "@" not in email:
-		raise AppError(422, "INVALID_EMAIL", "Введите корректный email", {"field": "email"})
-	if db.scalar(select(User.id).where(User.login == login)):
-		raise AppError(409, "LOGIN_EXISTS", "Пользователь с таким логином уже существует", {"field": "login"})
-	if db.scalar(select(User.id).where(User.email == email)):
-		raise AppError(409, "EMAIL_EXISTS", "Пользователь с таким email уже существует", {"field": "email"})
-	user = User(
-		login=login,
-		email=email,
-		password_hash=hash_password(payload.password),
-		role=UserRole.USER,
-	)
-	db.add(user)
-	try:
-		db.flush()
-		ensure_default_approaches(db, user.id)
-		db.commit()
-	except IntegrityError as error:
-		db.rollback()
-		if db.scalar(select(User.id).where(User.login == login)):
-			raise AppError(409, "LOGIN_EXISTS", "Пользователь с таким логином уже существует", {"field": "login"}) from error
-		raise AppError(409, "EMAIL_EXISTS", "Пользователь с таким email уже существует", {"field": "email"}) from error
-	_set_session_cookie(response, user.id)
-	csrf = issue_csrf_token(request, response, rotate=True)
-	record_activity_event(
-		user_id=user.id,
-		event_type="auth.registered",
-		resource_type="user",
-		resource_id=user.id,
-		correlation_id=_request_id(request),
-	)
-	return {"user": _auth_user_payload(user), "csrfToken": csrf}
-
-
-@app.post(f"{settings.api_prefix}/auth/login", tags=["auth"])
-def login(payload: LoginPayload, request: Request, response: Response, db: Session = Depends(get_db)):
-	rate_limiter.check(f"auth:{request.client.host if request.client else 'unknown'}")
-	identifier = payload.identifier.strip()
-	user = db.scalar(select(User).where(or_(
-		User.email == normalize_email(identifier),
-		User.login == normalize_login(identifier),
-	)))
-	if user is None or not verify_password(payload.password, user.password_hash):
-		raise AppError(401, "INVALID_CREDENTIALS", "Неверный email, логин или пароль")
-	user_id = user.id
-	user_payload = _auth_user_payload(user)
-	_set_session_cookie(response, user_id)
-	csrf = issue_csrf_token(request, response, rotate=True)
-	db.rollback()
-	record_activity_event(
-		user_id=user_id,
-		event_type="auth.login",
-		resource_type="user",
-		resource_id=user_id,
-		correlation_id=_request_id(request),
-	)
-	return {"user": user_payload, "csrfToken": csrf}
-
-
-@app.post(f"{settings.api_prefix}/auth/logout", tags=["auth"])
-def logout(request: Request, response: Response, db: Session = Depends(get_db)):
-	user_id: str | None = None
-	session_token = request.cookies.get(COOKIE_NAME)
-	if session_token:
-		try:
-			user_id = get_current_user(session_token=session_token, db=db).id
-		except AppError:
-			pass
-		db.rollback()
-	response.delete_cookie(COOKIE_NAME, path="/")
-	response.delete_cookie(CSRF_COOKIE_NAME, path="/")
-	if user_id is not None:
-		record_activity_event(
-			user_id=user_id,
-			event_type="auth.logout",
-			resource_type="user",
-			resource_id=user_id,
-			correlation_id=_request_id(request),
-		)
-	return {"ok": True}
-
-
-@app.get(f"{settings.api_prefix}/auth/me", tags=["auth"])
-def me(user: User = Depends(get_current_user)):
-	return {"user": _auth_user_payload(user)}
-
-
-@app.get(f"{settings.api_prefix}/conversations", tags=["conversations"])
-def list_conversations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	items = db.scalars(select(Conversation).where(
-		Conversation.user_id == user.id,
-		Conversation.deleted_at.is_(None),
-	).order_by(desc(Conversation.updated_at))).all()
-	return {"conversations": [_conversation_payload(item) for item in items]}
-
-
-@app.get(f"{settings.api_prefix}/conversations/trash", tags=["conversations"])
-def list_deleted_conversations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	items = db.scalars(select(Conversation).where(
-		Conversation.user_id == user.id,
-		Conversation.deleted_at.is_not(None),
-	).order_by(desc(Conversation.deleted_at))).all()
-	return {"conversations": [_conversation_payload(item) for item in items]}
-
-
-@app.post(f"{settings.api_prefix}/conversations", tags=["conversations"])
-def create_conversation(request: Request, payload: ConversationPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	raw_title = payload.title.strip()
-	if not raw_title:
-		raise AppError(422, "EMPTY_TITLE", "Название диалога не может быть пустым")
-	title = _clean_title(raw_title)
-	conversation = Conversation(user_id=user.id, title=title)
-	db.add(conversation)
-	db.commit()
-	record_activity_event(
-		user_id=user.id,
-		event_type="conversation.created",
-		resource_type="conversation",
-		resource_id=conversation.id,
-		correlation_id=_request_id(request),
-	)
-	return {"conversation": _conversation_payload(conversation)}
-
-
-@app.post(f"{settings.api_prefix}/conversations/trash/{{conversation_id}}/restore", tags=["conversations"])
-def restore_conversation(request: Request, conversation_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	conversation = _owned_conversation(db, conversation_id, user.id, include_deleted=True)
-	if conversation.deleted_at is None:
-		raise AppError(409, "CONVERSATION_NOT_DELETED", "Диалог не находится в корзине")
-	conversation.deleted_at = None
-	conversation.updated_at = utc_now()
-	db.commit()
-	record_activity_event(
-		user_id=user.id,
-		event_type="conversation.restored",
-		resource_type="conversation",
-		resource_id=conversation.id,
-		correlation_id=_request_id(request),
-	)
-	return {"conversation": _conversation_payload(conversation)}
-
-
-@app.delete(f"{settings.api_prefix}/conversations/trash", tags=["conversations"])
-async def empty_conversation_trash(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	conversation_ids = list(db.scalars(select(Conversation.id).where(
-		Conversation.user_id == user.id,
-		Conversation.deleted_at.is_not(None),
-	)))
-	for conversation_id in conversation_ids:
-		conversation = db.get(Conversation, conversation_id)
-		if conversation is not None:
-			await permanently_delete_conversation(db, conversation)
-	return Response(status_code=204)
-
-
-@app.delete(f"{settings.api_prefix}/conversations/trash/{{conversation_id}}", tags=["conversations"])
-async def permanently_delete_conversation_endpoint(
-	conversation_id: str,
-	user: User = Depends(get_current_user),
-	db: Session = Depends(get_db),
-):
-	conversation = _owned_conversation(db, conversation_id, user.id, include_deleted=True)
-	if conversation.deleted_at is None:
-		raise AppError(409, "CONVERSATION_NOT_DELETED", "Сначала переместите диалог в корзину")
-	await permanently_delete_conversation(db, conversation)
-	return Response(status_code=204)
-
-
-@app.get(f"{settings.api_prefix}/conversations/{{conversation_id}}", tags=["conversations"])
-def get_conversation(conversation_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	conversation = _owned_conversation(db, conversation_id, user.id, with_messages=True)
-	conversation.messages.sort(key=lambda message: message.created_at)
-	return {"conversation": _conversation_payload(conversation, include_messages=True)}
-
-
-@app.patch(f"{settings.api_prefix}/conversations/{{conversation_id}}", tags=["conversations"])
-def rename_conversation(conversation_id: str, payload: ConversationPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	conversation = _owned_conversation(db, conversation_id, user.id)
-	raw_title = payload.title.strip()
-	if not raw_title:
-		raise AppError(422, "EMPTY_TITLE", "Название диалога не может быть пустым")
-	title = _clean_title(raw_title)
-	conversation.title = title
-	conversation.updated_at = utc_now()
-	db.commit()
-	return {"conversation": _conversation_payload(conversation)}
+app.include_router(auth_router)
+app.include_router(conversation_router)
 
 
 @app.patch(f"{settings.api_prefix}/messages/{{message_id}}/activate", tags=["chat"])
@@ -3043,22 +2629,6 @@ def activate_message_branch(message_id: str, user: User = Depends(get_current_us
 		conversation.updated_at = utc_now()
 	db.commit()
 	return {"message": _message_payload(message)}
-
-
-@app.delete(f"{settings.api_prefix}/conversations/{{conversation_id}}", tags=["conversations"])
-def delete_conversation(request: Request, conversation_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	conversation = _owned_conversation(db, conversation_id, user.id)
-	conversation.deleted_at = utc_now()
-	conversation.updated_at = utc_now()
-	db.commit()
-	record_activity_event(
-		user_id=user.id,
-		event_type="conversation.deleted",
-		resource_type="conversation",
-		resource_id=conversation.id,
-		correlation_id=_request_id(request),
-	)
-	return Response(status_code=204)
 
 
 @app.get(f"{settings.api_prefix}/attachments/{{attachment_id}}", tags=["attachments"])
