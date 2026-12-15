@@ -11,6 +11,7 @@ from groq import RateLimitError
 import pytest
 from sqlalchemy import select
 
+from app import ai_usage, branch_summaries
 import app.main as main_module
 import app.observability as observability
 from app.auth import hash_password
@@ -102,7 +103,7 @@ def test_ai_usage_persists_statuses_nulls_cost_and_deduplicates(client):
 	)
 
 	for status in ("error", "cancelled"):
-		main_module._log_ai_usage(
+		ai_usage._log_ai_usage(
 			None,
 			purpose="chat",
 			task_type="chat",
@@ -361,10 +362,11 @@ def test_chat_and_each_branch_summary_call_store_separate_actual_usage(client, m
 		)],
 	)
 	branch_completions = _Completions(branch_completion)
-	monkeypatch.setattr(main_module, "client", _FakeGroq(branch_completions))
+	summary_client = _FakeGroq(branch_completions)
 	message = SimpleNamespace(id="summary-message", role="user", content="Unique fact")
 	for _ in range(2):
-		assert asyncio.run(main_module._generate_branch_summary(
+		assert asyncio.run(branch_summaries._generate_branch_summary(
+			summary_client,
 			None,
 			[message],
 			user_id=user.id,
@@ -383,7 +385,7 @@ def test_chat_and_each_branch_summary_call_store_separate_actual_usage(client, m
 	assert all(event.purpose == "branch_summary" for event in summary_events)
 
 
-def test_branch_summary_retry_records_each_provider_call(client, monkeypatch):
+def test_branch_summary_retry_records_each_provider_call(client):
 	user, conversation = _identity()
 	request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
 	rate_limit = RateLimitError(
@@ -406,8 +408,9 @@ def test_branch_summary_retry_records_each_provider_call(client, monkeypatch):
 				raise outcome
 			return outcome
 
-	monkeypatch.setattr(main_module, "client", _FakeGroq(SequencedCompletions()))
-	result = asyncio.run(main_module._generate_branch_summary(
+	summary_client = _FakeGroq(SequencedCompletions())
+	result = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		None,
 		[SimpleNamespace(id="retry-message", role="user", content="Important fact")],
 		user_id=user.id,
@@ -502,8 +505,8 @@ def test_observability_write_failure_does_not_break_main_action(authenticated_cl
 	response = authenticated_client.post("/api/conversations", json={"title": "Still works"})
 	assert response.status_code == 200
 
-	monkeypatch.setattr(main_module, "record_ai_usage_event", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("down")))
-	main_module._log_ai_usage(
+	monkeypatch.setattr(ai_usage, "record_ai_usage_event", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("down")))
+	ai_usage._log_ai_usage(
 		_completion(),
 		purpose="chat",
 		task_type="chat",

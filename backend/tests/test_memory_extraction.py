@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+from app.chat_context import CHAT_PROMPT
 from app.database import SessionLocal
 from app.memory import read_user_memory
 
@@ -133,7 +134,7 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 			{"role": "user", "content": current_message},
 		]
 		assert call["response_format"] == {"type": "json_object"}
-		assert main_module.CHAT_PROMPT not in json.dumps(call["messages"], ensure_ascii=False)
+		assert CHAT_PROMPT not in json.dumps(call["messages"], ensure_ascii=False)
 	usage_logs = [record.getMessage() for record in caplog.records if "purpose=memory_extraction" in record.getMessage()]
 	assert len(usage_logs) == len(extracted_messages)
 

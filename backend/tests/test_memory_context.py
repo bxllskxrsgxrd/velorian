@@ -3,6 +3,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from app import chat_branches, chat_context
 from app.database import SessionLocal
 from app.memory import add_memory_decision, upsert_preference_memory, upsert_project_memory
 from app.models import BranchSummary, Message, User
@@ -25,8 +26,6 @@ def _context_token_values(log: str) -> dict[str, int]:
 
 
 def test_chat_context_includes_only_relevant_user_memory(authenticated_client, caplog):
-	import app.main as main_module
-
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Relevant memory"},
 	).json()["conversation"]["id"]
@@ -50,13 +49,13 @@ def test_chat_context_includes_only_relevant_user_memory(authenticated_client, c
 		db.commit()
 
 		with caplog.at_level("INFO", logger="uvicorn.error"):
-			context, _, _, _ = main_module.build_chat_context(
+			context, _, _, _ = chat_context.build_chat_context(
 				db, conversation_id, user_id, query, current,
 			)
 
 	memory_messages = [
 		message for message in context
-		if message["content"].startswith(main_module.STRUCTURED_MEMORY_CONTEXT_PREFIX)
+		if message["content"].startswith(chat_context.STRUCTURED_MEMORY_CONTEXT_PREFIX)
 	]
 	assert len(memory_messages) == 1
 	assert '"database": "PostgreSQL"' in memory_messages[0]["content"]
@@ -71,17 +70,15 @@ def test_chat_context_includes_only_relevant_user_memory(authenticated_client, c
 		if record.getMessage().startswith("AI context size ")
 	)
 	tokens = _context_token_values(context_log)
-	assert tokens["memory_tokens"] == main_module.estimate_tokens(memory_messages[0]["content"])
+	assert tokens["memory_tokens"] == chat_context.estimate_tokens(memory_messages[0]["content"])
 	assert tokens["memory_tokens"] > 0
 	assert tokens["total_tokens"] == sum(
 		value for name, value in tokens.items() if name != "total_tokens"
 	)
-	assert tokens["total_tokens"] <= main_module.settings.chat_context_budget
+	assert tokens["total_tokens"] <= chat_context.settings.chat_context_budget
 
 
 def test_chat_context_without_relevant_memory_is_unchanged(authenticated_client, caplog):
-	import app.main as main_module
-
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "No relevant memory"},
 	).json()["conversation"]["id"]
@@ -93,12 +90,12 @@ def test_chat_context_without_relevant_memory_is_unchanged(authenticated_client,
 		db.add(current)
 		db.commit()
 		with caplog.at_level("INFO", logger="uvicorn.error"):
-			context, _, _, _ = main_module.build_chat_context(
+			context, _, _, _ = chat_context.build_chat_context(
 				db, conversation_id, user_id, query, current,
 			)
 
 	assert context == [
-		{"role": "system", "content": main_module.CHAT_PROMPT},
+		{"role": "system", "content": chat_context.CHAT_PROMPT},
 		{"role": "user", "content": query},
 	]
 	context_log = next(
@@ -109,18 +106,16 @@ def test_chat_context_without_relevant_memory_is_unchanged(authenticated_client,
 
 
 def test_chat_context_drops_relevant_memory_when_budget_is_exhausted(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
-
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Memory budget"},
 	).json()["conversation"]["id"]
 	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
 	query = "database PostgreSQL"
-	base_tokens = main_module.estimate_tokens(main_module.CHAT_PROMPT) + main_module.estimate_tokens(query)
+	base_tokens = chat_context.estimate_tokens(chat_context.CHAT_PROMPT) + chat_context.estimate_tokens(query)
 	monkeypatch.setattr(
-		main_module,
+		chat_context,
 		"settings",
-		replace(main_module.settings, chat_context_budget=base_tokens),
+		replace(chat_context.settings, chat_context_budget=base_tokens),
 	)
 	with SessionLocal() as db:
 		upsert_project_memory(db, user_id, "database", "PostgreSQL")
@@ -128,12 +123,12 @@ def test_chat_context_drops_relevant_memory_when_budget_is_exhausted(authenticat
 		db.add(current)
 		db.commit()
 		with caplog.at_level("INFO", logger="uvicorn.error"):
-			context, _, _, _ = main_module.build_chat_context(
+			context, _, _, _ = chat_context.build_chat_context(
 				db, conversation_id, user_id, query, current,
 			)
 
 	assert context == [
-		{"role": "system", "content": main_module.CHAT_PROMPT},
+		{"role": "system", "content": chat_context.CHAT_PROMPT},
 		{"role": "user", "content": query},
 	]
 	context_log = next(
@@ -143,12 +138,10 @@ def test_chat_context_drops_relevant_memory_when_budget_is_exhausted(authenticat
 	tokens = _context_token_values(context_log)
 	assert tokens["memory_tokens"] == 0
 	assert tokens["total_tokens"] == base_tokens
-	assert tokens["total_tokens"] <= main_module.settings.chat_context_budget
+	assert tokens["total_tokens"] <= chat_context.settings.chat_context_budget
 
 
 def test_relevant_memory_has_priority_over_optional_knowledge(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
-
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Memory priority"},
 	).json()["conversation"]["id"]
@@ -156,25 +149,25 @@ def test_relevant_memory_has_priority_over_optional_knowledge(authenticated_clie
 	query = "database PostgreSQL"
 	with SessionLocal() as db:
 		memory_item = upsert_project_memory(db, user_id, "database", "PostgreSQL")
-		memory_content = main_module._format_structured_memory_context([memory_item])
+		memory_content = chat_context._format_structured_memory_context([memory_item])
 		budget = (
-			main_module.estimate_tokens(main_module.KNOWLEDGE_PROMPT)
-			+ main_module.estimate_tokens(query)
-			+ main_module.estimate_tokens(memory_content)
+			chat_context.estimate_tokens(chat_context.KNOWLEDGE_PROMPT)
+			+ chat_context.estimate_tokens(query)
+			+ chat_context.estimate_tokens(memory_content)
 		)
 		monkeypatch.setattr(
-			main_module,
+			chat_context,
 			"settings",
-			replace(main_module.settings, chat_context_budget=budget),
+			replace(chat_context.settings, chat_context_budget=budget),
 		)
-		monkeypatch.setattr(main_module, "retrieve_knowledge", lambda *args, **kwargs: object())
-		monkeypatch.setattr(main_module, "_format_knowledge_context", lambda result: "OPTIONAL_KNOWLEDGE " * 100)
-		monkeypatch.setattr(main_module, "log_knowledge_retrieval", lambda *args, **kwargs: None)
+		monkeypatch.setattr(chat_context, "retrieve_knowledge", lambda *args, **kwargs: object())
+		monkeypatch.setattr(chat_context, "_format_knowledge_context", lambda result: "OPTIONAL_KNOWLEDGE " * 100)
+		monkeypatch.setattr(chat_context, "log_knowledge_retrieval", lambda *args, **kwargs: None)
 		current = Message(conversation_id=conversation_id, role="user", content=query)
 		db.add(current)
 		db.commit()
 		with caplog.at_level("INFO", logger="uvicorn.error"):
-			context, _, _, _ = main_module.build_chat_context(
+			context, _, _, _ = chat_context.build_chat_context(
 				db, conversation_id, user_id, query, current, knowledge_search=True,
 			)
 
@@ -186,14 +179,12 @@ def test_relevant_memory_has_priority_over_optional_knowledge(authenticated_clie
 		if record.getMessage().startswith("AI context size ")
 	)
 	tokens = _context_token_values(context_log)
-	assert tokens["memory_tokens"] == main_module.estimate_tokens(memory_content)
+	assert tokens["memory_tokens"] == chat_context.estimate_tokens(memory_content)
 	assert tokens["knowledge_tokens"] == 0
 	assert tokens["total_tokens"] <= budget
 
 
 def test_memory_context_does_not_change_sibling_branch_isolation(authenticated_client):
-	import app.main as main_module
-
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Memory and sibling isolation"},
 	).json()["conversation"]["id"]
@@ -224,7 +215,7 @@ def test_memory_context_does_not_change_sibling_branch_isolation(authenticated_c
 		db.commit()
 		upsert_project_memory(db, user_id, "current_branch", "C2 selected")
 
-		context, _, _, _ = main_module.build_chat_context(
+		context, _, _, _ = chat_context.build_chat_context(
 			db, conversation_id, user_id, c2.content, c2,
 		)
 		conversation_messages = list(db.scalars(
@@ -232,7 +223,7 @@ def test_memory_context_does_not_change_sibling_branch_isolation(authenticated_c
 			.where(Message.conversation_id == conversation_id)
 			.order_by(Message.created_at, Message.id)
 		))
-		active_path = main_module._message_path(conversation_messages, c2.id)
+		active_path = chat_branches._message_path(conversation_messages, c2.id)
 
 	assert [message.content for message in active_path] == ["A", "B", "C2 current_branch"]
 	serialized_context = "\n".join(message["content"] for message in context)

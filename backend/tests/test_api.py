@@ -8,6 +8,17 @@ import pytest
 from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 
+from app import branch_summaries, chat_branches, chat_context
+from app.rag import estimate_tokens
+
+
+def _set_chat_settings(monkeypatch, settings):
+	import app.main as main_module
+
+	for module in (main_module, chat_context, branch_summaries):
+		monkeypatch.setattr(module, "settings", settings)
+
+
 class FakeCompletions:
 	async def create(self, **kwargs):
 		if not kwargs.get("stream", False):
@@ -491,7 +502,7 @@ def test_streaming_and_retry(authenticated_client, monkeypatch):
 
 
 def test_normalizes_broken_history():
-	from app.main import _normalize_chat_history
+	from app.chat_context import _normalize_chat_history
 
 	normalized = _normalize_chat_history([
 		{"role": "assistant", "content": "orphan"},
@@ -719,7 +730,7 @@ def test_chat_context_builder_limits_active_branch_history_by_token_budget(authe
 
 	completions = BranchSummaryCompletions()
 	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module, "settings", replace(main_module.settings, history_token_budget=15))
+	_set_chat_settings(monkeypatch, replace(main_module.settings, history_token_budget=15))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "History budget"}).json()["conversation"]["id"]
 
 	with caplog.at_level("INFO", logger="uvicorn.error"):
@@ -765,7 +776,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 		f"/api/conversations/{conversation_id}/stream",
 		data={"prompt": "ACTIVE_FRESH", "edit_message_id": sibling_b1["id"]},
 	)
-	monkeypatch.setattr(main_module, "settings", replace(
+	_set_chat_settings(monkeypatch, replace(
 		main_module.settings,
 		app_env="development",
 		history_token_budget=15,
@@ -790,14 +801,14 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 	assert [message["content"] for message in main_context if message["role"] == "user"] == [
 		"ACTIVE_FRESH", "CURRENT",
 	]
-	expected_summary_text = main_module._attach_branch_summary_protected_facts(
+	expected_summary_text = branch_summaries._attach_branch_summary_protected_facts(
 		"SUMMARY_OLD_ACTIVE",
-		main_module._new_branch_summary_protected_facts(),
+		branch_summaries._new_branch_summary_protected_facts(),
 	)
 	assert expected_summary_text is not None
 	assert {
 		"role": "system",
-		"content": main_module.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text,
+		"content": branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text,
 	} in main_context
 	final_context_log = next(
 		record.getMessage() for record in reversed(caplog.records)
@@ -808,7 +819,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 		next(part for part in final_context_log.split() if part.startswith("summary_tokens=")).split("=", 1)[1]
 	)
 	assert final_summary_tokens == main_module.estimate_tokens(
-		main_module.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text
+		branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text
 	)
 
 	with SessionLocal() as db:
@@ -901,8 +912,6 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 
 
 def test_branch_summary_metrics_follow_server_flags_and_log_completion_details(monkeypatch, caplog):
-	import app.main as main_module
-
 	completion = SimpleNamespace(
 		choices=[SimpleNamespace(
 			message=SimpleNamespace(content="summary"),
@@ -912,14 +921,14 @@ def test_branch_summary_metrics_follow_server_flags_and_log_completion_details(m
 	)
 	existing_summary = SimpleNamespace(summary_text="previous summary")
 	message = SimpleNamespace(id="message-1", role="user", content="excluded batch")
-	base_settings = main_module.settings
-	monkeypatch.setattr(main_module, "settings", replace(
+	base_settings = branch_summaries.settings
+	monkeypatch.setattr(branch_summaries, "settings", replace(
 		base_settings,
 		app_env="production",
 		summary_debug_metrics=True,
 	))
 	with caplog.at_level("INFO", logger="uvicorn.error"):
-		main_module._log_branch_summary_metrics(
+		branch_summaries._log_branch_summary_metrics(
 			completion,
 			existing_summary=existing_summary,
 			new_messages=[message],
@@ -931,13 +940,13 @@ def test_branch_summary_metrics_follow_server_flags_and_log_completion_details(m
 
 	assert not any("BRANCH_SUMMARY_METRICS" in record.getMessage() for record in caplog.records)
 	caplog.clear()
-	monkeypatch.setattr(main_module, "settings", replace(
+	monkeypatch.setattr(branch_summaries, "settings", replace(
 		base_settings,
 		app_env="development",
 		summary_debug_metrics=True,
 	))
 	with caplog.at_level("INFO", logger="uvicorn.error"):
-		main_module._log_branch_summary_metrics(
+		branch_summaries._log_branch_summary_metrics(
 			completion,
 			existing_summary=existing_summary,
 			new_messages=[message],
@@ -947,8 +956,8 @@ def test_branch_summary_metrics_follow_server_flags_and_log_completion_details(m
 			result="accepted",
 		)
 	metric = json.loads(next(record.getMessage() for record in caplog.records if "BRANCH_SUMMARY_METRICS" in record.getMessage()))
-	previous_tokens = main_module.estimate_tokens(existing_summary.summary_text)
-	new_tokens = main_module.estimate_tokens("summary")
+	previous_tokens = estimate_tokens(existing_summary.summary_text)
+	new_tokens = estimate_tokens("summary")
 	assert metric == {
 		"event": "BRANCH_SUMMARY_METRICS",
 		"phase": "generation",
@@ -964,23 +973,23 @@ def test_branch_summary_metrics_follow_server_flags_and_log_completion_details(m
 		"summary_compression_ratio": 0.2333,
 		"summary_growth_warning": False,
 		"excluded_message_count": 1,
-		"excluded_message_tokens": main_module.estimate_tokens(message.content),
+		"excluded_message_tokens": estimate_tokens(message.content),
 		"summary_input_tokens": 10,
 		"summary_output_tokens": 2,
 		"finish_reason": "stop",
 		"summarized_through_message_id": "message-1",
-		"estimated_request_input_tokens": main_module._branch_summary_request_input_tokens(
+		"estimated_request_input_tokens": branch_summaries._branch_summary_request_input_tokens(
 			existing_summary, [message],
 		),
-		"request_token_budget": main_module.settings.branch_summary_request_token_budget,
-		"request_token_margin": main_module.BRANCH_SUMMARY_REQUEST_TOKEN_MARGIN,
-		"max_completion_tokens": main_module.settings.branch_summary_max_output_tokens,
+		"request_token_budget": branch_summaries.settings.branch_summary_request_token_budget,
+		"request_token_margin": branch_summaries.BRANCH_SUMMARY_REQUEST_TOKEN_MARGIN,
+		"max_completion_tokens": branch_summaries.settings.branch_summary_max_output_tokens,
 		"trigger_reason": "new_excluded_history",
 		"status": "success",
 	}
 	caplog.clear()
 	with caplog.at_level("INFO", logger="uvicorn.error"):
-		main_module._log_branch_summary_metrics(
+		branch_summaries._log_branch_summary_metrics(
 			None,
 			existing_summary=None,
 			new_messages=[message],
@@ -1008,25 +1017,23 @@ def test_branch_summary_metrics_follow_server_flags_and_log_completion_details(m
 def test_branch_summary_uses_dedicated_output_budget_and_compact_prompt(monkeypatch):
 	import asyncio
 
-	import app.main as main_module
-
 	completions = SummaryResultCompletions("COMPLETE_SUMMARY", "stop")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module, "settings", replace(
-		main_module.settings,
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(branch_summaries, "settings", replace(
+		branch_summaries.settings,
 		max_output_tokens=8192,
 		branch_summary_max_output_tokens=1024,
 	))
 	message = SimpleNamespace(id="message-1", role="user", content="Important exact fact")
 
-	result = asyncio.run(main_module._generate_branch_summary(None, [message]))
+	result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 	assert result is not None
 	assert result.startswith("COMPLETE_SUMMARY")
-	assert main_module.settings.max_output_tokens == 8192
+	assert branch_summaries.settings.max_output_tokens == 8192
 	assert completions.calls[0]["max_completion_tokens"] == 1024
 	prompt = completions.calls[0]["messages"][0]["content"]
-	assert main_module.BRANCH_SUMMARY_PROMPT_VERSION == "branch_summary:v5"
+	assert branch_summaries.BRANCH_SUMMARY_PROMPT_VERSION == "branch_summary:v5"
 	assert "Rewrite one complete, current working summary" in prompt
 	assert "Replace the old summary; do not append" in prompt
 	assert "Target 500-700 output tokens" in prompt
@@ -1040,10 +1047,8 @@ def test_branch_summary_uses_dedicated_output_budget_and_compact_prompt(monkeypa
 	assert "[No existing summary]" not in completions.calls[0]["messages"][1]["content"]
 
 
-def test_branch_summary_v5_passes_inputs_once_and_preserves_mocked_facts(monkeypatch):
+def test_branch_summary_v5_passes_inputs_once_and_preserves_mocked_facts():
 	import asyncio
-
-	import app.main as main_module
 
 	existing_text = "CURRENT_DECISION_ID_42 uses config.yml with timeout=30."
 	first_message_text = "Change timeout from 30 to 45 for /api/reports."
@@ -1053,14 +1058,14 @@ def test_branch_summary_v5_passes_inputs_once_and_preserves_mocked_facts(monkeyp
 		"The previous value was 30. Constraint: never expose PII."
 	)
 	completions = SummaryResultCompletions(rewritten, "stop")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	summary_client = FakeGroq(completions)
 	existing = SimpleNamespace(summary_text=existing_text)
 	messages = [
 		SimpleNamespace(id="message-1", role="user", content=first_message_text),
 		SimpleNamespace(id="message-2", role="assistant", content=second_message_text),
 	]
 
-	result = asyncio.run(main_module._generate_branch_summary(existing, messages))
+	result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, existing, messages))
 
 	assert result is not None
 	assert result.startswith(rewritten)
@@ -1075,79 +1080,77 @@ def test_branch_summary_v5_passes_inputs_once_and_preserves_mocked_facts(monkeyp
 	assert payload.count('<message role="assistant" id="message-2">') == 1
 	for important_fact in ("CURRENT_DECISION_ID_42", "config.yml", "timeout=45", "/api/reports", "never expose PII"):
 		assert important_fact in result
-	protected, valid = main_module._parse_branch_summary_protected_facts(result)
+	protected, valid = branch_summaries._parse_branch_summary_protected_facts(result)
 	assert valid
 	assert "CURRENT_DECISION_ID_42" in protected.identifiers.values()
 	assert "config.yml" in protected.identifiers.values()
 	assert "/api/reports" in protected.identifiers.values()
 
 
-def test_branch_summary_protects_dinosaur_entities_and_measurements(monkeypatch):
+def test_branch_summary_protects_dinosaur_entities_and_measurements():
 	import asyncio
-
-	import app.main as main_module
 
 	content = """Jurassic taxa: *Brachiosaurus*, *Diplodocus*, *Stegosaurus*, *Allosaurus*, *Ceratosaurus*, *Torvosaurus*.
 | Characteristic | *Tyrannosaurus rex* | *Triceratops horridus* |
 |---|---|---|
 | Exact size and mass | 12–13 м; 8–9 т | 8–9 м; 6–7 т |"""
 	completions = SummaryResultCompletions("Compact narrative without the exact facts.", "stop")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	summary_client = FakeGroq(completions)
 
-	result = asyncio.run(main_module._generate_branch_summary(
+	result = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		None,
 		[SimpleNamespace(id="message-1", role="assistant", content=content)],
 	))
 
 	assert result is not None
-	facts, valid = main_module._parse_branch_summary_protected_facts(result)
+	facts, valid = branch_summaries._parse_branch_summary_protected_facts(result)
 	assert valid
 	assert {
 		"Brachiosaurus", "Diplodocus", "Stegosaurus", "Allosaurus", "Ceratosaurus", "Torvosaurus",
 	}.issubset(set(facts.entities.values()))
-	tyrannosaurus = facts.measurements[main_module._branch_summary_fact_key("Tyrannosaurus rex")]
-	triceratops = facts.measurements[main_module._branch_summary_fact_key("Triceratops horridus")]
+	tyrannosaurus = facts.measurements[branch_summaries._branch_summary_fact_key("Tyrannosaurus rex")]
+	triceratops = facts.measurements[branch_summaries._branch_summary_fact_key("Triceratops horridus")]
 	assert set(tyrannosaurus.values.values()) == {"12–13 м", "8–9 т"}
 	assert set(triceratops.values.values()) == {"8–9 м", "6–7 т"}
 	assert len(completions.calls) == 1
 
 
-def test_branch_summary_measurements_change_only_when_explicit(monkeypatch):
+def test_branch_summary_measurements_change_only_when_explicit():
 	import asyncio
-
-	import app.main as main_module
 
 	completions = SequencedBranchSummaryCompletions([
 		("Initial", "stop"),
 		("Explicit update", "stop"),
 		("Additional observation", "stop"),
 	])
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	initial = asyncio.run(main_module._generate_branch_summary(
+	summary_client = FakeGroq(completions)
+	initial = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		None,
 		[SimpleNamespace(id="message-1", role="user", content="*Specimen*: 10 kg.")],
 	))
 	assert initial is not None
-	updated = asyncio.run(main_module._generate_branch_summary(
+	updated = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		SimpleNamespace(summary_text=initial),
 		[SimpleNamespace(id="message-2", role="user", content="*Specimen*: changed from 10 kg to 12 kg.")],
 	))
 	assert updated is not None
-	additional = asyncio.run(main_module._generate_branch_summary(
+	additional = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		SimpleNamespace(summary_text=updated),
 		[SimpleNamespace(id="message-3", role="user", content="*Specimen*: another reading was 14 kg.")],
 	))
 	assert additional is not None
-	facts, valid = main_module._parse_branch_summary_protected_facts(additional)
+	facts, valid = branch_summaries._parse_branch_summary_protected_facts(additional)
 	assert valid
-	values = facts.measurements[main_module._branch_summary_fact_key("Specimen")].values.values()
+	values = facts.measurements[branch_summaries._branch_summary_fact_key("Specimen")].values.values()
 	assert set(values) == {"12 kg", "14 kg"}
 
 
-def test_branch_summary_protected_facts_survive_three_updates_without_duplicates(monkeypatch):
+def test_branch_summary_protected_facts_survive_three_updates_without_duplicates():
 	import asyncio
-
-	import app.main as main_module
 
 	initial_content = """*Brachiosaurus*, *Diplodocus*, *Stegosaurus*, *Allosaurus*, *Ceratosaurus*, *Torvosaurus*.
 | Fact | *Tyrannosaurus rex* | *Triceratops horridus* |
@@ -1162,11 +1165,12 @@ def test_branch_summary_protected_facts_survive_three_updates_without_duplicates
 		("Second narrative", "stop"),
 		("Third narrative", "stop"),
 	])
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	summary_client = FakeGroq(completions)
 	existing = None
 	results: list[str] = []
 	for index, content in enumerate((initial_content, "No new protected facts.", "Still no new protected facts."), 1):
-		result = asyncio.run(main_module._generate_branch_summary(
+		result = asyncio.run(branch_summaries._generate_branch_summary(
+			summary_client,
 			existing,
 			[SimpleNamespace(id=f"message-{index}", role="user", content=content)],
 		))
@@ -1178,26 +1182,24 @@ def test_branch_summary_protected_facts_survive_three_updates_without_duplicates
 		"Brachiosaurus", "Diplodocus", "Stegosaurus", "Allosaurus", "Ceratosaurus", "Torvosaurus",
 	}
 	for result in results:
-		facts, valid = main_module._parse_branch_summary_protected_facts(result)
+		facts, valid = branch_summaries._parse_branch_summary_protected_facts(result)
 		assert valid
 		assert expected_entities.issubset(set(facts.entities.values()))
 		assert "InventedEntity" not in facts.entities.values()
 		assert len(facts.entities) == len(set(facts.entities))
-		assert result.count(main_module.BRANCH_SUMMARY_PROTECTED_FACTS_START) == 1
-		assert result.count(main_module.BRANCH_SUMMARY_PROTECTED_FACTS_END) == 1
-		assert set(facts.measurements[main_module._branch_summary_fact_key("Tyrannosaurus rex")].values.values()) == {
+		assert result.count(branch_summaries.BRANCH_SUMMARY_PROTECTED_FACTS_START) == 1
+		assert result.count(branch_summaries.BRANCH_SUMMARY_PROTECTED_FACTS_END) == 1
+		assert set(facts.measurements[branch_summaries._branch_summary_fact_key("Tyrannosaurus rex")].values.values()) == {
 			"12–13 м", "8–9 т",
 		}
-		assert set(facts.measurements[main_module._branch_summary_fact_key("Triceratops horridus")].values.values()) == {
+		assert set(facts.measurements[branch_summaries._branch_summary_fact_key("Triceratops horridus")].values.values()) == {
 			"8–9 м", "6–7 т",
 		}
 	assert len(completions.summary_calls) == 3
 
 
-def test_branch_summary_protected_facts_do_not_leak_between_siblings(monkeypatch):
+def test_branch_summary_protected_facts_do_not_leak_between_siblings():
 	import asyncio
-
-	import app.main as main_module
 
 	completions = SequencedBranchSummaryCompletions([
 		("Left one", "stop"),
@@ -1205,35 +1207,37 @@ def test_branch_summary_protected_facts_do_not_leak_between_siblings(monkeypatch
 		("Left two", "stop"),
 		("Right two", "stop"),
 	])
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	left = asyncio.run(main_module._generate_branch_summary(
+	summary_client = FakeGroq(completions)
+	left = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		None, [SimpleNamespace(id="left-1", role="user", content="Keep *Brachiosaurus*.")],
 	))
-	right = asyncio.run(main_module._generate_branch_summary(
+	right = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		None, [SimpleNamespace(id="right-1", role="user", content="Keep *Diplodocus*.")],
 	))
 	assert left is not None and right is not None
-	left = asyncio.run(main_module._generate_branch_summary(
+	left = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		SimpleNamespace(summary_text=left),
 		[SimpleNamespace(id="left-2", role="user", content="Left follow-up.")],
 	))
-	right = asyncio.run(main_module._generate_branch_summary(
+	right = asyncio.run(branch_summaries._generate_branch_summary(
+		summary_client,
 		SimpleNamespace(summary_text=right),
 		[SimpleNamespace(id="right-2", role="user", content="Right follow-up.")],
 	))
 	assert left is not None and right is not None
-	left_facts, left_valid = main_module._parse_branch_summary_protected_facts(left)
-	right_facts, right_valid = main_module._parse_branch_summary_protected_facts(right)
+	left_facts, left_valid = branch_summaries._parse_branch_summary_protected_facts(left)
+	right_facts, right_valid = branch_summaries._parse_branch_summary_protected_facts(right)
 	assert left_valid and right_valid
 	assert set(left_facts.entities.values()) == {"Brachiosaurus"}
 	assert set(right_facts.entities.values()) == {"Diplodocus"}
 
 
 def test_branch_summary_size_metrics_handle_first_summary_and_growth():
-	import app.main as main_module
-
 	message = SimpleNamespace(id="message-1", role="user", content="M" * 40)
-	first = main_module._branch_summary_size_metrics(None, [message], "S" * 20)
+	first = branch_summaries._branch_summary_size_metrics(None, [message], "S" * 20)
 	assert first == {
 		"previous_summary_chars": 0,
 		"new_summary_chars": 20,
@@ -1242,7 +1246,7 @@ def test_branch_summary_size_metrics_handle_first_summary_and_growth():
 		"summary_growth_warning": False,
 	}
 
-	grown = main_module._branch_summary_size_metrics(
+	grown = branch_summaries._branch_summary_size_metrics(
 		SimpleNamespace(summary_text="P" * 100),
 		[message],
 		"N" * 160,
@@ -1259,21 +1263,20 @@ def test_branch_summary_size_metrics_handle_first_summary_and_growth():
 def test_branch_summary_growth_warning_does_not_reject_completed_summary(monkeypatch, caplog):
 	import asyncio
 
-	import app.main as main_module
-
 	previous_text = "P" * 100
 	message_text = "M" * 40
 	completed_summary = "N" * 160
 	completions = SummaryResultCompletions(completed_summary, "stop")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module, "settings", replace(
-		main_module.settings,
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(branch_summaries, "settings", replace(
+		branch_summaries.settings,
 		app_env="development",
 		summary_debug_metrics=True,
 	))
 
 	with caplog.at_level("INFO"):
-		result = asyncio.run(main_module._generate_branch_summary(
+		result = asyncio.run(branch_summaries._generate_branch_summary(
+			summary_client,
 			SimpleNamespace(summary_text=previous_text),
 			[SimpleNamespace(id="message-1", role="user", content=message_text)],
 			correlation_id="growth-warning",
@@ -1307,19 +1310,17 @@ def test_branch_summary_growth_warning_does_not_reject_completed_summary(monkeyp
 def test_branch_summary_rejects_length_finish_reason_but_keeps_metrics(monkeypatch, caplog):
 	import asyncio
 
-	import app.main as main_module
-
 	completions = SummaryResultCompletions("INCOMPLETE_SUMMARY", "length")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module, "settings", replace(
-		main_module.settings,
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(branch_summaries, "settings", replace(
+		branch_summaries.settings,
 		app_env="development",
 		summary_debug_metrics=True,
 	))
 	message = SimpleNamespace(id="message-1", role="user", content="Important batch")
 
 	with caplog.at_level("INFO"):
-		result = asyncio.run(main_module._generate_branch_summary(None, [message]))
+		result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 	assert result is None
 	metric = json.loads(next(
@@ -1334,18 +1335,17 @@ def test_branch_summary_rejects_length_finish_reason_but_keeps_metrics(monkeypat
 	assert any("incomplete summary discarded" in record.getMessage() for record in caplog.records)
 
 
-def test_branch_summary_length_failure_does_not_advance_coverage(authenticated_client, monkeypatch):
+def test_branch_summary_length_failure_does_not_advance_coverage(authenticated_client):
 	import asyncio
 	from uuid import uuid4
 
-	import app.main as main_module
 	from sqlalchemy import select
 
 	from app.database import SessionLocal
 	from app.models import BranchSummary, Message
 
 	completions = SummaryResultCompletions("INCOMPLETE_SUMMARY", "length")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	summary_client = FakeGroq(completions)
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Summary coverage"},
 	).json()["conversation"]["id"]
@@ -1373,7 +1373,8 @@ def test_branch_summary_length_failure_does_not_advance_coverage(authenticated_c
 		existing_id = existing.id
 		db.commit()
 
-		updated = asyncio.run(main_module._update_branch_summary(
+		updated = asyncio.run(branch_summaries._update_branch_summary(
+			summary_client,
 			db,
 			conversation_id,
 			current,
@@ -1397,15 +1398,14 @@ def test_branch_summary_protected_registry_overflow_does_not_advance_coverage(
 	import asyncio
 	from uuid import uuid4
 
-	import app.main as main_module
 	from sqlalchemy import select
 
 	from app.database import SessionLocal
 	from app.models import BranchSummary, Message
 
 	completions = SummaryResultCompletions("UNUSED_SUMMARY", "stop")
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module, "BRANCH_SUMMARY_PROTECTED_FACTS_MAX_CHARS", 80)
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(branch_summaries, "BRANCH_SUMMARY_PROTECTED_FACTS_MAX_CHARS", 80)
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Protected facts overflow"},
 	).json()["conversation"]["id"]
@@ -1439,7 +1439,8 @@ def test_branch_summary_protected_registry_overflow_does_not_advance_coverage(
 		existing_id = existing.id
 		db.commit()
 
-		updated = asyncio.run(main_module._update_branch_summary(
+		updated = asyncio.run(branch_summaries._update_branch_summary(
+			summary_client,
 			db,
 			conversation_id,
 			current,
@@ -1457,10 +1458,8 @@ def test_branch_summary_protected_registry_overflow_does_not_advance_coverage(
 	assert summaries[0].summary_text == "EXISTING_SUMMARY"
 
 
-def test_branch_summary_provider_errors_return_no_summary(monkeypatch):
+def test_branch_summary_provider_errors_return_no_summary():
 	import asyncio
-
-	import app.main as main_module
 
 	request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
 	errors = (
@@ -1471,9 +1470,9 @@ def test_branch_summary_provider_errors_return_no_summary(monkeypatch):
 	message = SimpleNamespace(id="message-1", role="user", content="Important context")
 	for error in errors:
 		completions = SequencedBranchSummaryCompletions([error])
-		monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+		summary_client = FakeGroq(completions)
 
-		result = asyncio.run(main_module._generate_branch_summary(None, [message]))
+		result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 		assert result is None
 		assert len(completions.summary_calls) == 1
@@ -1481,8 +1480,6 @@ def test_branch_summary_provider_errors_return_no_summary(monkeypatch):
 
 def test_branch_summary_retries_one_short_rate_limit_then_succeeds(monkeypatch):
 	import asyncio
-
-	import app.main as main_module
 
 	completions = SequencedBranchSummaryCompletions([
 		summary_provider_status_error(429, "1"),
@@ -1493,11 +1490,11 @@ def test_branch_summary_retries_one_short_rate_limit_then_succeeds(monkeypatch):
 	async def record_sleep(seconds: float):
 		waits.append(seconds)
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module.asyncio, "sleep", record_sleep)
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(asyncio, "sleep", record_sleep)
 	message = SimpleNamespace(id="message-1", role="user", content="Important context")
 
-	result = asyncio.run(main_module._generate_branch_summary(None, [message]))
+	result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 	assert result is not None
 	assert result.startswith("RETRIED_SUMMARY")
@@ -1509,18 +1506,16 @@ def test_branch_summary_retries_one_short_rate_limit_then_succeeds(monkeypatch):
 def test_branch_summary_does_not_wait_for_long_rate_limit(monkeypatch):
 	import asyncio
 
-	import app.main as main_module
-
 	completions = SequencedBranchSummaryCompletions([summary_provider_status_error(429, "30")])
 
 	async def unexpected_sleep(_seconds: float):
 		raise AssertionError("Long Retry-After must not be awaited")
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module.asyncio, "sleep", unexpected_sleep)
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(asyncio, "sleep", unexpected_sleep)
 	message = SimpleNamespace(id="message-1", role="user", content="Important context")
 
-	result = asyncio.run(main_module._generate_branch_summary(None, [message]))
+	result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 	assert result is None
 	assert len(completions.summary_calls) == 1
@@ -1528,8 +1523,6 @@ def test_branch_summary_does_not_wait_for_long_rate_limit(monkeypatch):
 
 def test_branch_summary_stops_after_repeated_short_rate_limit(monkeypatch):
 	import asyncio
-
-	import app.main as main_module
 
 	completions = SequencedBranchSummaryCompletions([
 		summary_provider_status_error(429, "1"),
@@ -1540,11 +1533,11 @@ def test_branch_summary_stops_after_repeated_short_rate_limit(monkeypatch):
 	async def record_sleep(seconds: float):
 		waits.append(seconds)
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module.asyncio, "sleep", record_sleep)
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(asyncio, "sleep", record_sleep)
 	message = SimpleNamespace(id="message-1", role="user", content="Important context")
 
-	result = asyncio.run(main_module._generate_branch_summary(None, [message]))
+	result = asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 	assert result is None
 	assert waits == [1.0]
@@ -1554,19 +1547,17 @@ def test_branch_summary_stops_after_repeated_short_rate_limit(monkeypatch):
 def test_branch_summary_cancellation_during_rate_limit_wait_is_propagated(monkeypatch):
 	import asyncio
 
-	import app.main as main_module
-
 	completions = SequencedBranchSummaryCompletions([summary_provider_status_error(429, "1")])
 
 	async def cancel_sleep(_seconds: float):
 		raise asyncio.CancelledError
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module.asyncio, "sleep", cancel_sleep)
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(asyncio, "sleep", cancel_sleep)
 	message = SimpleNamespace(id="message-1", role="user", content="Important context")
 
 	with pytest.raises(asyncio.CancelledError):
-		asyncio.run(main_module._generate_branch_summary(None, [message]))
+		asyncio.run(branch_summaries._generate_branch_summary(summary_client, None, [message]))
 
 	assert len(completions.summary_calls) == 1
 
@@ -1580,7 +1571,7 @@ def test_chat_is_blocked_when_evicted_history_summary_fails(authenticated_client
 		SequencedBranchSummaryCompletions([summary_provider_status_error(413)]),
 	):
 		monkeypatch.setattr(main_module, "client", FakeGroq())
-		monkeypatch.setattr(main_module, "settings", replace(base_settings, history_token_budget=72000))
+		_set_chat_settings(monkeypatch, replace(base_settings, history_token_budget=72000))
 		conversation_id = authenticated_client.post(
 			"/api/conversations", json={"title": "Safe summary failure"},
 		).json()["conversation"]["id"]
@@ -1591,7 +1582,7 @@ def test_chat_is_blocked_when_evicted_history_summary_fails(authenticated_client
 			assert response.status_code == 200
 
 		monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-		monkeypatch.setattr(main_module, "settings", replace(base_settings, history_token_budget=1))
+		_set_chat_settings(monkeypatch, replace(base_settings, history_token_budget=1))
 		response = authenticated_client.post(
 			f"/api/conversations/{conversation_id}/stream", data={"prompt": "Recall the dinosaurs"},
 		)
@@ -1605,19 +1596,18 @@ def test_large_branch_summary_is_batched_in_order_and_within_request_budget(auth
 	import asyncio
 	from uuid import uuid4
 
-	import app.main as main_module
 	from sqlalchemy import select
 
 	from app.database import SessionLocal
 	from app.models import BranchSummary, Message
 
-	base_input_tokens = main_module._branch_summary_request_input_tokens(None, [])
+	base_input_tokens = branch_summaries._branch_summary_request_input_tokens(None, [])
 	request_budget = base_input_tokens + 900
 	outcomes = [(f"SUMMARY_{index}", "stop") for index in range(30)]
 	completions = SequencedBranchSummaryCompletions(outcomes)
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(main_module, "settings", replace(
-		main_module.settings,
+	summary_client = FakeGroq(completions)
+	monkeypatch.setattr(branch_summaries, "settings", replace(
+		branch_summaries.settings,
 		branch_summary_max_output_tokens=128,
 		branch_summary_request_token_budget=request_budget,
 	))
@@ -1652,7 +1642,8 @@ def test_large_branch_summary_is_batched_in_order_and_within_request_budget(auth
 		db.add(current)
 		db.commit()
 
-		updated = asyncio.run(main_module._update_branch_summary(
+		updated = asyncio.run(branch_summaries._update_branch_summary(
+			summary_client,
 			db, conversation_id, current, messages,
 		))
 		summaries = list(db.scalars(
@@ -1669,9 +1660,9 @@ def test_large_branch_summary_is_batched_in_order_and_within_request_budget(auth
 	assert [positions[summary.summarized_through_message_id] for summary in summaries] == sorted(
 		positions[summary.summarized_through_message_id] for summary in summaries
 	)
-	input_budget = main_module._branch_summary_input_token_budget()
+	input_budget = branch_summaries._branch_summary_input_token_budget()
 	for call in completions.summary_calls:
-		assert sum(main_module.estimate_tokens(item["content"]) + 8 for item in call["messages"]) <= input_budget
+		assert sum(estimate_tokens(item["content"]) + 8 for item in call["messages"]) <= input_budget
 	first_seen = {
 		marker: next(
 			index for index, call in enumerate(completions.summary_calls)
@@ -1686,7 +1677,6 @@ def test_branch_summary_recovery_resumes_after_saved_boundary(authenticated_clie
 	import asyncio
 	from uuid import uuid4
 
-	import app.main as main_module
 	from sqlalchemy import select
 
 	from app.database import SessionLocal
@@ -1717,20 +1707,21 @@ def test_branch_summary_recovery_resumes_after_saved_boundary(authenticated_clie
 		db.add(current)
 		db.commit()
 
-		one_message_input = main_module._branch_summary_request_input_tokens(None, [messages[0]])
-		monkeypatch.setattr(main_module, "settings", replace(
-			main_module.settings,
+		one_message_input = branch_summaries._branch_summary_request_input_tokens(None, [messages[0]])
+		monkeypatch.setattr(branch_summaries, "settings", replace(
+			branch_summaries.settings,
 			branch_summary_max_output_tokens=128,
 			branch_summary_request_token_budget=(
-				one_message_input + 128 + main_module.BRANCH_SUMMARY_REQUEST_TOKEN_MARGIN + 8
+				one_message_input + 128 + branch_summaries.BRANCH_SUMMARY_REQUEST_TOKEN_MARGIN + 8
 			),
 		))
 		first_attempt = SequencedBranchSummaryCompletions([
 			("PARTIAL_SAVED", "stop"),
 			summary_provider_status_error(429),
 		])
-		monkeypatch.setattr(main_module, "client", FakeGroq(first_attempt))
-		assert asyncio.run(main_module._update_branch_summary(
+		summary_client = FakeGroq(first_attempt)
+		assert asyncio.run(branch_summaries._update_branch_summary(
+			summary_client,
 			db, conversation_id, current, messages,
 		))
 		first_summaries = list(db.scalars(
@@ -1743,8 +1734,9 @@ def test_branch_summary_recovery_resumes_after_saved_boundary(authenticated_clie
 		second_attempt = SequencedBranchSummaryCompletions([
 			(f"RECOVERED_{index}", "stop") for index in range(10)
 		])
-		monkeypatch.setattr(main_module, "client", FakeGroq(second_attempt))
-		assert asyncio.run(main_module._update_branch_summary(
+		summary_client = FakeGroq(second_attempt)
+		assert asyncio.run(branch_summaries._update_branch_summary(
+			summary_client,
 			db, conversation_id, current, messages,
 		))
 		all_summaries = list(db.scalars(
@@ -1785,7 +1777,7 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "RIGHT_FRESH"})
 	messages = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"]
 	right_root = next(message for message in messages if message["content"] == "RIGHT_ROOT")
-	monkeypatch.setattr(main_module, "settings", replace(main_module.settings, history_token_budget=1))
+	_set_chat_settings(monkeypatch, replace(main_module.settings, history_token_budget=1))
 
 	actual_calls: dict[str, dict] = {}
 	for branch, root, prompt in (
@@ -1802,15 +1794,15 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 		actual_calls[prompt] = completions.stream_calls[-1]
 		summary_messages = [
 			message["content"] for message in actual_calls[prompt]["messages"]
-			if message["role"] == "system" and message["content"].startswith(main_module.BRANCH_SUMMARY_CONTEXT_PREFIX)
+			if message["role"] == "system" and message["content"].startswith(branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX)
 		]
-		expected_branch_summary = main_module._attach_branch_summary_protected_facts(
+		expected_branch_summary = branch_summaries._attach_branch_summary_protected_facts(
 			f"{branch}_SUMMARY_{1 if prompt.endswith('_1') else 2}",
-			main_module._new_branch_summary_protected_facts(),
+			branch_summaries._new_branch_summary_protected_facts(),
 		)
 		assert expected_branch_summary is not None
 		assert summary_messages == [
-			main_module.BRANCH_SUMMARY_CONTEXT_PREFIX
+			branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX
 			+ expected_branch_summary
 		]
 		assert all(f"{'LEFT' if branch == 'RIGHT' else 'RIGHT'}_SUMMARY_" not in content for content in summary_messages)
@@ -1831,8 +1823,8 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 			.order_by(Message.created_at, Message.id)
 		))
 		messages_by_content = {message.content: message for message in conversation_messages}
-		left_path = main_module._message_path(conversation_messages, messages_by_content["LEFT_TRIGGER_2"].id)
-		right_path = main_module._message_path(conversation_messages, messages_by_content["RIGHT_TRIGGER_2"].id)
+		left_path = chat_branches._message_path(conversation_messages, messages_by_content["LEFT_TRIGGER_2"].id)
+		right_path = chat_branches._message_path(conversation_messages, messages_by_content["RIGHT_TRIGGER_2"].id)
 		summaries = list(db.scalars(
 			select(BranchSummary)
 			.where(BranchSummary.conversation_id == conversation_id)
@@ -1843,8 +1835,8 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 			branch = "LEFT" if summary.summary_text.startswith("LEFT_") else "RIGHT"
 			own_path = left_path if branch == "LEFT" else right_path
 			other_path = right_path if branch == "LEFT" else left_path
-			assert main_module._branch_summary_applies(summary, own_path)
-			assert not main_module._branch_summary_applies(summary, other_path)
+			assert branch_summaries._branch_summary_applies(summary, own_path)
+			assert not branch_summaries._branch_summary_applies(summary, other_path)
 			path_ids = [message.id for message in own_path]
 			through_index = path_ids.index(summary.summarized_through_message_id)
 			anchor_index = path_ids.index(summary.branch_anchor_message_id)
@@ -1859,7 +1851,7 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 			assert raw_contents.isdisjoint({message.content for message in covered_messages})
 
 		latest_left = messages_by_content["LEFT_TRIGGER_2"]
-		_, _, _, excluded_history = main_module.build_chat_context(
+		_, _, _, excluded_history = chat_context.build_chat_context(
 			db, conversation_id, user_id, latest_left.content, latest_left,
 		)
 		left_path_ids = [message.id for message in left_path]
@@ -1871,7 +1863,8 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 		already_summarized_history = left_path[:through_index + 1]
 		summary_call_count = len(completions.summary_calls)
 		assert excluded_history == []
-		assert not asyncio.run(main_module._update_branch_summary(
+		assert not asyncio.run(branch_summaries._update_branch_summary(
+			main_module.client,
 			db, conversation_id, latest_left, already_summarized_history,
 		))
 		assert len(completions.summary_calls) == summary_call_count
@@ -1906,14 +1899,14 @@ def test_chat_context_uses_branch_summary_then_fresh_raw_history(authenticated_c
 		db.commit()
 
 		with caplog.at_level("INFO", logger="uvicorn.error"):
-			context, _, _, excluded_history = main_module.build_chat_context(
+			context, _, _, excluded_history = chat_context.build_chat_context(
 				db, conversation_id, user_id, "F", f,
 			)
 
-	assert context[0] == {"role": "system", "content": main_module.CHAT_PROMPT}
+	assert context[0] == {"role": "system", "content": chat_context.CHAT_PROMPT}
 	assert context[1] == {
 		"role": "system",
-		"content": main_module.BRANCH_SUMMARY_CONTEXT_PREFIX + "Summary of A B C",
+		"content": branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + "Summary of A B C",
 	}
 	assert [(message["role"], message["content"]) for message in context[2:]] == [
 		("user", "D"),
@@ -1937,7 +1930,6 @@ def test_chat_context_uses_branch_summary_then_fresh_raw_history(authenticated_c
 def test_chat_context_rejects_summary_from_sibling_branch(authenticated_client):
 	from uuid import uuid4
 
-	import app.main as main_module
 	from sqlalchemy import select
 
 	from app.database import SessionLocal
@@ -1972,7 +1964,7 @@ def test_chat_context_rejects_summary_from_sibling_branch(authenticated_client):
 		))
 		db.commit()
 
-		context, _, _, _ = main_module.build_chat_context(
+		context, _, _, _ = chat_context.build_chat_context(
 			db, conversation_id, user_id, "C2", c2,
 		)
 		conversation_messages = list(db.scalars(
@@ -1980,7 +1972,7 @@ def test_chat_context_rejects_summary_from_sibling_branch(authenticated_client):
 			.where(Message.conversation_id == conversation_id)
 			.order_by(Message.created_at, Message.id)
 		))
-		active_path = main_module._message_path(conversation_messages, c2.id)
+		active_path = chat_branches._message_path(conversation_messages, c2.id)
 
 	assert [message.content for message in active_path] == ["A", "B", "C2"]
 	assert [(message["role"], message["content"]) for message in context[1:]] == [
@@ -1999,21 +1991,17 @@ def test_chat_context_builder_limits_history_by_total_context_budget(authenticat
 
 	current_prompt = "D" * 2
 	summary_tokens = main_module.estimate_tokens(
-		main_module.BRANCH_SUMMARY_CONTEXT_PREFIX + "SUMMARY_OLD_ACTIVE"
+		branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + "SUMMARY_OLD_ACTIVE"
 	)
 	chat_context_budget = (
-		main_module.estimate_tokens(main_module.CHAT_PROMPT)
+		main_module.estimate_tokens(chat_context.CHAT_PROMPT)
 		+ summary_tokens
 		+ main_module.estimate_tokens(current_prompt)
 		+ 15
 	)
 	completions = BranchSummaryCompletions()
 	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	monkeypatch.setattr(
-		main_module,
-		"settings",
-		replace(main_module.settings, chat_context_budget=chat_context_budget, history_token_budget=1000),
-	)
+	_set_chat_settings(monkeypatch, replace(main_module.settings, chat_context_budget=chat_context_budget, history_token_budget=1000))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Context budget"}).json()["conversation"]["id"]
 
 	with caplog.at_level("INFO", logger="uvicorn.error"):
@@ -2021,7 +2009,7 @@ def test_chat_context_builder_limits_history_by_total_context_budget(authenticat
 			authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": prompt})
 
 	selected_messages = completions.stream_calls[-1]["messages"]
-	assert selected_messages[0] == {"role": "system", "content": main_module.CHAT_PROMPT}
+	assert selected_messages[0] == {"role": "system", "content": chat_context.CHAT_PROMPT}
 	assert [(message["role"], message["content"]) for message in selected_messages[1:] if message["role"] != "system"] == [
 		("user", "C" * 4),
 		("assistant", "Привет, мир!"),
@@ -2098,7 +2086,7 @@ def test_pre_stream_context_error_finalizes_assistant_and_next_request_continues
 			.order_by(Message.created_at, Message.id)
 		))
 		assert not any(message.status == "streaming" for message in messages)
-		assert [message.content for message in main_module._message_path(messages, messages[-1].id) if message.role == "user"] == [
+		assert [message.content for message in chat_branches._message_path(messages, messages[-1].id) if message.role == "user"] == [
 			"FIRST_USER_MESSAGE", "SECOND_USER_MESSAGE",
 		]
 
@@ -2160,7 +2148,7 @@ def test_failed_turn_is_excluded_from_next_ai_history(authenticated_client, monk
 			.where(Message.conversation_id == conversation_id)
 			.order_by(Message.created_at, Message.id)
 		))
-		branch_path = main_module._message_path(messages, messages[-1].id)
+		branch_path = chat_branches._message_path(messages, messages[-1].id)
 		assert [message.content for message in branch_path if message.role == "user"] == [
 			first_prompt, failed_prompt, current_prompt,
 		]
@@ -2215,16 +2203,12 @@ def test_chat_context_builder_drops_optional_knowledge_before_required_context_a
 	document_context_part = "\n\n<document_context>\n" + document_context + "\n</document_context>"
 	user_tokens = main_module.estimate_tokens(current_prompt)
 	task_specific_tokens = main_module.estimate_tokens(current_prompt + document_context_part) - user_tokens
-	summary_content = main_module.BRANCH_SUMMARY_CONTEXT_PREFIX + summary_text
+	summary_content = branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + summary_text
 	summary_tokens = main_module.estimate_tokens(summary_content)
-	chat_context_budget = main_module.estimate_tokens(main_module.KNOWLEDGE_PROMPT) + summary_tokens + user_tokens + task_specific_tokens + 15
+	chat_context_budget = main_module.estimate_tokens(chat_context.KNOWLEDGE_PROMPT) + summary_tokens + user_tokens + task_specific_tokens + 15
+	_set_chat_settings(monkeypatch, replace(main_module.settings, chat_context_budget=chat_context_budget, history_token_budget=1000))
 	monkeypatch.setattr(
-		main_module,
-		"settings",
-		replace(main_module.settings, chat_context_budget=chat_context_budget, history_token_budget=1000),
-	)
-	monkeypatch.setattr(
-		main_module,
+		chat_context,
 		"retrieve_chunks",
 		lambda *args, **kwargs: [SimpleNamespace(attachment_id="missing", position=0, content=document_content)],
 	)
@@ -2240,7 +2224,7 @@ def test_chat_context_builder_drops_optional_knowledge_before_required_context_a
 	assert '"type": "done"' in response.text
 	assert len(completions.calls) == call_count_before_current_request + 1
 	selected_messages = completions.calls[call_count_before_current_request]["messages"]
-	assert selected_messages[0] == {"role": "system", "content": main_module.KNOWLEDGE_PROMPT}
+	assert selected_messages[0] == {"role": "system", "content": chat_context.KNOWLEDGE_PROMPT}
 	assert selected_messages[1] == {"role": "system", "content": summary_content}
 	assert [(message["role"], message["content"]) for message in selected_messages[2:-1]] == [
 		("user", "C" * 4),
@@ -2309,7 +2293,7 @@ def test_generated_file_is_attached_and_downloadable(authenticated_client, monke
 	assert download.status_code == 200
 	assert download.content == b"print('Velorian')"
 	assert "attachment" in download.headers["content-disposition"]
-	assert completions.calls[0]["messages"][0]["content"] == main_module.FILE_GENERATION_PROMPT
+	assert completions.calls[0]["messages"][0]["content"] == chat_context.FILE_GENERATION_PROMPT
 
 
 def test_qwen_generated_file_uses_selected_model_and_is_downloadable(authenticated_client, monkeypatch):
@@ -2384,7 +2368,7 @@ def test_code_request_does_not_create_file_without_explicit_file_intent(authenti
 	done = next(json.loads(line) for line in response.text.splitlines() if '"type": "done"' in line)
 	assert done["message"]["attachments"] == []
 	assert done["message"]["content"] == "```javascript\nconsole.log('Hello');\n```\n\nГотово."
-	assert completions.calls[0]["messages"][0]["content"] != main_module.FILE_GENERATION_PROMPT
+	assert completions.calls[0]["messages"][0]["content"] != chat_context.FILE_GENERATION_PROMPT
 
 
 def test_automatic_title_is_short_and_has_no_emoji(authenticated_client, monkeypatch):
@@ -2867,8 +2851,8 @@ def test_knowledge_search_is_opt_in_and_owner_scoped(client, monkeypatch):
 	conversation_id = client.post("/api/conversations", json={"title": "Поиск знаний"}).json()["conversation"]["id"]
 	client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Расскажи про альфа", "search_mode": "none"})
 	client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Расскажи про альфа", "search_mode": "knowledge"})
-	assert completions.calls[0]["messages"][0]["content"] == main_module.CHAT_PROMPT
-	assert completions.calls[1]["messages"][0]["content"] == main_module.KNOWLEDGE_PROMPT
+	assert completions.calls[0]["messages"][0]["content"] == chat_context.CHAT_PROMPT
+	assert completions.calls[1]["messages"][0]["content"] == chat_context.KNOWLEDGE_PROMPT
 	assert "<knowledge_context>" not in completions.calls[0]["messages"][-1]["content"]
 	knowledge_prompt = completions.calls[1]["messages"][-1]["content"]
 	assert "Собственный секрет альфа" in knowledge_prompt

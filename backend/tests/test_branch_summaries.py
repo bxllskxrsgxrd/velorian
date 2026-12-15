@@ -1,8 +1,9 @@
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from app.branch_summaries import _branch_summary_applies
+from app.chat_branches import _message_path
 from app.database import Base
-from app.main import _branch_summary_applies, _message_path
 from app.migrations import _create_branch_summaries
 from app.models import BranchSummary, Conversation, Message, User
 
