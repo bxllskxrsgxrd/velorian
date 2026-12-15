@@ -168,7 +168,8 @@ def _validate_idempotent_scope(
 		raise GenerationRunConflict("Idempotency key is already bound to another generation scope")
 
 
-def create_generation_run(
+def _create_generation_run_in_session(
+	db: Session,
 	*,
 	user_id: str,
 	conversation_id: str,
@@ -183,34 +184,60 @@ def create_generation_run(
 	provider_value = _normalize_optional(provider, field="provider", maximum=32)
 	model_value = _normalize_optional(model, field="model", maximum=160)
 	correlation_value = _normalize_optional(correlation_id, field="correlation_id", maximum=128)
+	_validate_message_scope(
+		db,
+		user_id=user_id,
+		conversation_id=conversation_id,
+		branch_anchor_message_id=branch_anchor_message_id,
+		assistant_message_id=assistant_message_id,
+	)
+	if _find_conflicting_active_run(
+		db,
+		user_id=user_id,
+		conversation_id=conversation_id,
+		branch_anchor_message_id=branch_anchor_message_id,
+	) is not None:
+		raise GenerationRunConflict("An active GenerationRun already exists for this branch")
+	run = GenerationRun(
+		user_id=user_id,
+		conversation_id=conversation_id,
+		branch_anchor_message_id=branch_anchor_message_id,
+		assistant_message_id=assistant_message_id,
+		idempotency_key=key,
+		provider=provider_value,
+		model=model_value,
+		correlation_id=correlation_value,
+		status=GenerationRunStatus.QUEUED,
+	)
+	db.add(run)
+	db.flush()
+	return run
+
+
+def create_generation_run(
+	*,
+	user_id: str,
+	conversation_id: str,
+	branch_anchor_message_id: str,
+	idempotency_key: str,
+	assistant_message_id: str | None = None,
+	provider: str | None = None,
+	model: str | None = None,
+	correlation_id: str | None = None,
+) -> GenerationRun:
 	with SessionLocal() as db:
 		try:
-			_validate_message_scope(
+			run = _create_generation_run_in_session(
 				db,
 				user_id=user_id,
 				conversation_id=conversation_id,
 				branch_anchor_message_id=branch_anchor_message_id,
+				idempotency_key=idempotency_key,
 				assistant_message_id=assistant_message_id,
+				provider=provider,
+				model=model,
+				correlation_id=correlation_id,
 			)
-			if _find_conflicting_active_run(
-				db,
-				user_id=user_id,
-				conversation_id=conversation_id,
-				branch_anchor_message_id=branch_anchor_message_id,
-			) is not None:
-				raise GenerationRunConflict("An active GenerationRun already exists for this branch")
-			run = GenerationRun(
-				user_id=user_id,
-				conversation_id=conversation_id,
-				branch_anchor_message_id=branch_anchor_message_id,
-				assistant_message_id=assistant_message_id,
-				idempotency_key=key,
-				provider=provider_value,
-				model=model_value,
-				correlation_id=correlation_value,
-				status=GenerationRunStatus.QUEUED,
-			)
-			db.add(run)
 			db.commit()
 			return _detach(db, run)
 		except IntegrityError as error:
@@ -231,8 +258,30 @@ def get_or_create_generation_run(
 	provider: str | None = None,
 	model: str | None = None,
 	correlation_id: str | None = None,
+	db: Session | None = None,
 ) -> tuple[GenerationRun, bool]:
 	key = _normalize_required(idempotency_key, field="idempotency_key", maximum=128)
+	if db is not None:
+		existing = _find_by_idempotency_key(db, user_id, key)
+		if existing is not None:
+			_validate_idempotent_scope(
+				existing,
+				conversation_id=conversation_id,
+				branch_anchor_message_id=branch_anchor_message_id,
+				assistant_message_id=assistant_message_id,
+			)
+			return existing, False
+		return _create_generation_run_in_session(
+			db,
+			user_id=user_id,
+			conversation_id=conversation_id,
+			branch_anchor_message_id=branch_anchor_message_id,
+			idempotency_key=key,
+			assistant_message_id=assistant_message_id,
+			provider=provider,
+			model=model,
+			correlation_id=correlation_id,
+		), True
 	with SessionLocal() as db:
 		existing = _find_by_idempotency_key(db, user_id, key)
 		if existing is not None:

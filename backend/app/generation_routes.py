@@ -17,7 +17,7 @@ from . import chat_providers
 from .ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, ai_usage_logger
 from .auth import get_current_user
 from .branch_summaries import _update_branch_summary
-from .chat_attachments import FILE_REQUEST_PATTERN, copy_message_attachments, prepare_message_attachments, store_message_attachments
+from .chat_attachments import FILE_REQUEST_PATTERN, copy_message_attachments, pending_message_attachments, prepare_message_attachments, store_message_attachments
 from .chat_branches import _active_branch_messages, _message_parent_ids, select_branch_variant
 from .chat_context import build_chat_context
 from .chat_providers import _chat_providers, _safe_ai_error
@@ -484,125 +484,130 @@ async def _start_chat(
 		(message.id for message in reversed(active_branch) if message.role == "assistant"),
 		None,
 	)
-	if edit_message_id:
-		if not prompt and automatic_paste is None:
-			raise AppError(422, "EMPTY_MESSAGE", "Введите изменённый текст сообщения")
-		source_user_message = db.scalar(
-			select(Message).options(selectinload(Message.attachments)).where(
-				Message.id == edit_message_id,
-				Message.conversation_id == conversation.id,
-				Message.role == "user",
+	async with pending_message_attachments(db) as pending_files:
+		if edit_message_id:
+			if not prompt and automatic_paste is None:
+				raise AppError(422, "EMPTY_MESSAGE", "Введите изменённый текст сообщения")
+			source_user_message = db.scalar(
+				select(Message).options(selectinload(Message.attachments)).where(
+					Message.id == edit_message_id,
+					Message.conversation_id == conversation.id,
+					Message.role == "user",
+				)
 			)
-		)
-		if source_user_message is None:
-			raise AppError(404, "MESSAGE_NOT_FOUND", "Сообщение для редактирования не найдено")
-		branch_group_id = source_user_message.branch_group_id or source_user_message.id
-		select_branch_variant(db, conversation.id, branch_group_id, None)
-		user_message = Message(
-			conversation_id=conversation.id,
-			role="user",
-			content=prompt,
-			status="done",
-			branch_group_id=branch_group_id,
-			reply_to_id=parent_ids.get(source_user_message.id),
-			is_active=True,
-			search_mode=search_mode,
-			model_id=chat_model.id,
-		)
-		db.add(user_message)
-		db.flush()
-		await copy_message_attachments(db, user.id, source_user_message, user_message)
-	elif retry_message_id:
-		source_user_message = db.scalar(
-			select(Message).options(selectinload(Message.attachments)).where(
-				Message.id == retry_message_id,
-				Message.conversation_id == conversation.id,
-				Message.role == "user",
-			)
-		)
-		if source_user_message is None:
-			raise AppError(404, "MESSAGE_NOT_FOUND", "Сообщение для повтора не найдено")
-		prompt = source_user_message.content
-		if source_user_message.search_mode != "none":
-			search_mode = source_user_message.search_mode
-			web_search = search_mode == "web"
-		user_message = Message(
-			conversation_id=conversation.id,
-			role="user",
-			content=prompt,
-			status="done",
-			reply_to_id=active_parent_id,
-			search_mode=search_mode,
-			model_id=chat_model.id,
-		)
-		db.add(user_message)
-		db.flush()
-		user_message.branch_group_id = user_message.id
-		await copy_message_attachments(db, user.id, source_user_message, user_message)
-	else:
-		if not prompt and not files and automatic_paste is None:
-			raise AppError(422, "EMPTY_MESSAGE", "Введите сообщение или прикрепите файл")
-		if estimate_tokens(prompt) > settings.max_input_tokens // 2:
-			raise AppError(413, "MESSAGE_TOO_LARGE", "Сообщение слишком большое")
-		user_message = Message(
-			conversation_id=conversation.id,
-			role="user",
-			content=prompt,
-			status="done",
-			reply_to_id=active_parent_id,
-			search_mode=search_mode,
-			model_id=chat_model.id,
-		)
-		db.add(user_message)
-		db.flush()
-		user_message.branch_group_id = user_message.id
-
-		await store_message_attachments(
-			db, user.id, user_message, files, automatic_paste, client=chat_providers.client, request_id=request_id,
-		)
-
-		if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
-			fallback_source = title_source or prompt or files[0].filename or "Новый чат"
-			conversation.title = await _generate_chat_title(
-				title_source,
-				fallback_source,
-				user_id=user.id,
+			if source_user_message is None:
+				raise AppError(404, "MESSAGE_NOT_FOUND", "Сообщение для редактирования не найдено")
+			branch_group_id = source_user_message.branch_group_id or source_user_message.id
+			select_branch_variant(db, conversation.id, branch_group_id, None)
+			user_message = Message(
 				conversation_id=conversation.id,
-				correlation_id=request_id,
+				role="user",
+				content=prompt,
+				status="done",
+				branch_group_id=branch_group_id,
+				reply_to_id=parent_ids.get(source_user_message.id),
+				is_active=True,
+				search_mode=search_mode,
+				model_id=chat_model.id,
 			)
-		conversation.updated_at = utc_now()
-		db.commit()
-		if files or automatic_paste is not None:
-			defer_activity_event(
-				user_id=user.id,
-				event_type="file.uploaded",
-				resource_type="conversation",
-				resource_id=conversation.id,
-				correlation_id=request_id,
+			db.add(user_message)
+			db.flush()
+			await copy_message_attachments(db, user.id, source_user_message, user_message, pending_files=pending_files)
+		elif retry_message_id:
+			source_user_message = db.scalar(
+				select(Message).options(selectinload(Message.attachments)).where(
+					Message.id == retry_message_id,
+					Message.conversation_id == conversation.id,
+					Message.role == "user",
+				)
 			)
-		user_message = db.scalar(select(Message).options(selectinload(Message.attachments), selectinload(Message.ratings)).where(Message.id == user_message.id))
+			if source_user_message is None:
+				raise AppError(404, "MESSAGE_NOT_FOUND", "Сообщение для повтора не найдено")
+			prompt = source_user_message.content
+			if source_user_message.search_mode != "none":
+				search_mode = source_user_message.search_mode
+				web_search = search_mode == "web"
+			user_message = Message(
+				conversation_id=conversation.id,
+				role="user",
+				content=prompt,
+				status="done",
+				reply_to_id=active_parent_id,
+				search_mode=search_mode,
+				model_id=chat_model.id,
+			)
+			db.add(user_message)
+			db.flush()
+			user_message.branch_group_id = user_message.id
+			await copy_message_attachments(db, user.id, source_user_message, user_message, pending_files=pending_files)
+		else:
+			if not prompt and not files and automatic_paste is None:
+				raise AppError(422, "EMPTY_MESSAGE", "Введите сообщение или прикрепите файл")
+			if estimate_tokens(prompt) > settings.max_input_tokens // 2:
+				raise AppError(413, "MESSAGE_TOO_LARGE", "Сообщение слишком большое")
+			user_message = Message(
+				conversation_id=conversation.id,
+				role="user",
+				content=prompt,
+				status="done",
+				reply_to_id=active_parent_id,
+				search_mode=search_mode,
+				model_id=chat_model.id,
+			)
+			db.add(user_message)
+			db.flush()
+			user_message.branch_group_id = user_message.id
 
-	assistant_message = Message(
-		conversation_id=conversation.id,
-		role="assistant",
-		content="",
-		status="streaming",
-		reply_to_id=user_message.id,
-		model_id=chat_model.id,
-	)
-	db.add(assistant_message)
-	conversation.updated_at = utc_now()
-	db.commit()
-	assistant_id = assistant_message.id
-	generation_run, _created = get_or_create_generation_run(
-		user_id=user.id,
-		conversation_id=conversation.id,
-		branch_anchor_message_id=user_message.id,
-		assistant_message_id=assistant_id,
-		idempotency_key=idempotency_key,
-		provider=chat_model.provider,
-		model=chat_model.provider_model,
-		correlation_id=request_id,
+			await store_message_attachments(
+				db, user.id, user_message, files, automatic_paste, client=chat_providers.client, request_id=request_id, pending_files=pending_files,
+			)
+
+			if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
+				fallback_source = title_source or prompt or files[0].filename or "Новый чат"
+				conversation.title = await _generate_chat_title(
+					title_source,
+					fallback_source,
+					user_id=user.id,
+					conversation_id=conversation.id,
+					correlation_id=request_id,
+				)
+			conversation.updated_at = utc_now()
+
+		assistant_message = Message(
+			conversation_id=conversation.id,
+			role="assistant",
+			content="",
+			status="streaming",
+			reply_to_id=user_message.id,
+			model_id=chat_model.id,
+		)
+		db.add(assistant_message)
+		conversation.updated_at = utc_now()
+		db.flush()
+		assistant_id = assistant_message.id
+		generation_run, _created = get_or_create_generation_run(
+			user_id=user.id,
+			conversation_id=conversation.id,
+			branch_anchor_message_id=user_message.id,
+			assistant_message_id=assistant_id,
+			idempotency_key=idempotency_key,
+			provider=chat_model.provider,
+			model=chat_model.provider_model,
+			correlation_id=request_id,
+			db=db,
+		)
+		db.commit()
+	if not retry_message_id and not edit_message_id and (files or automatic_paste is not None):
+		defer_activity_event(
+			user_id=user.id,
+			event_type="file.uploaded",
+			resource_type="conversation",
+			resource_id=conversation.id,
+			correlation_id=request_id,
+		)
+	user_message = db.scalar(
+		select(Message).options(selectinload(Message.attachments), selectinload(Message.ratings))
+		.where(Message.id == user_message.id)
 	)
 	try:
 		file_generation = bool(FILE_REQUEST_PATTERN.search(prompt))

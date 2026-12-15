@@ -3,7 +3,8 @@ import logging
 import mimetypes
 import re
 import time
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -19,12 +20,12 @@ from .ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
 from .auth import get_current_user
 from .config import settings
 from .conversations import EMOJI_PATTERN, attachment_payload
-from .database import get_db
+from .database import SessionLocal, get_db
 from .errors import AppError
 from .file_processing import ExtractedFile, extract_text, image_to_data_url, is_image_file, validate_file_name
 from .groq_diagnostics import is_groq_provider_error, log_groq_api_error
 from .markdown_files import split_markdown_title, unique_markdown_file_name
-from .models import Attachment, Conversation, DocumentChunk, Message, User, utc_now
+from .models import Attachment, Conversation, DocumentChunk, KnowledgeItem, Message, User, utc_now
 from .observability import record_activity_event
 from .rag import chunk_text
 from .storage import FileStorage, build_storage_key, get_file_storage
@@ -56,6 +57,40 @@ LANGUAGE_EXTENSIONS = {
 	"sql": ".sql", "swift": ".swift", "typescript": ".ts", "ts": ".ts", "tsx": ".tsx",
 	"xml": ".xml", "yaml": ".yaml", "yml": ".yml",
 }
+
+PendingAttachmentFiles = list[tuple[FileStorage, str]]
+
+
+@asynccontextmanager
+async def pending_message_attachments(db: Session) -> AsyncIterator[PendingAttachmentFiles]:
+	"""Compensate only newly allocated files when message/run creation fails."""
+	pending_files: PendingAttachmentFiles = []
+	try:
+		yield pending_files
+	except BaseException:
+		try:
+			db.rollback()
+		except Exception as error:
+			logger.warning("Message rollback failed: error_type=%s", type(error).__name__)
+		if pending_files:
+			keys = {key for _storage, key in pending_files}
+			try:
+				# A commit error can have an uncertain outcome. Never delete a referenced object.
+				with SessionLocal() as verification:
+					referenced = set(verification.scalars(select(Attachment.storage_key).where(Attachment.storage_key.in_(keys))))
+					for column in (KnowledgeItem.storage_key, KnowledgeItem.current_storage_key):
+						referenced.update(verification.scalars(select(column).where(column.in_(keys))))
+			except Exception as error:
+				logger.warning("Attachment rollback reference check failed: error_type=%s", type(error).__name__)
+			else:
+				for storage, key in reversed(pending_files):
+					if key in referenced:
+						continue
+					try:
+						await storage.delete(key)
+					except Exception as error:
+						logger.warning("Attachment rollback cleanup failed: storage_key=%s error_type=%s", key, type(error).__name__)
+		raise
 
 
 def prepare_message_attachments(
@@ -197,10 +232,13 @@ async def _store_extracted_attachment(
 	content_type: str,
 	content: bytes,
 	extracted: ExtractedFile,
+	pending_files: PendingAttachmentFiles,
 ) -> None:
 	attachment_id = str(uuid4())
 	storage_key = build_storage_key(user_id, "conversations", message.conversation_id, message.id)
-	await get_file_storage().save(storage_key, content, content_type)
+	storage = get_file_storage()
+	pending_files.append((storage, storage_key))
+	await storage.save(storage_key, content, content_type)
 	attachment = Attachment(
 		id=attachment_id,
 		conversation_id=message.conversation_id,
@@ -233,6 +271,7 @@ async def store_message_attachments(
 	*,
 	client: AsyncGroq | None,
 	request_id: str,
+	pending_files: PendingAttachmentFiles,
 ) -> None:
 	total_size = 0
 	for upload in files:
@@ -255,7 +294,7 @@ async def store_message_attachments(
 			raise AppError(422, "FILE_PROCESSING_FAILED", f"Не удалось обработать файл {file_name}") from error
 		finally:
 			await upload.close()
-		await _store_extracted_attachment(db, user_id, message, file_name, content_type, content, extracted)
+		await _store_extracted_attachment(db, user_id, message, file_name, content_type, content, extracted, pending_files)
 
 	if automatic_paste is not None:
 		file_name, content = automatic_paste
@@ -273,7 +312,7 @@ async def store_message_attachments(
 			conversation_id=message.conversation_id,
 			correlation_id=request_id,
 		)
-		await _store_extracted_attachment(db, user_id, message, file_name, "text/plain", content, extracted)
+		await _store_extracted_attachment(db, user_id, message, file_name, "text/plain", content, extracted, pending_files)
 
 
 async def _read_attachment(attachment: Attachment, storage: FileStorage | None = None) -> bytes:
@@ -284,12 +323,15 @@ async def _read_attachment(attachment: Attachment, storage: FileStorage | None =
 	return await asyncio.to_thread(Path(attachment.storage_path).read_bytes)
 
 
-async def copy_message_attachments(db: Session, user_id: str, source: Message, target: Message) -> None:
+async def copy_message_attachments(
+	db: Session, user_id: str, source: Message, target: Message, *, pending_files: PendingAttachmentFiles,
+) -> None:
 	storage = get_file_storage()
 	for source_attachment in source.attachments:
 		content = await _read_attachment(source_attachment, storage)
 		attachment_id = str(uuid4())
 		storage_key = build_storage_key(user_id, "conversations", target.conversation_id, target.id)
+		pending_files.append((storage, storage_key))
 		await storage.save(storage_key, content, source_attachment.content_type)
 		db.add(Attachment(
 			id=attachment_id,
