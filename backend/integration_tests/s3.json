@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "velorian-integration-only",
+      "credentials": [
+        {"accessKey": "velorian_test", "secretKey": "velorian_test_only_s3"}
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

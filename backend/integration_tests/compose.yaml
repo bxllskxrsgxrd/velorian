@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_DB: velorian_integration
+      POSTGRES_USER: velorian_test
+      POSTGRES_PASSWORD: velorian_test_only
+    ports:
+      - "127.0.0.1:55439:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U velorian_test -d velorian_integration"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  s3:
+    image: chrislusf/seaweedfs:latest@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    command: server -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -dir=/data -ip=localhost -ip.bind=0.0.0.0
+    volumes:
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "127.0.0.1:59009:9000"
+    tmpfs:
+      - /data
