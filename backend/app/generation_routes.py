@@ -425,6 +425,26 @@ async def stream_chat(
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
 ):
+	async with generation_task_manager.serialize_request(user.id, _generation_idempotency_key(_request_id(request))):
+		return await _start_chat(
+			request, conversation_id, prompt, web_search, search_mode, model_id,
+			retry_message_id, edit_message_id, files, user, db,
+		)
+
+
+async def _start_chat(
+	request: Request,
+	conversation_id: str,
+	prompt: str,
+	web_search: bool,
+	search_mode: Literal["none", "web", "knowledge"],
+	model_id: str,
+	retry_message_id: str | None,
+	edit_message_id: str | None,
+	files: list[UploadFile],
+	user: User,
+	db: Session,
+):
 	rate_limiter.check(f"chat:{user.id}")
 	chat_model = _chat_providers().resolve_model(model_id)
 	conversation = _owned_conversation(db, conversation_id, user.id)

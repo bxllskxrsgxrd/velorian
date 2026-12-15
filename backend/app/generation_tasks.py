@@ -1,8 +1,8 @@
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -44,6 +44,12 @@ def _log_interrupted_generation_runs(run_ids: list[str]) -> None:
 
 
 @dataclass
+class _GenerationRequestLock:
+	lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+	users: int = 0
+
+
+@dataclass
 class _ManagedGeneration:
 	task: asyncio.Task[None] | None = None
 	subscribers: set[asyncio.Queue[GenerationEvent]] = field(default_factory=set)
@@ -61,6 +67,21 @@ class GenerationTaskManager:
 
 	def __init__(self) -> None:
 		self._active: dict[str, _ManagedGeneration] = {}
+		self._request_locks: dict[tuple[str, str], _GenerationRequestLock] = {}
+
+	@asynccontextmanager
+	async def serialize_request(self, user_id: str, idempotency_key: str) -> AsyncIterator[None]:
+		"""Serialize preparation of duplicate deliveries in the supported single-worker process."""
+		key = (user_id, idempotency_key)
+		gate = self._request_locks.setdefault(key, _GenerationRequestLock())
+		gate.users += 1
+		try:
+			async with gate.lock:
+				yield
+		finally:
+			gate.users -= 1
+			if gate.users == 0:
+				self._request_locks.pop(key, None)
 
 	@staticmethod
 	def _event_payload(event: bytes) -> dict[str, object] | None:
