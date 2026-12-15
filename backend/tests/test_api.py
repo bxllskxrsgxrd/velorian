@@ -837,7 +837,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 	assert expected_summary_text is not None
 	assert {
 		"role": "system",
-		"content": branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text,
+		"content": branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + "SUMMARY_OLD_ACTIVE",
 	} in main_context
 	final_context_log = next(
 		record.getMessage() for record in reversed(caplog.records)
@@ -848,7 +848,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 		next(part for part in final_context_log.split() if part.startswith("summary_tokens=")).split("=", 1)[1]
 	)
 	assert final_summary_tokens == chat_context.estimate_tokens(
-		branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text
+		branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + "SUMMARY_OLD_ACTIVE"
 	)
 
 	with SessionLocal() as db:
@@ -1825,11 +1825,7 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 			message["content"] for message in actual_calls[prompt]["messages"]
 			if message["role"] == "system" and message["content"].startswith(branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX)
 		]
-		expected_branch_summary = branch_summaries._attach_branch_summary_protected_facts(
-			f"{branch}_SUMMARY_{1 if prompt.endswith('_1') else 2}",
-			branch_summaries._new_branch_summary_protected_facts(),
-		)
-		assert expected_branch_summary is not None
+		expected_branch_summary = f"{branch}_SUMMARY_{1 if prompt.endswith('_1') else 2}"
 		assert summary_messages == [
 			branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX
 			+ expected_branch_summary
@@ -1861,6 +1857,10 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 		))
 		assert len(summaries) == 4
 		for summary in summaries:
+			facts, valid = branch_summaries._parse_branch_summary_protected_facts(summary.summary_text)
+			assert valid
+			assert branch_summaries.BRANCH_SUMMARY_PROTECTED_FACTS_START in summary.summary_text
+			assert not (facts.entities or facts.identifiers or facts.measurements)
 			branch = "LEFT" if summary.summary_text.startswith("LEFT_") else "RIGHT"
 			own_path = left_path if branch == "LEFT" else right_path
 			other_path = right_path if branch == "LEFT" else left_path
@@ -2034,7 +2034,9 @@ def test_chat_context_builder_limits_history_by_total_context_budget(authenticat
 
 	with caplog.at_level("INFO", logger="uvicorn.error"):
 		for prompt in ("A" * 120, "B" * 8, "C" * 4, current_prompt):
-			authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": prompt})
+			response = authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": prompt})
+			assert response.status_code == 200
+			assert '"type": "done"' in response.text
 
 	selected_messages = completions.stream_calls[-1]["messages"]
 	assert selected_messages[0] == {"role": "system", "content": chat_context.CHAT_PROMPT}

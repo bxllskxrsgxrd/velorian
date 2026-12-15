@@ -433,6 +433,17 @@ def _strip_branch_summary_protected_facts(text: str) -> str:
 	return re.sub(r"\n{3,}", "\n\n", without_markers).strip()
 
 
+def _branch_summary_context_text(text: str) -> str:
+	"""Omit a verified empty registry only from the provider context."""
+	if BRANCH_SUMMARY_PROTECTED_FACTS_START not in text:
+		return text
+	facts, valid = _parse_branch_summary_protected_facts(text)
+	if not valid or facts.entities or facts.identifiers or facts.measurements:
+		return text
+	# Keep the canonical registry in storage and in subsequent summary requests.
+	return _strip_branch_summary_protected_facts(text)
+
+
 def _collect_branch_summary_protected_facts(
 	existing_summary: BranchSummary | BranchSummaryDraft | None,
 	new_messages: list[Message | BranchSummaryInput],

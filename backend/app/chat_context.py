@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .ai_usage import ai_usage_logger
-from .branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX, _latest_applicable_branch_summary
+from .branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX, _branch_summary_context_text, _latest_applicable_branch_summary
 from .chat_branches import _message_parent_ids, _message_path
 from .config import settings
 from .errors import AppError
@@ -189,7 +189,7 @@ def build_chat_context(
 	summary_message = (
 		{
 			"role": "system",
-			"content": BRANCH_SUMMARY_CONTEXT_PREFIX + branch_summary.summary_text,
+			"content": BRANCH_SUMMARY_CONTEXT_PREFIX + _branch_summary_context_text(branch_summary.summary_text),
 		}
 		if branch_summary is not None
 		else None
