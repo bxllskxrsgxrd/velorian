@@ -1,8 +1,10 @@
 import json
 import logging
 from dataclasses import replace
+from datetime import datetime
 
 import httpx
+import pytest
 from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 from app import groq_diagnostics
@@ -175,21 +177,93 @@ def test_logs_connection_and_timeout_without_a_response(monkeypatch, caplog):
 	assert "connection_secret" not in caplog.text
 
 
-def test_detailed_diagnostics_are_disabled_outside_development(monkeypatch, caplog):
-	_enable_debug(monkeypatch, app_env="production")
-	request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
-	error = APIConnectionError(message="must not be logged", request=request)
+@pytest.mark.parametrize(("app_env", "debug"), [
+	("production", True),
+	("production", False),
+	("test", True),
+	("staging", True),
+	("development", False),
+])
+@pytest.mark.parametrize(("error_kind", "status", "error_code"), [
+	("connection", "error", "APIConnectionError"),
+	("timeout", "error", "APITimeoutError"),
+	("status", "413", "rate_limit_exceeded"),
+])
+def test_detailed_diagnostics_are_disabled_outside_development(
+	monkeypatch, caplog, app_env, debug, error_kind, status, error_code,
+):
+	monkeypatch.setattr(
+		groq_diagnostics, "settings",
+		replace(groq_diagnostics.settings, app_env=app_env, groq_debug_errors=debug),
+	)
+	request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions", headers={
+		"Authorization": "Bearer gsk_request_secret",
+		"Cookie": "session=cookie_secret",
+	})
+	if error_kind == "connection":
+		error = APIConnectionError(message="must not be logged gsk_sdk_secret", request=request)
+	elif error_kind == "timeout":
+		error = APITimeoutError(request)
+	else:
+		error = APIStatusError(
+			"must not be logged gsk_sdk_secret",
+			response=httpx.Response(413, request=request, headers={
+				"x-request-id": "private-provider-id", "retry-after": "5",
+			}),
+			body={"error": {
+				"message": "must not be logged; prompt: 'private user prompt'; gsk_provider_secret",
+				"type": "tokens",
+				"code": "rate_limit_exceeded",
+			}},
+		)
+	options = {"messages": [{"role": "user", "content": "private user prompt"}], "max_completion_tokens": 1024}
+	logger = logging.getLogger("velorian")
 
 	with caplog.at_level(logging.ERROR, logger="velorian"):
 		groq_diagnostics.log_groq_api_error(
-			logging.getLogger("velorian"),
+			logger,
 			error,
 			purpose="chat",
 			task_type="chat",
 			provider="groq",
 			model="test-model",
-			latency_ms=1,
+			latency_ms=1.234,
+			request_options=options,
+			correlation_id="local-correlation",
+			attempt="full",
+		)
+	# Include warnings so an accidentally enabled fallback diagnostic is visible.
+	with caplog.at_level(logging.WARNING, logger="velorian"):
+		groq_diagnostics.log_compact_fallback_started(
+			logger, correlation_id="local-correlation", error=error,
+			full_request_options=options, compact_request_options=options, reason="private reason",
+		)
+		groq_diagnostics.log_compact_fallback_result(
+			logger, correlation_id="local-correlation", result="error", latency_ms=1.234, error=error,
 		)
 
-	assert "must not be logged" not in caplog.text
-	assert not caplog.records
+	assert len(caplog.records) == 1
+	record = caplog.records[0]
+	assert record.name == "velorian.observability"
+	assert record.levelno == logging.ERROR
+	assert record.exc_info is None
+	event = json.loads(record.getMessage())
+	assert datetime.fromisoformat(event.pop("timestamp")).tzinfo is not None
+	assert event == {
+		"event": "GROQ_API_ERROR",
+		"level": "ERROR",
+		"correlation_id": "local-correlation",
+		"purpose": "chat",
+		"provider": "groq",
+		"model": "test-model",
+		"status": status,
+		"error_code": error_code,
+		"latency_ms": 1.23,
+		"task_type": "chat",
+		"attempt": "full",
+	}
+	for sensitive in (
+		"must not be logged", "private user prompt", "private-provider-id", "private reason",
+		"gsk_request_secret", "cookie_secret", "gsk_sdk_secret", "gsk_provider_secret",
+	):
+		assert sensitive not in caplog.text

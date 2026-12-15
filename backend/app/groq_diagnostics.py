@@ -229,6 +229,7 @@ def log_groq_api_error(
 	correlation_id: str | None = None,
 	attempt: str | None = None,
 ) -> None:
+	"""Always emit safe telemetry. Detailed diagnostics require development and the debug flag."""
 	if not is_groq_diagnostic_error(error):
 		return
 	metadata = groq_error_metadata(error)
