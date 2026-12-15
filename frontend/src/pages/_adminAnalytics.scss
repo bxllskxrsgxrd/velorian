@@ -1,0 +1,37 @@
+.admin-analytics .profile-analytics__filters {
+	grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+}
+
+.admin-analytics .profile-analytics__filters label {
+	display: grid;
+	gap: 6px;
+	color: var(--color-text-secondary);
+	font-size: 12px;
+}
+
+.admin-analytics .profile-analytics__filters input {
+	min-width: 0;
+	min-height: 40px;
+	padding: 9px 11px;
+	border: 1px solid var(--color-border);
+	border-radius: 10px;
+	color: var(--color-text-primary);
+	background: color-mix(in srgb, var(--color-bg-canvas) 45%, transparent);
+	font: inherit;
+}
+
+.admin-analytics .profile-analytics__filters input:focus-visible {
+	outline: none;
+	box-shadow: var(--focus-ring);
+}
+
+.admin-analytics a {
+	color: var(--color-accent);
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}
+
+.admin-analytics a:focus-visible {
+	outline: none;
+	box-shadow: var(--focus-ring);
+}

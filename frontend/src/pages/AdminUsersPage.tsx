@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { listAdminUsers, updateAdminUserRole } from '../api/adminApi';
 import { AdminShell } from '../components/Admin/AdminShell';
 import { ModalDialog } from '../components/ui/ModalDialog/ModalDialog';
@@ -113,7 +114,7 @@ export function AdminUsersPage({ currentUser }: { currentUser: AuthUser }) {
 						<div className="admin-users__table-wrap">
 							<table className="admin-users__table">
 								<thead>
-									<tr><th>Логин</th><th>Email</th><th>Роль</th>{currentUser.role === 'owner' && <th>Действие</th>}</tr>
+									<tr><th>Логин</th><th>Email</th><th>Роль</th><th>Аналитика</th>{currentUser.role === 'owner' && <th>Действие</th>}</tr>
 								</thead>
 								<tbody>
 									{result.users.map((user) => {
@@ -123,6 +124,7 @@ export function AdminUsersPage({ currentUser }: { currentUser: AuthUser }) {
 												<td data-label="Логин"><strong>{user.login}</strong></td>
 												<td data-label="Email">{user.email}</td>
 												<td data-label="Роль"><RoleBadge role={user.role} /></td>
+												<td data-label="Аналитика"><Link aria-label={`Использование AI ${user.login}`} to={`/admin/users/${encodeURIComponent(user.id)}/usage`}>Использование AI</Link>{' · '}<Link aria-label={`Активность ${user.login}`} to={`/admin/users/${encodeURIComponent(user.id)}/activity`}>Активность</Link></td>
 												{currentUser.role === 'owner' && (
 													<td data-label="Действие">
 														{user.role === 'owner' ? (

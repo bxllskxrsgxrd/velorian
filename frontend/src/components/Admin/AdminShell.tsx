@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { SettingsShell } from '../ChatSidebar/SettingsShell';
 import { LockIcon, UserIcon } from '../icons/AppIcons';
 
-type AdminSection = 'overview' | 'users';
+type AdminSection = 'overview' | 'users' | 'usage' | 'activity';
 
 type AdminShellProps = {
 	section: AdminSection;
@@ -16,7 +16,7 @@ export function AdminShell({ section, title, description, children }: AdminShell
 	const navigate = useNavigate();
 	const location = useLocation();
 
-	function openSection(path: '/admin' | '/admin/users') {
+	function openSection(path: '/admin' | '/admin/users' | '/admin/usage' | '/admin/activity') {
 		navigate(path, { state: location.state });
 	}
 
@@ -46,6 +46,10 @@ export function AdminShell({ section, title, description, children }: AdminShell
 						<UserIcon aria-hidden="true" />
 						<span>Пользователи</span>
 					</button>
+					{([['usage', '/admin/usage', 'Использование AI'], ['activity', '/admin/activity', 'Активность']] as const).map(([key, path, label]) => (
+						<button key={key} type="button" className={section === key ? 'chat-sidebar__settings-nav-item--active' : undefined}
+							aria-current={section === key ? 'page' : undefined} onClick={() => openSection(path)}>{label}</button>
+					))}
 				</>
 			)}
 		>

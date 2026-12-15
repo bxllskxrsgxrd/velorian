@@ -16,6 +16,7 @@ import { AdminUsersPage } from './pages/AdminUsersPage';
 import { ProfileUsagePage } from './pages/ProfileUsagePage';
 import { ProfileActivityPage } from './pages/ProfileActivityPage';
 import { ProfileSecurityPage } from './pages/ProfileSecurityPage';
+import { AdminUsagePage, AdminActivityPage } from './pages/AdminAnalyticsPages';
 
 const KnowledgePage = lazy(() => import('./pages/KnowledgePage'));
 const KnowledgeEditorPage = lazy(() => import('./pages/KnowledgeEditorPage').then((module) => ({ default: module.KnowledgeEditorPage })));
@@ -80,6 +81,10 @@ function App() {
 		<Route path="/settings/account" element={<Navigate to="/profile" replace state={location.state} />} />
 		<Route path="/admin" element={<RequireAdmin user={user}><AdminPage /></RequireAdmin>} />
 		<Route path="/admin/users" element={<RequireAdmin user={user}><AdminUsersPage currentUser={user} /></RequireAdmin>} />
+		<Route path="/admin/usage" element={<RequireAdmin user={user}><AdminUsagePage /></RequireAdmin>} />
+		<Route path="/admin/activity" element={<RequireAdmin user={user}><AdminActivityPage /></RequireAdmin>} />
+		<Route path="/admin/users/:userId/usage" element={<RequireAdmin user={user}><AdminUsagePage /></RequireAdmin>} />
+		<Route path="/admin/users/:userId/activity" element={<RequireAdmin user={user}><AdminActivityPage /></RequireAdmin>} />
 		<Route path="*" element={<Navigate to="/chat/new" replace />} />
 	</Routes></Suspense>;
 }

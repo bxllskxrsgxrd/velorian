@@ -63,6 +63,8 @@ describe('AdminUsersPage', () => {
 		expect(screen.getByText('User')).toBeInTheDocument();
 		expect(screen.getByText('Admin')).toBeInTheDocument();
 		expect(screen.getByText('Owner')).toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'Использование AI alice' })).toHaveAttribute('href', '/admin/users/user-1/usage');
+		expect(screen.getByRole('link', { name: 'Активность alice' })).toHaveAttribute('href', '/admin/users/user-1/activity');
 		expect(screen.queryByRole('button', { name: 'Назначить администратором' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Снять права администратора' })).not.toBeInTheDocument();
 	});
