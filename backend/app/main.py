@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import inspect
 import json
 import logging
 import re
@@ -18,19 +17,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types as genai_types
-from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
+from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, selectinload
 
 from .admin_users import router as admin_users_router
-from .ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage, _normalize_ai_usage, ai_usage_logger
+from .ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, ai_usage_logger
 from .approaches import router as approaches_router
 from .auth import get_current_user
 from .auth_routes import router as auth_router
-from .branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX, _update_branch_summary
+from .branch_summaries import _update_branch_summary
 from .chat_attachments import (
 	FILE_REQUEST_PATTERN,
 	copy_message_attachments,
@@ -42,7 +39,16 @@ from .chat_attachments import (
 	store_message_attachments,
 )
 from .chat_branches import _active_branch_messages, _message_parent_ids, select_branch_variant
-from .chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX, build_chat_context
+from .chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX as STRUCTURED_MEMORY_CONTEXT_PREFIX, build_chat_context
+from .chat_providers import (
+	ChatModelSpec,
+	ChatProviders,
+	ProviderUsageState,
+	_chat_model_specs,
+	_provider_status_code,
+	_safe_ai_error,
+	_stream_ai_deltas as stream_provider_deltas,
+)
 from .config import settings
 from .conversation_routes import router as conversation_router
 from .conversations import (
@@ -56,10 +62,8 @@ from .database import SessionLocal, engine, get_db, init_database
 from .errors import AppError
 from .groq_diagnostics import (
 	is_groq_provider_error,
-	log_compact_fallback_result,
 	log_compact_fallback_started,
 	log_groq_api_error,
-	provider_request_id,
 )
 from .generation_runs import (
 	InvalidGenerationRunTransition,
@@ -127,21 +131,6 @@ REQUEST_DURATION = Histogram("velorian_http_request_duration_seconds", "HTTP req
 AI_REQUESTS_TOTAL = Counter("velorian_ai_requests_total", "AI requests", ["status", "web_search"])
 AI_DURATION = Histogram("velorian_ai_request_duration_seconds", "AI request duration")
 AI_CONTEXT_RETRIES_TOTAL = Counter("velorian_ai_context_retries_total", "AI requests retried with compact context", ["status"])
-
-
-@dataclass(frozen=True)
-class ChatModelSpec:
-	id: str
-	name: str
-	description: str
-	provider: Literal["groq", "gemini"]
-	provider_model: str
-	badge: str | None = None
-
-
-@dataclass
-class ProviderUsageState:
-	cancelled_status: AIInteractionStatus = "cancelled"
 
 
 GenerationEvent = bytes | None
@@ -363,61 +352,36 @@ class GenerationTaskManager:
 generation_task_manager = GenerationTaskManager()
 
 
-def _chat_model_specs() -> dict[str, ChatModelSpec]:
-	return {
-		"gpt-oss-120b": ChatModelSpec(
-			id="gpt-oss-120b",
-			name="GPT-OSS 120B",
-			description="Лучший баланс качества и скорости",
-			provider="groq",
-			provider_model=settings.groq_model,
-		),
-		"qwen-3.8": ChatModelSpec(
-			id="qwen-3.8",
-			name="Qwen 3.8",
-			description="Рассуждения, код и работа с изображениями",
-			provider="groq",
-			provider_model=settings.groq_qwen_model,
-			badge="Vision",
-		),
-		"gemini-3.8-flash": ChatModelSpec(
-			id="gemini-3.8-flash",
-			name="Gemini 3.8 Flash",
-			description="Быстрые ответы и большой контекст",
-			provider="gemini",
-			provider_model=settings.gemini_model,
-			badge="Google",
-		),
-	}
+def _chat_providers() -> ChatProviders:
+	return ChatProviders(groq=client, gemini=gemini_client, timeout=GENERATION_TOTAL_TIMEOUT_SECONDS)
 
 
-def _chat_model_available(model: ChatModelSpec) -> bool:
-	return client is not None if model.provider == "groq" else gemini_client is not None
-
-
-def _default_chat_model_id() -> str:
-	models = _chat_model_specs()
-	configured = models.get(settings.default_chat_model)
-	if configured is not None and _chat_model_available(configured):
-		return configured.id
-	return next((model.id for model in models.values() if _chat_model_available(model)), "gpt-oss-120b")
-
-
-def _resolve_chat_model(model_id: str | None) -> ChatModelSpec:
-	models = _chat_model_specs()
-	resolved = models.get((model_id or "").strip() or _default_chat_model_id())
-	if resolved is None:
-		raise AppError(422, "AI_MODEL_INVALID", "Выбрана неизвестная AI-модель")
-	if not _chat_model_available(resolved):
-		raise AppError(503, "AI_MODEL_UNAVAILABLE", "Выбранная AI-модель не настроена на сервере")
-	return resolved
-
-
-def _supports_stream_options(create) -> bool:
-	try:
-		return "stream_options" in inspect.signature(create).parameters
-	except (TypeError, ValueError):
-		return False
+def _stream_ai_deltas(
+	messages: list[dict[str, str]],
+	user_id: str,
+	conversation_id: str,
+	web_search: bool,
+	model: ChatModelSpec,
+	*,
+	task_type: AITaskType,
+	prompt_version: str,
+	correlation_id: str | None = None,
+	attempt: str = "full",
+	usage_state: ProviderUsageState | None = None,
+) -> AsyncIterator[str]:
+	return stream_provider_deltas(
+		messages,
+		user_id,
+		conversation_id,
+		web_search,
+		model,
+		providers=_chat_providers(),
+		task_type=task_type,
+		prompt_version=prompt_version,
+		correlation_id=correlation_id,
+		attempt=attempt,
+		usage_state=usage_state,
+	)
 
 
 def _request_id(request: Request) -> str:
@@ -433,49 +397,6 @@ def _error_payload(code: str, message: str, request_id: str, details: dict | Non
 
 def _event(event_type: str, **payload) -> bytes:
 	return (json.dumps({"type": event_type, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
-
-
-def _provider_status_code(error: Exception) -> int | None:
-	status_code = getattr(error, "status_code", None)
-	if status_code is None and isinstance(error, genai_errors.APIError):
-		status_code = getattr(error, "code", None)
-	if status_code is None:
-		status_code = getattr(getattr(error, "response", None), "status_code", None)
-	try:
-		return int(status_code) if status_code is not None else None
-	except (TypeError, ValueError):
-		return None
-
-
-def _safe_ai_error(error: Exception) -> tuple[str, str]:
-	if isinstance(error, RateLimitError):
-		return "AI_RATE_LIMITED", "AI-сервис временно перегружен. Повторите запрос позже."
-	if isinstance(error, APITimeoutError):
-		return "AI_TIMEOUT", "AI-сервис не успел ответить вовремя."
-	if isinstance(error, APIConnectionError):
-		return "AI_UNAVAILABLE", "Не удалось подключиться к AI-сервису."
-	if isinstance(error, APIStatusError):
-		if error.status_code in {401, 403}:
-			return "AI_AUTH_ERROR", "AI-сервис настроен неверно."
-		if error.status_code == 404:
-			return "AI_MODEL_UNAVAILABLE", "Выбранная AI-модель недоступна."
-		if error.status_code in {400, 413, 422}:
-			return "AI_BAD_REQUEST", "AI-сервис отклонил запрос. Возможно, превышен контекст."
-		if error.status_code >= 500:
-			return "AI_SERVICE_ERROR", "AI-сервис временно недоступен. Повторите запрос позже."
-	if isinstance(error, genai_errors.APIError):
-		status_code = _provider_status_code(error) or 0
-		if status_code == 429:
-			return "AI_RATE_LIMITED", "AI-сервис временно перегружен. Повторите запрос позже."
-		if status_code in {401, 403}:
-			return "AI_AUTH_ERROR", "AI-сервис настроен неверно."
-		if status_code == 404:
-			return "AI_MODEL_UNAVAILABLE", "Выбранная AI-модель недоступна."
-		if status_code in {400, 413, 422}:
-			return "AI_BAD_REQUEST", "AI-сервис отклонил запрос. Возможно, превышен контекст."
-		if status_code >= 500:
-			return "AI_SERVICE_ERROR", "AI-сервис временно недоступен. Повторите запрос позже."
-	return "AI_ERROR", "Не удалось получить ответ AI-сервиса."
 
 
 def _compact_ai_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -989,6 +910,7 @@ def api_health():
 
 @app.get(f"{settings.api_prefix}/config", tags=["configuration"])
 def public_config():
+	providers = _chat_providers()
 	models = _chat_model_specs()
 	return {
 		"attachmentLimits": {
@@ -1003,11 +925,11 @@ def public_config():
 				"description": model.description,
 				"provider": model.provider,
 				"badge": model.badge,
-				"available": _chat_model_available(model),
+				"available": providers.model_available(model),
 			}
 			for model in models.values()
 		],
-		"defaultAiModelId": _default_chat_model_id(),
+		"defaultAiModelId": providers.default_model_id(),
 	}
 
 
@@ -1018,10 +940,11 @@ def health_ready():
 			connection.execute(text("SELECT 1"))
 	except Exception as error:
 		raise AppError(503, "DATABASE_UNAVAILABLE", "База данных недоступна") from error
+	providers = _chat_providers()
 	if client is None and gemini_client is None:
 		raise AppError(503, "AI_NOT_CONFIGURED", "AI-сервис не настроен")
 	return {"status": "ready", "models": [
-		model.provider_model for model in _chat_model_specs().values() if _chat_model_available(model)
+		model.provider_model for model in _chat_model_specs().values() if providers.model_available(model)
 	]}
 
 
@@ -1050,333 +973,6 @@ def activate_message_branch(message_id: str, user: User = Depends(get_current_us
 		conversation.updated_at = utc_now()
 	db.commit()
 	return {"message": _message_payload(message)}
-
-
-def _chat_completion_options(
-	messages: list[dict[str, str]],
-	user_id: str,
-	web_search: bool,
-	model: ChatModelSpec,
-) -> dict:
-	options = {
-		"model": model.provider_model,
-		"messages": messages,
-		"stream": True,
-		"max_completion_tokens": settings.max_output_tokens,
-		"user": user_id,
-		"timeout": GENERATION_TOTAL_TIMEOUT_SECONDS,
-	}
-	if web_search:
-		options["tools"] = [{"type": "browser_search"}]
-	if _supports_stream_options(client.chat.completions.create):
-		options["stream_options"] = {"include_usage": True}
-	return options
-
-
-def _log_final_ai_context(
-	messages: list[dict[str, str]],
-	model: ChatModelSpec,
-	*,
-	correlation_id: str | None,
-	task_type: AITaskType,
-	attempt: str,
-) -> None:
-	current_user_index = next(
-		(index for index in range(len(messages) - 1, -1, -1) if messages[index].get("role") == "user"),
-		None,
-	)
-	system_tokens = 0
-	summary_tokens = 0
-	memory_tokens = 0
-	history_tokens = 0
-	user_tokens = 0
-	for index, message in enumerate(messages):
-		content = message.get("content") or ""
-		tokens = estimate_tokens(content)
-		if message.get("role") == "system":
-			if content.startswith(BRANCH_SUMMARY_CONTEXT_PREFIX):
-				summary_tokens += tokens
-			elif content.startswith(STRUCTURED_MEMORY_CONTEXT_PREFIX):
-				memory_tokens += tokens
-			else:
-				system_tokens += tokens
-		elif index == current_user_index:
-			user_tokens += tokens
-		else:
-			history_tokens += tokens
-	input_tokens = system_tokens + summary_tokens + memory_tokens + history_tokens + user_tokens
-	ai_usage_logger.info(
-		"AI final context correlation_id=%s attempt=%s provider=%s model=%s purpose=chat task_type=%s "
-		"message_count=%s summary_present=%s system_tokens=%s summary_tokens=%s memory_tokens=%s history_tokens=%s "
-		"user_tokens=%s input_tokens=%s context_budget=%s history_budget=%s max_output_tokens=%s",
-		correlation_id or "none",
-		attempt,
-		model.provider,
-		model.provider_model,
-		task_type,
-		len(messages),
-		str(summary_tokens > 0).lower(),
-		system_tokens,
-		summary_tokens,
-		memory_tokens,
-		history_tokens,
-		user_tokens,
-		input_tokens,
-		settings.chat_context_budget,
-		settings.history_token_budget,
-		settings.max_output_tokens,
-	)
-	log_technical_event(
-		"info",
-		"AI_FINAL_CONTEXT",
-		correlation_id=correlation_id,
-		purpose="chat",
-		provider=model.provider,
-		model=model.provider_model,
-		task_type=task_type,
-		attempt=attempt,
-		status="prepared",
-		message_count=len(messages),
-		system_tokens=system_tokens,
-		summary_tokens=summary_tokens,
-		memory_tokens=memory_tokens,
-		history_tokens=history_tokens,
-		user_tokens=user_tokens,
-		input_tokens=input_tokens,
-	)
-
-
-async def _stream_groq_deltas(
-	messages: list[dict[str, str]],
-	user_id: str,
-	conversation_id: str,
-	web_search: bool,
-	model: ChatModelSpec,
-	*,
-	task_type: AITaskType,
-	prompt_version: str,
-	correlation_id: str | None = None,
-	attempt: str = "full",
-	usage_state: ProviderUsageState | None = None,
-) -> AsyncIterator[str]:
-	kwargs = _chat_completion_options(messages, user_id, web_search, model)
-	started = time.perf_counter()
-	usage_event_id = str(uuid4())
-	usage = None
-	status: AIInteractionStatus = "error"
-	stream_provider_request_id = None
-	try:
-		_log_final_ai_context(
-			messages,
-			model,
-			correlation_id=correlation_id,
-			task_type=task_type,
-			attempt=attempt,
-		)
-		stream = await client.chat.completions.create(**kwargs)
-		stream_provider_request_id = provider_request_id(stream)
-		async for chunk in stream:
-			chunk_usage = _normalize_ai_usage(chunk)
-			if chunk_usage is not None:
-				usage = chunk_usage
-			delta = chunk.choices[0].delta.content if chunk.choices else None
-			if delta:
-				yield delta
-		status = "success"
-	except (asyncio.CancelledError, GeneratorExit):
-		status = usage_state.cancelled_status if usage_state is not None else "cancelled"
-		raise
-	except (APIStatusError, APIConnectionError, APITimeoutError) as error:
-		latency_ms = (time.perf_counter() - started) * 1000
-		log_groq_api_error(
-			logger,
-			error,
-			purpose="chat",
-			task_type=task_type,
-			provider="groq",
-			model=model.provider_model,
-			latency_ms=latency_ms,
-			request_options=kwargs,
-			correlation_id=correlation_id,
-			attempt=attempt,
-		)
-		if attempt == "compact" and correlation_id is not None:
-			log_compact_fallback_result(
-				logger,
-				correlation_id=correlation_id,
-				result="error",
-				latency_ms=latency_ms,
-				error=error,
-			)
-		raise
-	except Exception as error:
-		if attempt == "compact" and correlation_id is not None:
-			log_compact_fallback_result(
-				logger,
-				correlation_id=correlation_id,
-				result="error",
-				latency_ms=(time.perf_counter() - started) * 1000,
-				error=error,
-			)
-		raise
-	finally:
-		latency_ms = (time.perf_counter() - started) * 1000
-		_log_ai_usage(
-			usage,
-			purpose="chat",
-			task_type=task_type,
-			provider=model.provider,
-			model=model.provider_model,
-			prompt_version=prompt_version,
-			reasoning_effort=None,
-			status=status,
-			latency_ms=latency_ms,
-			event_id=usage_event_id,
-			user_id=user_id,
-			conversation_id=conversation_id,
-			correlation_id=correlation_id,
-			defer_persistence=True,
-		)
-		if status == "success" and attempt == "compact" and correlation_id is not None:
-			log_compact_fallback_result(
-				logger,
-				correlation_id=correlation_id,
-				result="success",
-				latency_ms=latency_ms,
-				provider_request_id_value=stream_provider_request_id,
-			)
-
-
-def _gemini_request_parts(
-	messages: list[dict[str, str]],
-	web_search: bool,
-) -> tuple[list[genai_types.Content], genai_types.GenerateContentConfig]:
-	system_instruction = "\n\n".join(
-		message["content"] for message in messages if message.get("role") == "system" and message.get("content")
-	)
-	contents = [
-		genai_types.Content(
-			role="model" if message.get("role") == "assistant" else "user",
-			parts=[genai_types.Part.from_text(text=message.get("content") or "")],
-		)
-		for message in messages
-		if message.get("role") in {"user", "assistant"}
-	]
-	tools = [genai_types.Tool(google_search=genai_types.GoogleSearch())] if web_search else None
-	config = genai_types.GenerateContentConfig(
-		system_instruction=system_instruction or None,
-		max_output_tokens=settings.max_output_tokens,
-		tools=tools,
-	)
-	return contents, config
-
-
-def _gemini_usage(value) -> dict[str, int | None] | None:
-	usage = getattr(value, "usage_metadata", None)
-	if usage is None:
-		return None
-	return {
-		"input_tokens": _first_token_value(getattr(usage, "prompt_token_count", None)),
-		"cached_tokens": _first_token_value(getattr(usage, "cached_content_token_count", None)),
-		"output_tokens": _first_token_value(getattr(usage, "candidates_token_count", None)),
-	}
-
-
-async def _stream_gemini_deltas(
-	messages: list[dict[str, str]],
-	user_id: str,
-	conversation_id: str,
-	web_search: bool,
-	model: ChatModelSpec,
-	*,
-	task_type: AITaskType,
-	prompt_version: str,
-	correlation_id: str | None = None,
-	usage_state: ProviderUsageState | None = None,
-) -> AsyncIterator[str]:
-	if gemini_client is None:
-		raise AppError(503, "AI_MODEL_UNAVAILABLE", "Gemini не настроена на сервере")
-	contents, config = _gemini_request_parts(messages, web_search)
-	started = time.perf_counter()
-	usage_event_id = str(uuid4())
-	usage = None
-	status: AIInteractionStatus = "error"
-	try:
-		stream = await gemini_client.models.generate_content_stream(
-			model=model.provider_model,
-			contents=contents,
-			config=config,
-		)
-		async for chunk in stream:
-			chunk_usage = _gemini_usage(chunk)
-			if chunk_usage is not None:
-				usage = chunk_usage
-			content = getattr(chunk, "text", None)
-			if content:
-				yield content
-		status = "success"
-	except (asyncio.CancelledError, GeneratorExit):
-		status = usage_state.cancelled_status if usage_state is not None else "cancelled"
-		raise
-	finally:
-		_log_ai_usage(
-			usage,
-			purpose="chat",
-			task_type=task_type,
-			provider=model.provider,
-			model=model.provider_model,
-			prompt_version=prompt_version,
-			reasoning_effort=None,
-			status=status,
-			latency_ms=(time.perf_counter() - started) * 1000,
-			event_id=usage_event_id,
-			user_id=user_id,
-			conversation_id=conversation_id,
-			correlation_id=correlation_id,
-			defer_persistence=True,
-		)
-
-
-async def _stream_ai_deltas(
-	messages: list[dict[str, str]],
-	user_id: str,
-	conversation_id: str,
-	web_search: bool,
-	model: ChatModelSpec,
-	*,
-	task_type: AITaskType,
-	prompt_version: str,
-	correlation_id: str | None = None,
-	attempt: str = "full",
-	usage_state: ProviderUsageState | None = None,
-) -> AsyncIterator[str]:
-	if model.provider == "gemini":
-		async for delta in _stream_gemini_deltas(
-			messages,
-			user_id,
-			conversation_id,
-			web_search,
-			model,
-			task_type=task_type,
-			prompt_version=prompt_version,
-			correlation_id=correlation_id,
-			usage_state=usage_state,
-		):
-			yield delta
-		return
-	async for delta in _stream_groq_deltas(
-		messages,
-		user_id,
-		conversation_id,
-		web_search,
-		model,
-		task_type=task_type,
-		prompt_version=prompt_version,
-		correlation_id=correlation_id,
-		attempt=attempt,
-		usage_state=usage_state,
-	):
-		yield delta
 
 
 @dataclass(frozen=True)
@@ -1631,12 +1227,13 @@ async def _execute_chat_generation(
 				getattr(error, "status_code", None),
 				spec.request_id,
 			)
+			providers = _chat_providers()
 			log_compact_fallback_started(
 				logger,
 				correlation_id=spec.request_id,
 				error=error,
-				full_request_options=_chat_completion_options(spec.ai_messages, spec.user_id, spec.web_search, spec.model),
-				compact_request_options=_chat_completion_options(compact_messages, spec.user_id, spec.web_search, spec.model),
+				full_request_options=providers.chat_completion_options(spec.ai_messages, spec.user_id, spec.web_search, spec.model),
+				compact_request_options=providers.chat_completion_options(compact_messages, spec.user_id, spec.web_search, spec.model),
 				reason="retryable_provider_status_without_partial_output",
 			)
 			AI_CONTEXT_RETRIES_TOTAL.labels("started").inc()
@@ -2083,7 +1680,7 @@ async def stream_chat(
 	db: Session = Depends(get_db),
 ):
 	rate_limiter.check(f"chat:{user.id}")
-	chat_model = _resolve_chat_model(model_id)
+	chat_model = _chat_providers().resolve_model(model_id)
 	conversation = _owned_conversation(db, conversation_id, user.id)
 	request_id = _request_id(request)
 	idempotency_key = _generation_idempotency_key(request_id)

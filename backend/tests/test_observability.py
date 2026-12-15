@@ -197,7 +197,7 @@ def test_cancelled_provider_usage_distinguishes_stop_timeout_and_interruption(cl
 		usage_state = main_module.ProviderUsageState()
 
 		async def consume():
-			stream = main_module._stream_groq_deltas(
+			stream = main_module._stream_ai_deltas(
 				[{"role": "user", "content": "not logged"}], user.id, conversation.id, False, model,
 				task_type="chat", prompt_version="chat:test", correlation_id=correlation_id,
 				usage_state=usage_state,
@@ -339,7 +339,7 @@ def test_chat_and_each_branch_summary_call_store_separate_actual_usage(client, m
 	)
 
 	async def run_chat():
-		parts = [part async for part in main_module._stream_groq_deltas(
+		parts = [part async for part in main_module._stream_ai_deltas(
 			[{"role": "user", "content": "Не сохранять содержимое"}],
 			user.id,
 			conversation.id,

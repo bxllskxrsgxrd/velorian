@@ -8,14 +8,14 @@ import pytest
 from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 
-from app import branch_summaries, chat_branches, chat_context
+from app import branch_summaries, chat_branches, chat_context, chat_providers
 from app.rag import estimate_tokens
 
 
 def _set_chat_settings(monkeypatch, settings):
 	import app.main as main_module
 
-	for module in (main_module, chat_context, branch_summaries):
+	for module in (main_module, chat_context, branch_summaries, chat_providers):
 		monkeypatch.setattr(module, "settings", settings)
 
 
@@ -430,7 +430,8 @@ def test_public_config_exposes_canonical_attachment_limits(client):
 	assert response.json()["defaultAiModelId"] == "gpt-oss-120b"
 
 
-def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch):
+@pytest.mark.parametrize("web_search", [False, True])
+def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch, web_search):
 	import app.main as main_module
 	from app.config import settings
 
@@ -439,16 +440,18 @@ def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch):
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Qwen"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
-		data={"prompt": "Ответь через Qwen", "model_id": "qwen-3.8"},
+		data={"prompt": "Ответь через Qwen", "model_id": "qwen-3.8", "web_search": web_search},
 	)
 
 	assert '"type": "done"' in response.text
 	assert completions.calls[-1]["model"] == settings.groq_qwen_model
+	assert completions.calls[-1].get("tools") == ([{"type": "browser_search"}] if web_search else None)
 	messages = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"]
 	assert [message["modelId"] for message in messages] == ["qwen-3.8", "qwen-3.8"]
 
 
-def test_stream_uses_selected_gemini_model(authenticated_client, monkeypatch):
+@pytest.mark.parametrize("web_search", [False, True])
+def test_stream_uses_selected_gemini_model(authenticated_client, monkeypatch, web_search):
 	import app.main as main_module
 	from app.config import settings
 
@@ -457,11 +460,16 @@ def test_stream_uses_selected_gemini_model(authenticated_client, monkeypatch):
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Gemini"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
-		data={"prompt": "Ответь через Gemini", "model_id": "gemini-3.8-flash"},
+		data={"prompt": "Ответь через Gemini", "model_id": "gemini-3.8-flash", "web_search": web_search},
 	)
 
 	assert '"type": "done"' in response.text
 	assert gemini.models.calls[-1]["model"] == settings.gemini_model
+	tools = gemini.models.calls[-1]["config"].tools
+	if web_search:
+		assert len(tools) == 1 and tools[0].google_search is not None
+	else:
+		assert tools is None
 	assert "Ответ Gemini" in response.text
 	messages = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"]
 	assert [message["modelId"] for message in messages] == ["gemini-3.8-flash", "gemini-3.8-flash"]
@@ -580,6 +588,37 @@ def test_retries_rejected_history_with_compact_context(authenticated_client, mon
 	assert all(event.input_tokens is None and event.output_tokens is None for event in usage_events)
 	assert "Первый вопрос" not in "\n".join(record.getMessage() for record in caplog.records)
 	assert "Продолжи" not in "\n".join(record.getMessage() for record in caplog.records)
+
+
+def test_no_compact_retry_after_first_delta(authenticated_client, monkeypatch):
+	import app.main as main_module
+
+	class InterruptedCompletions(RecordingCompletions):
+		async def create(self, **kwargs):
+			if not kwargs.get("stream") or not self.calls:
+				return await super().create(**kwargs)
+			self.calls.append(kwargs)
+
+			async def chunks():
+				yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Начало"))])
+				request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+				raise APIStatusError("stream interrupted", response=httpx.Response(503, request=request), body=None)
+
+			return chunks()
+
+	completions = InterruptedCompletions()
+	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Поток"}).json()["conversation"]["id"]
+	url = f"/api/conversations/{conversation_id}/stream"
+	first = authenticated_client.post(url, data={"prompt": "Первый вопрос"})
+	assert '"type": "done"' in first.text
+	response = authenticated_client.post(url, data={"prompt": "Продолжи"})
+	events = [json.loads(line) for line in response.text.splitlines() if line]
+	assert [event["content"] for event in events if event["type"] == "delta"] == ["Начало"]
+	assert events[-1]["type"] == "error"
+	assert events[-1]["code"] == "AI_SERVICE_ERROR"
+	assert len(completions.calls) == 2
+	assert any(message["role"] == "assistant" for message in completions.calls[1]["messages"])
 
 
 def test_provider_rate_limit_and_connection_errors_remain_safe_for_frontend(authenticated_client, monkeypatch):
