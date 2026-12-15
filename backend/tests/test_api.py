@@ -2318,7 +2318,7 @@ def test_qwen_generated_file_uses_selected_model_and_is_downloadable(authenticat
 
 
 def test_file_request_pattern_recognizes_explicit_natural_phrases():
-	from app.main import FILE_REQUEST_PATTERN
+	from app.chat_attachments import FILE_REQUEST_PATTERN
 
 	for prompt in (
 		"Создай мне файлы с результатами",
@@ -2433,7 +2433,7 @@ def test_automatic_title_summarizes_code_request():
 
 
 def test_sanitizes_heading_emoji_without_touching_code():
-	from app.main import _sanitize_markdown_headings
+	from app.chat_attachments import _sanitize_markdown_headings
 
 	content = "##\u202f1️⃣ 🚀 Настройка\n\n```md\n## 🚀 Код\n```"
 	assert _sanitize_markdown_headings(content) == "## 1. Настройка\n\n```md\n## 🚀 Код\n```"

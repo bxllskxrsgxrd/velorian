@@ -3,7 +3,6 @@ import hashlib
 import inspect
 import json
 import logging
-import mimetypes
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -12,7 +11,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -24,7 +22,6 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
-from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, selectinload
 
@@ -34,13 +31,21 @@ from .approaches import router as approaches_router
 from .auth import get_current_user
 from .auth_routes import router as auth_router
 from .branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX, _update_branch_summary
+from .chat_attachments import (
+	FILE_REQUEST_PATTERN,
+	copy_message_attachments,
+	delete_generated_files,
+	extract_generated_files,
+	prepare_message_attachments,
+	router as chat_attachments_router,
+	store_generated_files,
+	store_message_attachments,
+)
 from .chat_branches import _active_branch_messages, _message_parent_ids, select_branch_variant
 from .chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX, build_chat_context
 from .config import settings
 from .conversation_routes import router as conversation_router
 from .conversations import (
-	EMOJI_PATTERN,
-	attachment_payload as _attachment_payload,
 	clean_title as _clean_title,
 	message_payload as _message_payload,
 	owned_conversation as _owned_conversation,
@@ -49,7 +54,6 @@ from .conversations import (
 from .csrf import verify_csrf
 from .database import SessionLocal, engine, get_db, init_database
 from .errors import AppError
-from .file_processing import ExtractedFile, extract_text, image_to_data_url, is_image_file, validate_file_name
 from .groq_diagnostics import (
 	is_groq_provider_error,
 	log_compact_fallback_result,
@@ -72,7 +76,6 @@ from .knowledge import (
 	purge_expired_knowledge_items,
 	router as knowledge_router,
 )
-from .markdown_files import split_markdown_title, unique_markdown_file_name
 from .memory import (
 	add_memory_decision,
 	read_user_memory,
@@ -81,9 +84,7 @@ from .memory import (
 	upsert_project_memory,
 )
 from .models import (
-	Attachment,
 	Conversation,
-	DocumentChunk,
 	GenerationRun,
 	GenerationRunStatus,
 	Message,
@@ -95,13 +96,12 @@ from .observability import (
 	defer_activity_event,
 	drain_observability_writes,
 	log_technical_event,
-	record_activity_event,
 )
 from .profile import router as profile_router
-from .rag import chunk_text, estimate_tokens
+from .rag import estimate_tokens
 from .rate_limit import rate_limiter
 from .ratings import router as ratings_router
-from .storage import build_storage_key, get_file_storage
+from .storage import get_file_storage
 
 
 logger = logging.getLogger("velorian")
@@ -127,7 +127,6 @@ REQUEST_DURATION = Histogram("velorian_http_request_duration_seconds", "HTTP req
 AI_REQUESTS_TOTAL = Counter("velorian_ai_requests_total", "AI requests", ["status", "web_search"])
 AI_DURATION = Histogram("velorian_ai_request_duration_seconds", "AI request duration")
 AI_CONTEXT_RETRIES_TOTAL = Counter("velorian_ai_context_retries_total", "AI requests retried with compact context", ["status"])
-VISION_REQUESTS_TOTAL = Counter("velorian_vision_requests_total", "Vision preprocessing requests", ["status"])
 
 
 @dataclass(frozen=True)
@@ -421,10 +420,6 @@ def _supports_stream_options(create) -> bool:
 		return False
 
 
-class MarkdownFilePayload(BaseModel):
-	name: str | None = Field(default=None, max_length=255)
-
-
 def _request_id(request: Request) -> str:
 	return getattr(request.state, "request_id", str(uuid4()))
 
@@ -492,29 +487,6 @@ def _compact_ai_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]
 def _should_retry_with_compact_context(error: Exception) -> bool:
 	return isinstance(error, APIStatusError) and (error.status_code in {400, 413, 422} or error.status_code >= 500)
 
-
-FILE_BLOCK_PATTERN = re.compile(r"```file:([^\n`]+)\n([\s\S]*?)\n```", re.IGNORECASE)
-CODE_BLOCK_PATTERN = re.compile(r"```([\w#+.-]*)\n([\s\S]*?)\n```")
-RUSSIAN_FILE_NOUN_PATTERN = r"(?:файл(?:ы|а|ов|ом|ами|ах)?|документ(?:ы|а|ов|ом|ами|ах)?)"
-FILE_REQUEST_PATTERN = re.compile(
-	rf"(?:создай|сделай|подготовь|сгенерируй)\s+(?:мне\s+)?(?:текстов\w*\s+|кодов\w*\s+)?{RUSSIAN_FILE_NOUN_PATTERN}\b"
-	rf"|(?:сохрани|запиши|выгрузи|экспортируй)\b.{{0,80}}\b(?:в|как)\s+(?:отдельн\w*\s+)?{RUSSIAN_FILE_NOUN_PATTERN}\b"
-	r"|(?:создай|сделай|подготовь|сохрани|запиши)\b.{0,80}\b[\w.-]+\.[a-zA-Z0-9]{1,10}\b"
-	rf"|(?:дай|отдай|предоставь|пришли)\b.{{0,80}}\b{RUSSIAN_FILE_NOUN_PATTERN}\b"
-	rf"|(?:нужен|нужна|нужно|хочу\s+получить)\b.{{0,80}}\b{RUSSIAN_FILE_NOUN_PATTERN}\b"
-	r"|(?:сделай|подготовь|сохрани|запиши|выгрузи|экспортируй|дай|предоставь)\b.{0,80}\b(?:csv|json|markdown|md|pdf|docx|xlsx)\b"
-	r"|\b(?:create|generate)\s+(?:(?:a|the)\s+)?(?:files?|documents?)\b"
-	r"|\b(?:save|write|export)\b.{0,80}\b(?:to|as)\s+(?:(?:a|the)\s+)?(?:files?|documents?)\b",
-	re.IGNORECASE,
-)
-LANGUAGE_EXTENSIONS = {
-	"bash": ".sh", "c": ".c", "cpp": ".cpp", "csharp": ".cs", "css": ".css", "go": ".go",
-	"html": ".html", "java": ".java", "javascript": ".js", "js": ".js", "json": ".json",
-	"jsx": ".jsx", "kotlin": ".kt", "markdown": ".md", "md": ".md", "php": ".php",
-	"python": ".py", "py": ".py", "ruby": ".rb", "rust": ".rs", "scss": ".scss",
-	"sql": ".sql", "swift": ".swift", "typescript": ".ts", "ts": ".ts", "tsx": ".tsx",
-	"xml": ".xml", "yaml": ".yaml", "yml": ".yml",
-}
 
 MEMORY_EXTRACTION_PROMPT = """Extract durable structured memory explicitly stated in the current user message.
 
@@ -796,146 +768,6 @@ async def _extract_and_store_memory(
 		logger.warning("Memory persistence failed: error_type=%s", type(error).__name__)
 
 
-def _sanitize_markdown_headings(content: str) -> str:
-	lines: list[str] = []
-	in_code_block = False
-	for line in content.splitlines():
-		if line.lstrip().startswith("```"):
-			in_code_block = not in_code_block
-		if not in_code_block:
-			match = re.match(r"^(\s{0,3}#{1,6})[\s\u00a0\u202f]+(.+)$", line)
-			if match:
-				heading = re.sub(r"([0-9])\uFE0F?\u20E3", r"\1.", match.group(2))
-				heading = EMOJI_PATTERN.sub("", heading)
-				line = f"{match.group(1)} {re.sub(r'\s+', ' ', heading).strip()}"
-		lines.append(line)
-	return "\n".join(lines)
-
-
-def _sanitize_generated_name(name: str, fallback: str) -> str:
-	name = Path(name.strip()).name
-	name = re.sub(r"[^\w.()+#-]+", "_", name, flags=re.UNICODE).strip("._")
-	return (name or fallback)[:120]
-
-
-def _requested_file_name(prompt: str, answer: str) -> tuple[str, str] | None:
-	if not FILE_REQUEST_PATTERN.search(prompt):
-		return None
-	requested_name = re.search(r"([\w.-]+\.[a-zA-Z0-9]{1,10})", prompt)
-	code_match = CODE_BLOCK_PATTERN.search(answer)
-	if code_match:
-		language, content = code_match.groups()
-		extension = LANGUAGE_EXTENSIONS.get(language.lower(), ".txt")
-		fallback = f"velorian_generated{extension}"
-		return _sanitize_generated_name(requested_name.group(1) if requested_name else fallback, fallback), content
-	return _sanitize_generated_name(requested_name.group(1) if requested_name else "velorian_response.md", "velorian_response.md"), answer
-
-
-def _file_blocks_as_markdown(answer: str) -> str:
-	extension_languages = {
-		".bash": "bash", ".c": "c", ".cpp": "cpp", ".cs": "csharp", ".css": "css", ".go": "go",
-		".html": "html", ".java": "java", ".js": "javascript", ".json": "json", ".jsx": "jsx",
-		".kt": "kotlin", ".md": "markdown", ".php": "php", ".py": "python", ".rb": "ruby",
-		".rs": "rust", ".scss": "scss", ".sh": "bash", ".sql": "sql", ".swift": "swift",
-		".ts": "typescript", ".tsx": "tsx", ".xml": "xml", ".yaml": "yaml", ".yml": "yaml",
-	}
-
-	def replace(match: re.Match[str]) -> str:
-		name, content = match.groups()
-		language = extension_languages.get(Path(name.strip()).suffix.lower(), "text")
-		return f"```{language}\n{content}\n```"
-
-	return FILE_BLOCK_PATTERN.sub(replace, answer)
-
-
-def _extract_generated_files(answer: str, prompt: str) -> tuple[str, list[tuple[str, str]]]:
-	if not FILE_REQUEST_PATTERN.search(prompt):
-		return _sanitize_markdown_headings(_file_blocks_as_markdown(answer)), []
-	files = [(_sanitize_generated_name(name, "velorian_generated.txt"), content) for name, content in FILE_BLOCK_PATTERN.findall(answer)]
-	clean_answer = FILE_BLOCK_PATTERN.sub("", answer).strip()
-	if not files:
-		requested = _requested_file_name(prompt, answer)
-		if requested:
-			files.append(requested)
-	if files and not clean_answer:
-		clean_answer = "Файл подготовлен. Его можно скачать ниже."
-	return _sanitize_markdown_headings(clean_answer), files
-
-
-async def _store_generated_files(db: Session, user_id: str, conversation_id: str, message: Message, files: list[tuple[str, str]]) -> list[str]:
-	if len(files) > settings.max_files:
-		raise AppError(413, "ATTACHMENT_COUNT_LIMIT_EXCEEDED", f"Можно создать не более {settings.max_files} файлов за один ответ", {
-			"actualAttachments": len(files), "maximumAttachments": settings.max_files,
-		})
-	prepared: list[tuple[str, str, bytes, str]] = []
-	total_size = 0
-	for name, content in files:
-		data = content.encode("utf-8")
-		if len(data) > settings.max_file_size:
-			raise AppError(413, "FILE_SIZE_LIMIT_EXCEEDED", f"Созданный файл {name} превышает допустимый размер", {
-				"actualSize": len(data), "maximumSize": settings.max_file_size,
-			})
-		total_size += len(data)
-		prepared.append((name, content, data, mimetypes.guess_type(name)[0] or "text/plain"))
-	if total_size > settings.max_total_file_size:
-		raise AppError(413, "ATTACHMENTS_TOTAL_SIZE_LIMIT_EXCEEDED", "Общий размер созданных файлов превышает лимит", {
-			"actualSize": total_size, "maximumSize": settings.max_total_file_size,
-		})
-
-	storage = get_file_storage()
-	stored_keys: list[str] = []
-	try:
-		for name, content, data, content_type in prepared:
-			attachment_id = str(uuid4())
-			storage_key = build_storage_key(user_id, "conversations", conversation_id, message.id)
-			await storage.save(storage_key, data, content_type)
-			stored_keys.append(storage_key)
-			db.add(Attachment(
-				id=attachment_id,
-				conversation_id=conversation_id,
-				message_id=message.id,
-				name=name,
-				content_type=content_type,
-				size=len(data),
-				storage_path="",
-				storage_key=storage_key,
-				extracted_text=content,
-				extraction_status="generated",
-			))
-	except Exception:
-		for storage_key in stored_keys:
-			try:
-				await storage.delete(storage_key)
-			except Exception:
-				logger.exception("Generated file cleanup failed: storage_key=%s", storage_key)
-		raise
-	return stored_keys
-
-
-async def _copy_message_attachments(db: Session, user_id: str, source: Message, target: Message) -> None:
-	storage = get_file_storage()
-	for source_attachment in source.attachments:
-		if source_attachment.storage_key:
-			content = await storage.get(source_attachment.storage_key)
-		else:
-			content = await asyncio.to_thread(Path(source_attachment.storage_path).read_bytes)
-		attachment_id = str(uuid4())
-		storage_key = build_storage_key(user_id, "conversations", target.conversation_id, target.id)
-		await storage.save(storage_key, content, source_attachment.content_type)
-		db.add(Attachment(
-			id=attachment_id,
-			conversation_id=target.conversation_id,
-			message_id=target.id,
-			name=source_attachment.name,
-			content_type=source_attachment.content_type,
-			size=source_attachment.size,
-			storage_path="",
-			storage_key=storage_key,
-			extracted_text=source_attachment.extracted_text,
-			extraction_status=source_attachment.extraction_status,
-		))
-
-
 async def purge_expired_conversations(db: Session, now: datetime | None = None) -> None:
 	cutoff = (now or utc_now()) - TRASH_RETENTION
 	conversation_ids = list(db.scalars(select(Conversation.id).where(
@@ -1012,6 +844,7 @@ app.include_router(profile_router)
 app.include_router(ratings_router)
 app.include_router(knowledge_router)
 app.include_router(approaches_router)
+app.include_router(chat_attachments_router)
 app.add_middleware(
 	CORSMiddleware,
 	allow_origins=list(settings.cors_origins),
@@ -1019,83 +852,6 @@ app.add_middleware(
 	allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
 	allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token"],
 )
-
-
-@app.post(f"{settings.api_prefix}/messages/{{message_id}}/markdown-file", tags=["messages"])
-async def create_message_markdown_file(
-	request: Request,
-	message_id: str,
-	payload: MarkdownFilePayload,
-	user: User = Depends(get_current_user),
-	db: Session = Depends(get_db),
-):
-	message = db.scalar(
-		select(Message)
-		.options(selectinload(Message.attachments))
-		.join(Conversation, Conversation.id == Message.conversation_id)
-		.where(Message.id == message_id, Message.role == "assistant", Conversation.user_id == user.id)
-	)
-	if message is None:
-		raise AppError(404, "MESSAGE_NOT_FOUND", "Ответ не найден")
-	if message.status != "done":
-		raise AppError(409, "MESSAGE_NOT_READY", "Ответ ещё не готов")
-	if not message.content.strip():
-		raise AppError(422, "EMPTY_ASSISTANT_RESPONSE", "Пустой ответ нельзя превратить в файл")
-	extracted_title, content = split_markdown_title(message.content)
-	data = content.encode("utf-8")
-	if len(data) > settings.max_file_size:
-		raise AppError(413, "FILE_SIZE_LIMIT_EXCEEDED", "Ответ превышает допустимый размер файла", {
-			"actualSize": len(data), "maximumSize": settings.max_file_size,
-		})
-
-	existing_generated = next(
-		(item for item in message.attachments if item.extraction_status == "generated_markdown"),
-		None,
-	)
-	if existing_generated is not None:
-		return {"attachment": _attachment_payload(existing_generated), "created": False}
-
-	requested_title = payload.name or extracted_title
-	owned_names = set(db.scalars(
-		select(Attachment.name)
-		.join(Conversation, Conversation.id == Attachment.conversation_id)
-		.where(Conversation.user_id == user.id)
-	))
-	name = unique_markdown_file_name(requested_title, owned_names)
-	attachment_id = str(uuid4())
-	storage_key = build_storage_key(user.id, "conversations", message.conversation_id, message.id)
-	storage = get_file_storage()
-	try:
-		await storage.save(storage_key, data, "text/markdown")
-		attachment = Attachment(
-			id=attachment_id,
-			conversation_id=message.conversation_id,
-			message_id=message.id,
-			name=name,
-			content_type="text/markdown",
-			size=len(data),
-			storage_path="",
-			storage_key=storage_key,
-			extracted_text=content,
-			extraction_status="generated_markdown",
-		)
-		db.add(attachment)
-		db.commit()
-	except Exception:
-		db.rollback()
-		try:
-			await storage.delete(storage_key)
-		except Exception:
-			logger.exception("Generated Markdown cleanup failed: storage_key=%s", storage_key)
-		raise
-	record_activity_event(
-		user_id=user.id,
-		event_type="file.generated",
-		resource_type="attachment",
-		resource_id=attachment.id,
-		correlation_id=_request_id(request),
-	)
-	return {"attachment": _attachment_payload(attachment), "created": True}
 
 
 @app.middleware("http")
@@ -1294,135 +1050,6 @@ def activate_message_branch(message_id: str, user: User = Depends(get_current_us
 		conversation.updated_at = utc_now()
 	db.commit()
 	return {"message": _message_payload(message)}
-
-
-@app.get(f"{settings.api_prefix}/attachments/{{attachment_id}}", tags=["attachments"])
-async def download_attachment(
-	attachment_id: str,
-	download: bool = False,
-	user: User = Depends(get_current_user),
-	db: Session = Depends(get_db),
-):
-	attachment = db.scalar(
-		select(Attachment)
-		.join(Conversation, Conversation.id == Attachment.conversation_id)
-		.where(Attachment.id == attachment_id, Conversation.user_id == user.id)
-	)
-	if attachment is None:
-		raise AppError(404, "ATTACHMENT_NOT_FOUND", "Файл не найден")
-	try:
-		content = await get_file_storage().get(attachment.storage_key) if attachment.storage_key else await asyncio.to_thread(Path(attachment.storage_path).read_bytes)
-	except (FileNotFoundError, OSError):
-		raise AppError(404, "ATTACHMENT_MISSING", "Файл отсутствует в хранилище")
-	disposition = "attachment" if download else "inline"
-	return Response(content, media_type=attachment.content_type, headers={"Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(attachment.name)}"})
-
-
-async def _read_upload(upload: UploadFile, total_size: int) -> tuple[bytes, int]:
-	chunks: list[bytes] = []
-	file_size = 0
-	while chunk := await upload.read(1024 * 1024):
-		file_size += len(chunk)
-		total_size += len(chunk)
-		if file_size > settings.max_file_size:
-			raise AppError(413, "FILE_SIZE_LIMIT_EXCEEDED", f"Файл {upload.filename or 'Без имени'} превышает лимит", {
-				"fileName": upload.filename or "Без имени", "actualSize": file_size, "maximumSize": settings.max_file_size,
-			})
-		if total_size > settings.max_total_file_size:
-			raise AppError(413, "ATTACHMENTS_TOTAL_SIZE_LIMIT_EXCEEDED", "Общий размер файлов превышает лимит", {
-				"actualTotalSize": total_size, "maximumTotalSize": settings.max_total_file_size,
-			})
-		chunks.append(chunk)
-	return b"".join(chunks), total_size
-
-
-async def _extract_file(
-	file_name: str,
-	content_type: str,
-	content: bytes,
-	*,
-	user_id: str | None = None,
-	conversation_id: str | None = None,
-	correlation_id: str | None = None,
-) -> ExtractedFile:
-	local_result = await asyncio.to_thread(extract_text, file_name, content_type, content)
-	if not settings.enable_vision or client is None or not is_image_file(file_name, content_type):
-		return local_result
-
-	try:
-		task_type: AITaskType = "knowledge"
-		prompt_version = "vision:v1"
-		data_url = await asyncio.to_thread(image_to_data_url, content)
-		completion_options = {
-			"model": settings.groq_vision_model,
-			"messages": [{
-				"role": "user",
-				"content": [
-					{"type": "text", "text": "Подробно опиши изображение на русском языке. Извлеки весь читаемый текст и важные факты, чтобы описание можно было использовать для поиска по документам."},
-					{"type": "image_url", "image_url": {"url": data_url}},
-				],
-			}],
-			"max_completion_tokens": 1400,
-			"stream": False,
-		}
-		started = time.perf_counter()
-		usage_event_id = str(uuid4())
-		completion = None
-		status: AIInteractionStatus = "error"
-		try:
-			completion = await client.chat.completions.create(**completion_options)
-			status = "success"
-		except asyncio.CancelledError:
-			status = "cancelled"
-			raise
-		except (APIStatusError, APIConnectionError, APITimeoutError) as error:
-			log_groq_api_error(
-				logger,
-				error,
-				purpose="vision",
-				task_type=task_type,
-				provider="groq",
-				model=settings.groq_vision_model,
-				latency_ms=(time.perf_counter() - started) * 1000,
-				request_options=completion_options,
-			)
-			raise
-		finally:
-			_log_ai_usage(
-				completion,
-				purpose="vision",
-				task_type=task_type,
-				provider="groq",
-				model=settings.groq_vision_model,
-				prompt_version=prompt_version,
-				reasoning_effort=None,
-				status=status,
-				latency_ms=(time.perf_counter() - started) * 1000,
-				event_id=usage_event_id,
-				user_id=user_id,
-				conversation_id=conversation_id,
-				correlation_id=correlation_id,
-			)
-		vision_text = completion.choices[0].message.content if completion.choices else ""
-		if not isinstance(vision_text, str) or not vision_text.strip():
-			VISION_REQUESTS_TOTAL.labels("empty").inc()
-			return local_result
-		parts = [f"Визуальное описание:\n{vision_text.strip()}"]
-		if local_result.text:
-			parts.append(f"Текст локального OCR:\n{local_result.text}")
-		VISION_REQUESTS_TOTAL.labels("success").inc()
-		return ExtractedFile("\n\n".join(parts), "ready")
-	except Exception as error:
-		if is_groq_provider_error(error):
-			logger.warning(
-				"Vision preprocessing unavailable; falling back to local OCR: error_type=%s status=%s",
-				type(error).__name__,
-				getattr(error, "status_code", None),
-			)
-		else:
-			logger.warning("Vision preprocessing unavailable; falling back to local OCR", exc_info=True)
-		VISION_REQUESTS_TOTAL.labels("fallback").inc()
-		return local_result
 
 
 def _chat_completion_options(
@@ -2057,7 +1684,7 @@ async def _execute_chat_generation(
 		answer = "".join(answer_parts).strip()
 		if not answer:
 			raise AppError(502, "AI_EMPTY_RESPONSE", "AI-сервис вернул пустой ответ")
-		answer, generated_files = _extract_generated_files(answer, spec.prompt)
+		answer, generated_files = extract_generated_files(answer, spec.prompt)
 		generated_storage_keys: list[str] = []
 		try:
 			with SessionLocal() as db:
@@ -2065,7 +1692,7 @@ async def _execute_chat_generation(
 				conversation = db.get(Conversation, spec.conversation_id)
 				if assistant_message is None or conversation is None:
 					raise AppError(404, "GENERATION_TARGET_MISSING", "Сообщение генерации больше недоступно")
-				generated_storage_keys = await _store_generated_files(
+				generated_storage_keys = await store_generated_files(
 					db,
 					spec.user_id,
 					spec.conversation_id,
@@ -2082,16 +1709,10 @@ async def _execute_chat_generation(
 					db=db,
 				)
 		except Exception:
-			storage = get_file_storage()
-			for storage_key in generated_storage_keys:
-				with suppress(Exception):
-					await storage.delete(storage_key)
+			await delete_generated_files(generated_storage_keys)
 			raise
 		if final_run.status != GenerationRunStatus.COMPLETED or not changed:
-			storage = get_file_storage()
-			for storage_key in generated_storage_keys:
-				with suppress(Exception):
-					await storage.delete(storage_key)
+			await delete_generated_files(generated_storage_keys)
 			_publish_persisted_generation_terminal(
 				spec,
 				final_run,
@@ -2480,20 +2101,7 @@ async def stream_chat(
 
 	prompt = prompt.strip()
 	title_source = prompt
-	automatic_paste: tuple[str, bytes] | None = None
-	if len(prompt) > settings.user_message_inline_char_limit and not retry_message_id:
-		content = prompt.encode("utf-8")
-		if len(content) > settings.max_file_size:
-			raise AppError(413, "FILE_SIZE_LIMIT_EXCEEDED", "Вставленный текст слишком большой для автоматического файла", {
-				"actualSize": len(content), "maximumSize": settings.max_file_size,
-			})
-		name = f"pasted-text-{utc_now().strftime('%Y-%m-%d-%H%M%S')}.txt"
-		automatic_paste = (name, content)
-		prompt = ""
-	if len(files) + (1 if automatic_paste else 0) > settings.max_files:
-		raise AppError(413, "ATTACHMENT_COUNT_LIMIT_EXCEEDED", f"Можно загрузить не более {settings.max_files} файлов", {
-			"actualAttachments": len(files) + (1 if automatic_paste else 0), "maximumAttachments": settings.max_files,
-		})
+	prompt, automatic_paste = prepare_message_attachments(prompt, files, retry_message_id=retry_message_id)
 	if retry_message_id and edit_message_id:
 		raise AppError(422, "INVALID_MESSAGE_ACTION", "Нельзя одновременно повторить и изменить сообщение")
 	branch_history = list(db.scalars(
@@ -2540,7 +2148,7 @@ async def stream_chat(
 		)
 		db.add(user_message)
 		db.flush()
-		await _copy_message_attachments(db, user.id, source_user_message, user_message)
+		await copy_message_attachments(db, user.id, source_user_message, user_message)
 	elif retry_message_id:
 		source_user_message = db.scalar(
 			select(Message).options(selectinload(Message.attachments)).where(
@@ -2567,7 +2175,7 @@ async def stream_chat(
 		db.add(user_message)
 		db.flush()
 		user_message.branch_group_id = user_message.id
-		await _copy_message_attachments(db, user.id, source_user_message, user_message)
+		await copy_message_attachments(db, user.id, source_user_message, user_message)
 	else:
 		if not prompt and not files and automatic_paste is None:
 			raise AppError(422, "EMPTY_MESSAGE", "Введите сообщение или прикрепите файл")
@@ -2586,80 +2194,9 @@ async def stream_chat(
 		db.flush()
 		user_message.branch_group_id = user_message.id
 
-		total_size = 0
-		for upload in files:
-			file_name = validate_file_name(upload.filename or "")
-			try:
-				content, total_size = await _read_upload(upload, total_size)
-				content_type = upload.content_type or "application/octet-stream"
-				extracted = await _extract_file(
-					file_name,
-					content_type,
-					content,
-					user_id=user.id,
-					conversation_id=conversation.id,
-					correlation_id=request_id,
-				)
-			except Exception as error:
-				if isinstance(error, AppError):
-					raise
-				raise AppError(422, "FILE_PROCESSING_FAILED", f"Не удалось обработать файл {file_name}") from error
-			finally:
-				await upload.close()
-			attachment_id = str(uuid4())
-			storage_key = build_storage_key(user.id, "conversations", conversation.id, user_message.id)
-			await get_file_storage().save(storage_key, content, content_type)
-			attachment = Attachment(
-				id=attachment_id,
-				conversation_id=conversation.id,
-				message_id=user_message.id,
-				name=file_name,
-				content_type=content_type,
-				size=len(content),
-				storage_path="",
-				storage_key=storage_key,
-				extracted_text=extracted.text,
-				extraction_status=extracted.status,
-			)
-			db.add(attachment)
-			db.flush()
-			for position, content_chunk in enumerate(chunk_text(extracted.text)):
-				db.add(DocumentChunk(conversation_id=conversation.id, attachment_id=attachment.id, position=position, content=content_chunk))
-
-		if automatic_paste is not None:
-			file_name, content = automatic_paste
-			total_size += len(content)
-			if total_size > settings.max_total_file_size:
-				raise AppError(413, "ATTACHMENTS_TOTAL_SIZE_LIMIT_EXCEEDED", "Общий размер файлов превышает лимит", {
-					"actualTotalSize": total_size, "maximumTotalSize": settings.max_total_file_size,
-				})
-			extracted = await _extract_file(
-				file_name,
-				"text/plain",
-				content,
-				user_id=user.id,
-				conversation_id=conversation.id,
-				correlation_id=request_id,
-			)
-			attachment_id = str(uuid4())
-			storage_key = build_storage_key(user.id, "conversations", conversation.id, user_message.id)
-			await get_file_storage().save(storage_key, content, "text/plain")
-			attachment = Attachment(
-				id=attachment_id,
-				conversation_id=conversation.id,
-				message_id=user_message.id,
-				name=file_name,
-				content_type="text/plain",
-				size=len(content),
-				storage_path="",
-				storage_key=storage_key,
-				extracted_text=extracted.text,
-				extraction_status=extracted.status,
-			)
-			db.add(attachment)
-			db.flush()
-			for position, content_chunk in enumerate(chunk_text(extracted.text)):
-				db.add(DocumentChunk(conversation_id=conversation.id, attachment_id=attachment.id, position=position, content=content_chunk))
+		await store_message_attachments(
+			db, user.id, user_message, files, automatic_paste, client=client, request_id=request_id,
+		)
 
 		if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
 			fallback_source = title_source or prompt or files[0].filename or "Новый чат"
