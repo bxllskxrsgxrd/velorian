@@ -11,7 +11,7 @@ from groq import RateLimitError
 import pytest
 from sqlalchemy import select
 
-from app import ai_usage, branch_summaries
+from app import ai_usage, branch_summaries, chat_providers, generation_routes, generation_worker
 import app.main as main_module
 import app.observability as observability
 from app.auth import hash_password
@@ -176,7 +176,7 @@ class _FakeGroq:
 
 def test_cancelled_provider_usage_distinguishes_stop_timeout_and_interruption(client, monkeypatch):
 	user, conversation = _identity()
-	model = main_module.ChatModelSpec(
+	model = chat_providers.ChatModelSpec(
 		id="usage-status", name="Usage", description="Usage", provider="groq", provider_model="usage-model",
 	)
 
@@ -193,17 +193,17 @@ def test_cancelled_provider_usage_distinguishes_stop_timeout_and_interruption(cl
 				raise StopAsyncIteration
 
 		completions = _Completions(BlockingStream())
-		monkeypatch.setattr(main_module, "client", _FakeGroq(completions))
-		usage_state = main_module.ProviderUsageState()
+		monkeypatch.setattr(chat_providers, "client", _FakeGroq(completions))
+		usage_state = chat_providers.ProviderUsageState()
 
 		async def consume():
-			stream = main_module._stream_ai_deltas(
+			stream = generation_worker._stream_ai_deltas(
 				[{"role": "user", "content": "not logged"}], user.id, conversation.id, False, model,
 				task_type="chat", prompt_version="chat:test", correlation_id=correlation_id,
 				usage_state=usage_state,
 			)
 			deadline = asyncio.get_running_loop().time() + (0.01 if timeout else 1)
-			return [part async for part in main_module._stream_with_generation_timeouts(
+			return [part async for part in generation_worker._stream_with_generation_timeouts(
 				stream,
 				deadline=deadline,
 				usage_state=usage_state,
@@ -213,7 +213,7 @@ def test_cancelled_provider_usage_distinguishes_stop_timeout_and_interruption(cl
 		task = asyncio.create_task(consume())
 		await asyncio.wait_for(started.wait(), timeout=1)
 		if timeout:
-			with pytest.raises(main_module.AppError, match="общее время|начал отвечать"):
+			with pytest.raises(generation_worker.AppError, match="общее время|начал отвечать"):
 				await task
 		else:
 			task.cancel()
@@ -223,11 +223,11 @@ def test_cancelled_provider_usage_distinguishes_stop_timeout_and_interruption(cl
 		return completions.calls
 
 	async def scenario():
-		assert await cancel_provider_call("usage-stop", main_module.GenerationRunStatus.STOPPED) == 1
+		assert await cancel_provider_call("usage-stop", generation_worker.GenerationRunStatus.STOPPED) == 1
 		assert await cancel_provider_call(
-			"usage-timeout", main_module.GenerationRunStatus.INTERRUPTED, timeout=True,
+			"usage-timeout", generation_worker.GenerationRunStatus.INTERRUPTED, timeout=True,
 		) == 1
-		assert await cancel_provider_call("usage-interrupted", main_module.GenerationRunStatus.INTERRUPTED) == 1
+		assert await cancel_provider_call("usage-interrupted", generation_worker.GenerationRunStatus.INTERRUPTED) == 1
 
 	asyncio.run(scenario())
 	with SessionLocal() as db:
@@ -251,7 +251,7 @@ def test_successful_title_usage_persists_once_after_request_transaction(client, 
 		choices=[SimpleNamespace(message=SimpleNamespace(content="Диагностический заголовок"))],
 	)
 	completions = _Completions(completion)
-	monkeypatch.setattr(main_module, "client", _FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", _FakeGroq(completions))
 
 	async def generate_title() -> str:
 		with SessionLocal() as db:
@@ -263,7 +263,7 @@ def test_successful_title_usage_persists_once_after_request_transaction(client, 
 				content="Создай заголовок",
 			))
 			db.flush()
-			title = await main_module._generate_chat_title(
+			title = await generation_routes._generate_chat_title(
 				"Создай заголовок",
 				"Резервный заголовок",
 				user_id=user.id,
@@ -297,14 +297,14 @@ def test_gemini_server_error_status_is_in_failure_diagnostics(authenticated_clie
 	error = genai_errors.ServerError(503, {
 		"error": {"code": 503, "message": "Service unavailable", "status": "UNAVAILABLE"},
 	})
-	assert main_module._provider_status_code(error) == 503
+	assert chat_providers._provider_status_code(error) == 503
 
 	class FailingGeminiModels:
 		async def generate_content_stream(self, **_kwargs):
 			raise error
 
 	monkeypatch.setattr(
-		main_module,
+		chat_providers,
 		"gemini_client",
 		SimpleNamespace(models=FailingGeminiModels()),
 	)
@@ -333,13 +333,13 @@ def test_gemini_server_error_status_is_in_failure_diagnostics(authenticated_clie
 def test_chat_and_each_branch_summary_call_store_separate_actual_usage(client, monkeypatch):
 	user, conversation = _identity()
 	chat_completions = _Completions(_ChatStream)
-	monkeypatch.setattr(main_module, "client", _FakeGroq(chat_completions))
-	model = main_module.ChatModelSpec(
+	monkeypatch.setattr(chat_providers, "client", _FakeGroq(chat_completions))
+	model = chat_providers.ChatModelSpec(
 		id="test-chat", name="Test", description="Test", provider="groq", provider_model="test-model",
 	)
 
 	async def run_chat():
-		parts = [part async for part in main_module._stream_ai_deltas(
+		parts = [part async for part in generation_worker._stream_ai_deltas(
 			[{"role": "user", "content": "Не сохранять содержимое"}],
 			user.id,
 			conversation.id,

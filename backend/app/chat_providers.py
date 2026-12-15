@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
@@ -27,6 +28,12 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("velorian")
+client = AsyncGroq(
+	api_key=settings.groq_api_key,
+	timeout=90.0,
+	max_retries=settings.ai_provider_max_retries,
+) if settings.groq_api_key else None
+gemini_client = genai.Client(api_key=settings.gemini_api_key).aio if settings.gemini_api_key else None
 
 
 @dataclass(frozen=True)
@@ -478,3 +485,7 @@ async def _stream_ai_deltas(
 		usage_state=usage_state,
 	):
 		yield delta
+
+
+def _chat_providers() -> ChatProviders:
+	return ChatProviders(groq=client, gemini=gemini_client, timeout=settings.generation_total_timeout_seconds)

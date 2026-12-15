@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
+from app import chat_providers, generation_routes, generation_tasks, generation_worker
 from app.database import SessionLocal
 from app.generation_runs import (
 	GenerationRunConflict,
@@ -69,8 +70,8 @@ def _seed_generation(authenticated_client, *, title: str = "Independent generati
 	return ids
 
 
-def _spec(main_module, ids: dict[str, str]):
-	return main_module.ChatGenerationSpec(
+def _spec(ids: dict[str, str]):
+	return generation_worker.ChatGenerationSpec(
 		run_id=ids["run_id"],
 		user_id=ids["user_id"],
 		conversation_id=ids["conversation_id"],
@@ -81,7 +82,7 @@ def _spec(main_module, ids: dict[str, str]):
 		request_id=f"request:{ids['assistant_message_id']}",
 		ai_messages=[{"role": "user", "content": "Continue independently"}],
 		web_search=False,
-		model=main_module.ChatModelSpec(
+		model=chat_providers.ChatModelSpec(
 			id="test", name="Test", description="Test", provider="groq", provider_model="test-model",
 		),
 		task_type="chat",
@@ -89,12 +90,12 @@ def _spec(main_module, ids: dict[str, str]):
 	)
 
 
-def _run_worker(main_module, ids: dict[str, str]) -> list[dict]:
+def _run_worker(ids: dict[str, str]) -> list[dict]:
 	events: list[dict] = []
 
 	async def scenario():
-		await main_module._execute_chat_generation(
-			_spec(main_module, ids),
+		await generation_worker._execute_chat_generation(
+			_spec(ids),
 			lambda event: events.append(json.loads(event)),
 			lambda: GenerationRunStatus.INTERRUPTED,
 		)
@@ -119,12 +120,11 @@ def test_sse_disconnect_does_not_cancel_generation_and_partial_result_is_saved(
 	authenticated_client,
 	monkeypatch,
 ):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client)
 	release = asyncio.Event()
 	provider_waiting = asyncio.Event()
-	partial = "P" * (main_module.GENERATION_PARTIAL_SAVE_CHARS + 1)
+	partial = "P" * (generation_worker.GENERATION_PARTIAL_SAVE_CHARS + 1)
 
 	async def controlled_deltas(*_args, **_kwargs):
 		yield partial
@@ -132,18 +132,18 @@ def test_sse_disconnect_does_not_cancel_generation_and_partial_result_is_saved(
 		await release.wait()
 		yield " complete"
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", controlled_deltas)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", controlled_deltas)
 
 	async def scenario():
-		spec = _spec(main_module, ids)
-		queue = main_module.generation_task_manager.start(
+		spec = _spec(ids)
+		queue = generation_tasks.generation_task_manager.start(
 			spec.run_id,
-			lambda publish, cancel_status: main_module._execute_chat_generation(spec, publish, cancel_status),
+			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
 		)
-		response = main_module._generation_streaming_response(
+		response = generation_routes._generation_streaming_response(
 			run_id=spec.run_id,
 			queue=queue,
-			meta_event=main_module._event("meta", assistantMessageId=spec.assistant_message_id),
+			meta_event=generation_tasks._event("meta", assistantMessageId=spec.assistant_message_id),
 		)
 		iterator = response.body_iterator
 		assert b'"type": "meta"' in await anext(iterator)
@@ -157,13 +157,13 @@ def test_sse_disconnect_does_not_cancel_generation_and_partial_result_is_saved(
 			conversation.title = "Concurrent write succeeded"
 			db.commit()
 		await iterator.aclose()
-		assert main_module.generation_task_manager.has_task(spec.run_id)
+		assert generation_tasks.generation_task_manager.has_task(spec.run_id)
 		release.set()
 		for _ in range(100):
-			if not main_module.generation_task_manager.has_task(spec.run_id):
+			if not generation_tasks.generation_task_manager.has_task(spec.run_id):
 				break
 			await asyncio.sleep(0.01)
-		assert not main_module.generation_task_manager.has_task(spec.run_id)
+		assert not generation_tasks.generation_task_manager.has_task(spec.run_id)
 
 	asyncio.run(scenario())
 	with SessionLocal() as db:
@@ -175,29 +175,28 @@ def test_sse_disconnect_does_not_cancel_generation_and_partial_result_is_saved(
 
 
 def test_explicit_stop_cancels_task_and_preserves_partial_text(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
 	caplog.set_level("INFO", logger="velorian.observability")
 	ids = _seed_generation(authenticated_client)
 	provider_waiting = asyncio.Event()
-	partial = "S" * (main_module.GENERATION_PARTIAL_SAVE_CHARS + 1)
+	partial = "S" * (generation_worker.GENERATION_PARTIAL_SAVE_CHARS + 1)
 
 	async def blocked_deltas(*_args, **_kwargs):
 		yield partial
 		provider_waiting.set()
 		await asyncio.Event().wait()
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", blocked_deltas)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", blocked_deltas)
 
 	async def scenario():
-		spec = _spec(main_module, ids)
-		queue = main_module.generation_task_manager.start(
+		spec = _spec(ids)
+		queue = generation_tasks.generation_task_manager.start(
 			spec.run_id,
-			lambda publish, cancel_status: main_module._execute_chat_generation(spec, publish, cancel_status),
+			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
 		)
 		await asyncio.wait_for(provider_waiting.wait(), timeout=1)
-		assert await main_module.generation_task_manager.cancel(spec.run_id, GenerationRunStatus.STOPPED)
-		main_module.generation_task_manager.unsubscribe(spec.run_id, queue)
+		assert await generation_tasks.generation_task_manager.cancel(spec.run_id, GenerationRunStatus.STOPPED)
+		generation_tasks.generation_task_manager.unsubscribe(spec.run_id, queue)
 
 	asyncio.run(scenario())
 	with SessionLocal() as db:
@@ -213,7 +212,6 @@ def test_explicit_stop_cancels_task_and_preserves_partial_text(authenticated_cli
 
 
 def test_completed_state_wins_stop_race_after_response_commit(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client, title="Completed stop race")
 	memory_started = asyncio.Event()
@@ -225,19 +223,19 @@ def test_completed_state_wins_stop_race_after_response_commit(authenticated_clie
 		memory_started.set()
 		await asyncio.Event().wait()
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", completed_stream)
-	monkeypatch.setattr(main_module, "_extract_and_store_memory", blocked_memory)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", completed_stream)
+	monkeypatch.setattr(generation_worker, "_extract_and_store_memory", blocked_memory)
 
 	async def scenario():
-		spec = _spec(main_module, ids)
-		queue = main_module.generation_task_manager.start(
+		spec = _spec(ids)
+		queue = generation_tasks.generation_task_manager.start(
 			spec.run_id,
-			lambda publish, cancel_status: main_module._execute_chat_generation(spec, publish, cancel_status),
+			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
 		)
 		await asyncio.wait_for(memory_started.wait(), timeout=1)
 		assert get_generation_run(user_id=ids["user_id"], run_id=ids["run_id"]).status == GenerationRunStatus.COMPLETED
-		assert await main_module.generation_task_manager.cancel(spec.run_id, GenerationRunStatus.STOPPED)
-		main_module.generation_task_manager.unsubscribe(spec.run_id, queue)
+		assert await generation_tasks.generation_task_manager.cancel(spec.run_id, GenerationRunStatus.STOPPED)
+		generation_tasks.generation_task_manager.unsubscribe(spec.run_id, queue)
 
 	asyncio.run(scenario())
 	with SessionLocal() as db:
@@ -249,7 +247,6 @@ def test_completed_state_wins_stop_race_after_response_commit(authenticated_clie
 
 
 def test_repeated_request_id_reuses_message_run_usage_and_provider_call(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	class CountingCompletions:
 		def __init__(self):
@@ -273,7 +270,7 @@ def test_repeated_request_id_reuses_message_run_usage_and_provider_call(authenti
 			return chunks()
 
 	completions = CountingCompletions()
-	monkeypatch.setattr(main_module, "client", SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+	monkeypatch.setattr(chat_providers, "client", SimpleNamespace(chat=SimpleNamespace(completions=completions)))
 	conversation_id = authenticated_client.post(
 		"/api/conversations",
 		json={"title": "Idempotent"},
@@ -316,7 +313,6 @@ def test_repeated_request_id_reuses_message_run_usage_and_provider_call(authenti
 
 
 def test_provider_error_fails_generation_run(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	class FailingCompletions:
 		async def create(self, **kwargs):
@@ -325,7 +321,7 @@ def test_provider_error_fails_generation_run(authenticated_client, monkeypatch):
 			return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=""))])
 
 	monkeypatch.setattr(
-		main_module,
+		chat_providers,
 		"client",
 		SimpleNamespace(chat=SimpleNamespace(completions=FailingCompletions())),
 	)
@@ -350,7 +346,6 @@ def test_provider_error_fails_generation_run(authenticated_client, monkeypatch):
 
 
 def test_first_chunk_timeout_fails_run_without_dangling_state(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
 	caplog.set_level("INFO", logger="velorian.observability")
 	ids = _seed_generation(authenticated_client, title="First chunk timeout")
@@ -359,11 +354,11 @@ def test_first_chunk_timeout_fails_run_without_dangling_state(authenticated_clie
 		await asyncio.Event().wait()
 		yield "unreachable"
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", no_first_chunk)
-	monkeypatch.setattr(main_module, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 0.02)
-	monkeypatch.setattr(main_module, "GENERATION_IDLE_TIMEOUT_SECONDS", 1.0)
-	monkeypatch.setattr(main_module, "GENERATION_TOTAL_TIMEOUT_SECONDS", 1.0)
-	events = _run_worker(main_module, ids)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", no_first_chunk)
+	monkeypatch.setattr(generation_worker, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 0.02)
+	monkeypatch.setattr(generation_worker, "GENERATION_IDLE_TIMEOUT_SECONDS", 1.0)
+	monkeypatch.setattr(generation_worker, "GENERATION_TOTAL_TIMEOUT_SECONDS", 1.0)
+	events = _run_worker(ids)
 
 	assert events[-1]["type"] == "error"
 	assert events[-1]["code"] == "AI_FIRST_CHUNK_TIMEOUT"
@@ -383,7 +378,6 @@ def test_first_chunk_timeout_fails_run_without_dangling_state(authenticated_clie
 
 
 def test_stream_idle_timeout_preserves_partial_response(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client, title="Idle timeout")
 	partial = "Provider returned this partial response"
@@ -392,11 +386,11 @@ def test_stream_idle_timeout_preserves_partial_response(authenticated_client, mo
 		yield partial
 		await asyncio.Event().wait()
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", stalled_stream)
-	monkeypatch.setattr(main_module, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 1.0)
-	monkeypatch.setattr(main_module, "GENERATION_IDLE_TIMEOUT_SECONDS", 0.02)
-	monkeypatch.setattr(main_module, "GENERATION_TOTAL_TIMEOUT_SECONDS", 1.0)
-	events = _run_worker(main_module, ids)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", stalled_stream)
+	monkeypatch.setattr(generation_worker, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 1.0)
+	monkeypatch.setattr(generation_worker, "GENERATION_IDLE_TIMEOUT_SECONDS", 0.02)
+	monkeypatch.setattr(generation_worker, "GENERATION_TOTAL_TIMEOUT_SECONDS", 1.0)
+	events = _run_worker(ids)
 
 	assert events[-1]["code"] == "AI_STREAM_IDLE_TIMEOUT"
 	with SessionLocal() as db:
@@ -409,7 +403,6 @@ def test_stream_idle_timeout_preserves_partial_response(authenticated_client, mo
 
 
 def test_total_generation_timeout_wins_over_active_stream(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client, title="Total timeout")
 
@@ -418,11 +411,11 @@ def test_total_generation_timeout_wins_over_active_stream(authenticated_client, 
 			await asyncio.sleep(0.01)
 			yield "x"
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", slow_continuous_stream)
-	monkeypatch.setattr(main_module, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 1.0)
-	monkeypatch.setattr(main_module, "GENERATION_IDLE_TIMEOUT_SECONDS", 1.0)
-	monkeypatch.setattr(main_module, "GENERATION_TOTAL_TIMEOUT_SECONDS", 0.035)
-	events = _run_worker(main_module, ids)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", slow_continuous_stream)
+	monkeypatch.setattr(generation_worker, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 1.0)
+	monkeypatch.setattr(generation_worker, "GENERATION_IDLE_TIMEOUT_SECONDS", 1.0)
+	monkeypatch.setattr(generation_worker, "GENERATION_TOTAL_TIMEOUT_SECONDS", 0.035)
+	events = _run_worker(ids)
 
 	assert events[-1]["code"] == "AI_GENERATION_TIMEOUT"
 	with SessionLocal() as db:
@@ -434,7 +427,6 @@ def test_total_generation_timeout_wins_over_active_stream(authenticated_client, 
 
 
 def test_generation_completes_before_configured_timeouts(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client, title="Before timeout")
 
@@ -444,12 +436,12 @@ def test_generation_completes_before_configured_timeouts(authenticated_client, m
 	async def skip_memory(*_args, **_kwargs):
 		return None
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", quick_stream)
-	monkeypatch.setattr(main_module, "_extract_and_store_memory", skip_memory)
-	monkeypatch.setattr(main_module, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 0.1)
-	monkeypatch.setattr(main_module, "GENERATION_IDLE_TIMEOUT_SECONDS", 0.1)
-	monkeypatch.setattr(main_module, "GENERATION_TOTAL_TIMEOUT_SECONDS", 0.2)
-	events = _run_worker(main_module, ids)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", quick_stream)
+	monkeypatch.setattr(generation_worker, "_extract_and_store_memory", skip_memory)
+	monkeypatch.setattr(generation_worker, "GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS", 0.1)
+	monkeypatch.setattr(generation_worker, "GENERATION_IDLE_TIMEOUT_SECONDS", 0.1)
+	monkeypatch.setattr(generation_worker, "GENERATION_TOTAL_TIMEOUT_SECONDS", 0.2)
+	events = _run_worker(ids)
 
 	assert events[-1]["type"] == "done"
 	with SessionLocal() as db:
@@ -533,7 +525,6 @@ def test_competing_terminal_finalizations_have_one_winner(
 
 
 def test_finalization_failure_is_logged_safely(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client, title="Finalization diagnostics")
 	caplog.set_level("INFO", logger="velorian.observability")
@@ -541,9 +532,9 @@ def test_finalization_failure_is_logged_safely(authenticated_client, monkeypatch
 	def fail_finalization(**_kwargs):
 		raise RuntimeError("database details must not be logged")
 
-	monkeypatch.setattr(main_module, "finalize_generation_run", fail_finalization)
+	monkeypatch.setattr(generation_worker, "finalize_generation_run", fail_finalization)
 	with pytest.raises(RuntimeError):
-		main_module._finalize_generation_safely(
+		generation_worker._finalize_generation_safely(
 			user_id=ids["user_id"],
 			run_id=ids["run_id"],
 			status=GenerationRunStatus.FAILED,
@@ -690,7 +681,6 @@ def test_sibling_branch_can_start_while_original_branch_is_active(authenticated_
 
 
 def test_independent_chats_generate_in_parallel(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	first_ids = _seed_generation(authenticated_client, title="Parallel first")
 	second_ids = _seed_generation(authenticated_client, title="Parallel second")
@@ -707,16 +697,16 @@ def test_independent_chats_generate_in_parallel(authenticated_client, monkeypatc
 	async def skip_memory(*_args, **_kwargs):
 		return None
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", parallel_stream)
-	monkeypatch.setattr(main_module, "_extract_and_store_memory", skip_memory)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", parallel_stream)
+	monkeypatch.setattr(generation_worker, "_extract_and_store_memory", skip_memory)
 
 	async def scenario():
 		await asyncio.gather(
-			main_module._execute_chat_generation(
-				_spec(main_module, first_ids), lambda _event: None, lambda: GenerationRunStatus.INTERRUPTED,
+			generation_worker._execute_chat_generation(
+				_spec(first_ids), lambda _event: None, lambda: GenerationRunStatus.INTERRUPTED,
 			),
-			main_module._execute_chat_generation(
-				_spec(main_module, second_ids), lambda _event: None, lambda: GenerationRunStatus.INTERRUPTED,
+			generation_worker._execute_chat_generation(
+				_spec(second_ids), lambda _event: None, lambda: GenerationRunStatus.INTERRUPTED,
 			),
 		)
 
@@ -730,7 +720,6 @@ def test_independent_chats_generate_in_parallel(authenticated_client, monkeypatc
 
 
 def test_graceful_shutdown_interrupts_managed_task(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
 	caplog.set_level("INFO", logger="velorian.observability")
 	ids = _seed_generation(authenticated_client)
@@ -741,16 +730,16 @@ def test_graceful_shutdown_interrupts_managed_task(authenticated_client, monkeyp
 		provider_waiting.set()
 		await asyncio.Event().wait()
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", blocked_deltas)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", blocked_deltas)
 
 	async def scenario():
-		spec = _spec(main_module, ids)
-		main_module.generation_task_manager.start(
+		spec = _spec(ids)
+		generation_tasks.generation_task_manager.start(
 			spec.run_id,
-			lambda publish, cancel_status: main_module._execute_chat_generation(spec, publish, cancel_status),
+			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
 		)
 		await asyncio.wait_for(provider_waiting.wait(), timeout=1)
-		await main_module.generation_task_manager.shutdown()
+		await generation_tasks.generation_task_manager.shutdown()
 
 	asyncio.run(scenario())
 	with SessionLocal() as db:
@@ -788,7 +777,6 @@ def test_stop_endpoint_is_user_scoped_and_stops_unattached_queued_run(authentica
 
 
 def test_reconnect_snapshot_then_new_deltas_supports_multiple_subscribers(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	ids = _seed_generation(authenticated_client)
 	first_delta_sent = asyncio.Event()
@@ -803,7 +791,7 @@ def test_reconnect_snapshot_then_new_deltas_supports_multiple_subscribers(authen
 		await release.wait()
 		yield "Beta"
 
-	monkeypatch.setattr(main_module, "_stream_ai_deltas", controlled_deltas)
+	monkeypatch.setattr(generation_worker, "_stream_ai_deltas", controlled_deltas)
 
 	async def collect_until_closed(queue):
 		events = []
@@ -814,15 +802,15 @@ def test_reconnect_snapshot_then_new_deltas_supports_multiple_subscribers(authen
 			events.append(json.loads(value))
 
 	async def scenario():
-		spec = _spec(main_module, ids)
-		original = main_module.generation_task_manager.start(
+		spec = _spec(ids)
+		original = generation_tasks.generation_task_manager.start(
 			spec.run_id,
-			lambda publish, cancel_status: main_module._execute_chat_generation(spec, publish, cancel_status),
+			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
 			assistant_message_id=spec.assistant_message_id,
 		)
 		await asyncio.wait_for(first_delta_sent.wait(), timeout=1)
-		first_queue, first_snapshot_raw = main_module.generation_task_manager.subscribe_with_snapshot(spec.run_id)
-		second_queue, second_snapshot_raw = main_module.generation_task_manager.subscribe_with_snapshot(spec.run_id)
+		first_queue, first_snapshot_raw = generation_tasks.generation_task_manager.subscribe_with_snapshot(spec.run_id)
+		second_queue, second_snapshot_raw = generation_tasks.generation_task_manager.subscribe_with_snapshot(spec.run_id)
 		first_snapshot = json.loads(first_snapshot_raw)
 		second_snapshot = json.loads(second_snapshot_raw)
 		assert first_snapshot == second_snapshot
@@ -837,24 +825,23 @@ def test_reconnect_snapshot_then_new_deltas_supports_multiple_subscribers(authen
 			deltas = [event for event in events if event["type"] == "delta"]
 			assert [(event["content"], event["sequence"]) for event in deltas] == [("Beta", 2)]
 			assert events[-1]["type"] == "done"
-		main_module.generation_task_manager.unsubscribe(spec.run_id, original)
-		main_module.generation_task_manager.unsubscribe(spec.run_id, first_queue)
-		main_module.generation_task_manager.unsubscribe(spec.run_id, second_queue)
+		generation_tasks.generation_task_manager.unsubscribe(spec.run_id, original)
+		generation_tasks.generation_task_manager.unsubscribe(spec.run_id, first_queue)
+		generation_tasks.generation_task_manager.unsubscribe(spec.run_id, second_queue)
 
 	asyncio.run(scenario())
 	assert provider_calls == 1
 
 
 def test_queue_overflow_replaces_missing_events_with_fresh_snapshot(monkeypatch):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "GENERATION_EVENT_QUEUE_SIZE", 2)
-	manager = main_module.GenerationTaskManager()
+	monkeypatch.setattr(generation_tasks, "GENERATION_EVENT_QUEUE_SIZE", 2)
+	manager = generation_tasks.GenerationTaskManager()
 
 	async def worker(publish, _cancel_status):
 		for part in ("A", "B", "C", "D", "E"):
-			publish(main_module._event("delta", content=part))
-		publish(main_module._event("done", messageId="assistant", message={"content": "ABCDE"}))
+			publish(generation_tasks._event("delta", content=part))
+		publish(generation_tasks._event("done", messageId="assistant", message={"content": "ABCDE"}))
 
 	async def scenario():
 		queue = manager.start("overflow-run", worker, assistant_message_id="assistant")

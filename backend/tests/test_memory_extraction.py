@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+from app import chat_context, chat_providers, generation_worker
 from app.chat_context import CHAT_PROMPT
 from app.database import SessionLocal
 from app.memory import read_user_memory
@@ -42,7 +43,6 @@ class FakeGroq:
 
 
 def test_memory_extraction_persists_project_preference_and_unique_decision(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
 	project_message = "Проект использует PostgreSQL как основную базу данных"
 	preference_message = "Я всегда предпочитаю краткие ответы"
@@ -53,7 +53,7 @@ def test_memory_extraction_persists_project_preference_and_unique_decision(authe
 		decision_message: {"project": {}, "preferences": {}, "decisions": ["Не добавлять Redux в проект"]},
 	}
 	completions = MemoryExtractionCompletions(patches)
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Memory extraction"},
 	).json()["conversation"]["id"]
@@ -88,7 +88,6 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 	monkeypatch,
 	caplog,
 ):
-	import app.main as main_module
 
 	skipped_messages = (
 		"ок",
@@ -106,7 +105,7 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 		"Проект теперь называется Velorian",
 	)
 	completions = MemoryExtractionCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Memory exclusions"},
 	).json()["conversation"]["id"]
@@ -130,7 +129,7 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 	assert len(completions.extraction_calls) == len(extracted_messages)
 	for call, current_message in zip(completions.extraction_calls, extracted_messages, strict=True):
 		assert call["messages"] == [
-			{"role": "system", "content": main_module.MEMORY_EXTRACTION_PROMPT},
+			{"role": "system", "content": generation_worker.MEMORY_EXTRACTION_PROMPT},
 			{"role": "user", "content": current_message},
 		]
 		assert call["response_format"] == {"type": "json_object"}
@@ -144,7 +143,6 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 
 
 def test_explicit_branch_local_memory_does_not_leak_to_sibling_context(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	branch_local_message = "В этой ветке мы решили использовать LocalCache для кэша"
 	completions = MemoryExtractionCompletions({
@@ -154,7 +152,7 @@ def test_explicit_branch_local_memory_does_not_leak_to_sibling_context(authentic
 			"decisions": [],
 		},
 	})
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Branch-local memory"},
 	).json()["conversation"]["id"]
@@ -171,7 +169,7 @@ def test_explicit_branch_local_memory_does_not_leak_to_sibling_context(authentic
 
 	assert completions.extraction_calls == []
 	assert not any(
-		message["role"] == "system" and message["content"].startswith(main_module.STRUCTURED_MEMORY_CONTEXT_PREFIX)
+		message["role"] == "system" and message["content"].startswith(chat_context.STRUCTURED_MEMORY_CONTEXT_PREFIX)
 		for message in completions.stream_calls[-1]["messages"]
 	)
 	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
@@ -180,11 +178,10 @@ def test_explicit_branch_local_memory_does_not_leak_to_sibling_context(authentic
 
 
 def test_memory_extraction_failure_does_not_break_successful_chat(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
 	message = "Сохрани устойчивое решение"
 	completions = MemoryExtractionCompletions(failing_messages={message})
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Memory failure"},
 	).json()["conversation"]["id"]

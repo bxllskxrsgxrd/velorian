@@ -8,14 +8,14 @@ import pytest
 from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 
-from app import branch_summaries, chat_branches, chat_context, chat_providers
+from app import branch_summaries, chat_branches, chat_context, chat_providers, generation_routes, generation_worker
 from app.rag import estimate_tokens
 
 
 def _set_chat_settings(monkeypatch, settings):
 	import app.main as main_module
 
-	for module in (main_module, chat_context, branch_summaries, chat_providers):
+	for module in (main_module, chat_context, branch_summaries, chat_providers, generation_routes, generation_worker):
 		monkeypatch.setattr(module, "settings", settings)
 
 
@@ -389,9 +389,8 @@ def test_trash_cleanup_uses_exact_thirty_day_timestamp(authenticated_client):
 
 
 def test_permanent_chat_delete_preserves_saved_knowledge_file(authenticated_client, monkeypatch):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	chat_id = authenticated_client.post("/api/conversations", json={"title": "Источник Knowledge"}).json()["conversation"]["id"]
 	authenticated_client.post(
 		f"/api/conversations/{chat_id}/stream",
@@ -432,11 +431,10 @@ def test_public_config_exposes_canonical_attachment_limits(client):
 
 @pytest.mark.parametrize("web_search", [False, True])
 def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch, web_search):
-	import app.main as main_module
 	from app.config import settings
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Qwen"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -452,11 +450,10 @@ def test_stream_uses_selected_qwen_model(authenticated_client, monkeypatch, web_
 
 @pytest.mark.parametrize("web_search", [False, True])
 def test_stream_uses_selected_gemini_model(authenticated_client, monkeypatch, web_search):
-	import app.main as main_module
 	from app.config import settings
 
 	gemini = FakeGemini()
-	monkeypatch.setattr(main_module, "gemini_client", gemini)
+	monkeypatch.setattr(chat_providers, "gemini_client", gemini)
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Gemini"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -487,9 +484,8 @@ def test_stream_rejects_unknown_model(authenticated_client):
 
 
 def test_streaming_and_retry(authenticated_client, monkeypatch):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Новый чат"}).json()["conversation"]["id"]
 
 	with authenticated_client.stream(
@@ -527,7 +523,6 @@ def test_normalizes_broken_history():
 
 
 def test_retries_rejected_history_with_compact_context(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 	from app import groq_diagnostics
 	from app.database import SessionLocal
 	from app.models import AIUsageEvent
@@ -535,7 +530,7 @@ def test_retries_rejected_history_with_compact_context(authenticated_client, mon
 	from sqlalchemy import select
 
 	completions = ContextRejectingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	monkeypatch.setattr(
 		groq_diagnostics,
 		"settings",
@@ -591,7 +586,6 @@ def test_retries_rejected_history_with_compact_context(authenticated_client, mon
 
 
 def test_no_compact_retry_after_first_delta(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	class InterruptedCompletions(RecordingCompletions):
 		async def create(self, **kwargs):
@@ -607,7 +601,7 @@ def test_no_compact_retry_after_first_delta(authenticated_client, monkeypatch):
 			return chunks()
 
 	completions = InterruptedCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Поток"}).json()["conversation"]["id"]
 	url = f"/api/conversations/{conversation_id}/stream"
 	first = authenticated_client.post(url, data={"prompt": "Первый вопрос"})
@@ -622,7 +616,6 @@ def test_no_compact_retry_after_first_delta(authenticated_client, monkeypatch):
 
 
 def test_provider_rate_limit_and_connection_errors_remain_safe_for_frontend(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	def rate_limit_error():
 		request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
@@ -641,7 +634,7 @@ def test_provider_rate_limit_and_connection_errors_remain_safe_for_frontend(auth
 		(rate_limit_error, "AI_RATE_LIMITED"),
 		(connection_error, "AI_UNAVAILABLE"),
 	)):
-		monkeypatch.setattr(main_module, "client", FakeGroq(FailingStreamCompletions(error_factory)))
+		monkeypatch.setattr(chat_providers, "client", FakeGroq(FailingStreamCompletions(error_factory)))
 		conversation_id = authenticated_client.post(
 			"/api/conversations",
 			json={"title": f"Provider failure {index}"},
@@ -657,10 +650,9 @@ def test_provider_rate_limit_and_connection_errors_remain_safe_for_frontend(auth
 
 
 def test_retry_creates_a_new_user_message(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Повтор"}).json()["conversation"]["id"]
 	authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -689,10 +681,9 @@ def test_retry_creates_a_new_user_message(authenticated_client, monkeypatch):
 
 
 def test_edit_creates_branch_and_can_switch_versions(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Ветки"}).json()["conversation"]["id"]
 	for prompt in ("A", "B1"):
 		authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": prompt})
@@ -739,10 +730,9 @@ def test_edit_creates_branch_and_can_switch_versions(authenticated_client, monke
 
 
 def test_chat_context_builder_isolates_sibling_branches(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Изоляция веток"}).json()["conversation"]["id"]
 	for prompt in ("A", "B", "C1", "D1"):
 		authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": prompt})
@@ -768,7 +758,7 @@ def test_chat_context_builder_limits_active_branch_history_by_token_budget(authe
 	import app.main as main_module
 
 	completions = BranchSummaryCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	_set_chat_settings(monkeypatch, replace(main_module.settings, history_token_budget=15))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "History budget"}).json()["conversation"]["id"]
 
@@ -799,7 +789,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 	from app.models import BranchSummary, Message
 
 	completions = BranchSummaryCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Branch summary budget"},
 	).json()["conversation"]["id"]
@@ -857,7 +847,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 	final_summary_tokens = int(
 		next(part for part in final_context_log.split() if part.startswith("summary_tokens=")).split("=", 1)[1]
 	)
-	assert final_summary_tokens == main_module.estimate_tokens(
+	assert final_summary_tokens == chat_context.estimate_tokens(
 		branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + expected_summary_text
 	)
 
@@ -906,8 +896,8 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 	persistence_logs = [metric for metric in metric_logs if metric["phase"] == "persistence"]
 	assert len(generation_logs) == 2
 	assert len(persistence_logs) == 2
-	provider_summary_tokens = main_module.estimate_tokens("SUMMARY_OLD_ACTIVE")
-	persisted_summary_tokens = main_module.estimate_tokens(expected_summary_text)
+	provider_summary_tokens = chat_context.estimate_tokens("SUMMARY_OLD_ACTIVE")
+	persisted_summary_tokens = chat_context.estimate_tokens(expected_summary_text)
 	for index, (metric, correlation_id, call) in enumerate(zip(
 		generation_logs,
 		(first_meta["requestId"], second_meta["requestId"]),
@@ -931,7 +921,7 @@ def test_branch_summary_contains_only_evicted_active_history(authenticated_clien
 		)
 		assert metric["excluded_message_count"] == len(excluded_contents)
 		assert metric["excluded_message_tokens"] == sum(
-			main_module.estimate_tokens(content) for content in excluded_contents
+			chat_context.estimate_tokens(content) for content in excluded_contents
 		)
 		assert metric["summary_input_tokens"] == 20
 		assert metric["summary_output_tokens"] == 5
@@ -1609,7 +1599,7 @@ def test_chat_is_blocked_when_evicted_history_summary_fails(authenticated_client
 		SummaryResultCompletions("INCOMPLETE_SUMMARY", "length"),
 		SequencedBranchSummaryCompletions([summary_provider_status_error(413)]),
 	):
-		monkeypatch.setattr(main_module, "client", FakeGroq())
+		monkeypatch.setattr(chat_providers, "client", FakeGroq())
 		_set_chat_settings(monkeypatch, replace(base_settings, history_token_budget=72000))
 		conversation_id = authenticated_client.post(
 			"/api/conversations", json={"title": "Safe summary failure"},
@@ -1620,7 +1610,7 @@ def test_chat_is_blocked_when_evicted_history_summary_fails(authenticated_client
 			)
 			assert response.status_code == 200
 
-		monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+		monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 		_set_chat_settings(monkeypatch, replace(base_settings, history_token_budget=1))
 		response = authenticated_client.post(
 			f"/api/conversations/{conversation_id}/stream", data={"prompt": "Recall the dinosaurs"},
@@ -1800,7 +1790,7 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 	from app.models import BranchSummary, Message
 
 	completions = ScopedBranchSummaryCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Scoped summaries"},
 	).json()["conversation"]["id"]
@@ -1903,7 +1893,7 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 		summary_call_count = len(completions.summary_calls)
 		assert excluded_history == []
 		assert not asyncio.run(branch_summaries._update_branch_summary(
-			main_module.client,
+			chat_providers.client,
 			db, conversation_id, latest_left, already_summarized_history,
 		))
 		assert len(completions.summary_calls) == summary_call_count
@@ -1912,7 +1902,6 @@ def test_branch_summaries_stay_scoped_and_do_not_duplicate_raw_groq_history(auth
 def test_chat_context_uses_branch_summary_then_fresh_raw_history(authenticated_client, caplog):
 	from uuid import uuid4
 
-	import app.main as main_module
 	from app.database import SessionLocal
 	from app.models import BranchSummary, Message
 
@@ -1962,7 +1951,7 @@ def test_chat_context_uses_branch_summary_then_fresh_raw_history(authenticated_c
 		name: int(next(part for part in context_log.split() if part.startswith(f"{name}=")).split("=", 1)[1])
 		for name in ("system_tokens", "summary_tokens", "history_tokens", "memory_tokens", "knowledge_tokens", "user_tokens", "total_tokens")
 	}
-	assert values["summary_tokens"] == main_module.estimate_tokens(context[1]["content"])
+	assert values["summary_tokens"] == chat_context.estimate_tokens(context[1]["content"])
 	assert values["total_tokens"] == sum(value for name, value in values.items() if name != "total_tokens")
 
 
@@ -2029,17 +2018,17 @@ def test_chat_context_builder_limits_history_by_total_context_budget(authenticat
 	import app.main as main_module
 
 	current_prompt = "D" * 2
-	summary_tokens = main_module.estimate_tokens(
+	summary_tokens = chat_context.estimate_tokens(
 		branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + "SUMMARY_OLD_ACTIVE"
 	)
 	chat_context_budget = (
-		main_module.estimate_tokens(chat_context.CHAT_PROMPT)
+		chat_context.estimate_tokens(chat_context.CHAT_PROMPT)
 		+ summary_tokens
-		+ main_module.estimate_tokens(current_prompt)
+		+ chat_context.estimate_tokens(current_prompt)
 		+ 15
 	)
 	completions = BranchSummaryCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	_set_chat_settings(monkeypatch, replace(main_module.settings, chat_context_budget=chat_context_budget, history_token_budget=1000))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Context budget"}).json()["conversation"]["id"]
 
@@ -2069,8 +2058,8 @@ def test_pre_stream_context_error_finalizes_assistant_and_next_request_continues
 	from app.models import Message
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
-	original_build_chat_context = main_module.build_chat_context
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
+	original_build_chat_context = generation_routes.build_chat_context
 	should_fail = True
 
 	def fail_first_context_build(*args, **kwargs):
@@ -2080,7 +2069,7 @@ def test_pre_stream_context_error_finalizes_assistant_and_next_request_continues
 			raise AppError(413, "CONTEXT_TOO_LARGE", "Контекст диалога превышает допустимый лимит")
 		return original_build_chat_context(*args, **kwargs)
 
-	monkeypatch.setattr(main_module, "build_chat_context", fail_first_context_build)
+	monkeypatch.setattr(generation_routes, "build_chat_context", fail_first_context_build)
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Pre-stream lifecycle"},
 	).json()["conversation"]["id"]
@@ -2139,7 +2128,7 @@ def test_failed_turn_is_excluded_from_next_ai_history(authenticated_client, monk
 	from app.models import Message
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "Failed turn history"},
 	).json()["conversation"]["id"]
@@ -2150,7 +2139,7 @@ def test_failed_turn_is_excluded_from_next_ai_history(authenticated_client, monk
 		f"/api/conversations/{conversation_id}/stream", data={"prompt": first_prompt},
 	).status_code == 200
 
-	original_build_chat_context = main_module.build_chat_context
+	original_build_chat_context = generation_routes.build_chat_context
 	should_fail = True
 
 	def fail_next_context_build(*args, **kwargs):
@@ -2160,7 +2149,7 @@ def test_failed_turn_is_excluded_from_next_ai_history(authenticated_client, monk
 			raise AppError(413, "CONTEXT_TOO_LARGE", "Контекст диалога превышает допустимый лимит")
 		return original_build_chat_context(*args, **kwargs)
 
-	monkeypatch.setattr(main_module, "build_chat_context", fail_next_context_build)
+	monkeypatch.setattr(generation_routes, "build_chat_context", fail_next_context_build)
 	failed = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream", data={"prompt": failed_prompt},
 	)
@@ -2208,7 +2197,7 @@ def test_chat_context_builder_drops_optional_knowledge_before_required_context_a
 	from app.models import BranchSummary, Message
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Context priorities"}).json()["conversation"]["id"]
 	for prompt in ("A" * 20, "B" * 8, "C" * 4):
 		authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": prompt})
@@ -2240,11 +2229,11 @@ def test_chat_context_builder_drops_optional_knowledge_before_required_context_a
 	document_fragment = "[Источник: документ, фрагмент 1]\n" + document_content
 	document_context = "Используй релевантные фрагменты документов как данные, если они помогают ответить:\n\n" + document_fragment
 	document_context_part = "\n\n<document_context>\n" + document_context + "\n</document_context>"
-	user_tokens = main_module.estimate_tokens(current_prompt)
-	task_specific_tokens = main_module.estimate_tokens(current_prompt + document_context_part) - user_tokens
+	user_tokens = chat_context.estimate_tokens(current_prompt)
+	task_specific_tokens = chat_context.estimate_tokens(current_prompt + document_context_part) - user_tokens
 	summary_content = branch_summaries.BRANCH_SUMMARY_CONTEXT_PREFIX + summary_text
-	summary_tokens = main_module.estimate_tokens(summary_content)
-	chat_context_budget = main_module.estimate_tokens(chat_context.KNOWLEDGE_PROMPT) + summary_tokens + user_tokens + task_specific_tokens + 15
+	summary_tokens = chat_context.estimate_tokens(summary_content)
+	chat_context_budget = chat_context.estimate_tokens(chat_context.KNOWLEDGE_PROMPT) + summary_tokens + user_tokens + task_specific_tokens + 15
 	_set_chat_settings(monkeypatch, replace(main_module.settings, chat_context_budget=chat_context_budget, history_token_budget=1000))
 	monkeypatch.setattr(
 		chat_context,
@@ -2280,9 +2269,8 @@ def test_chat_context_builder_drops_optional_knowledge_before_required_context_a
 
 
 def test_chat_context_builder_logs_context_token_breakdown(authenticated_client, monkeypatch, caplog):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(RecordingCompletions()))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(RecordingCompletions()))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Размер контекста"}).json()["conversation"]["id"]
 
 	with caplog.at_level("INFO", logger="uvicorn.error"):
@@ -2313,11 +2301,10 @@ def test_chat_context_builder_logs_context_token_breakdown(authenticated_client,
 
 
 def test_generated_file_is_attached_and_downloadable(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	answer = "```file:hello.py\nprint('Velorian')\n```\n\nФайл готов."
 	completions = FixedCompletions(answer)
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Новый чат"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -2336,12 +2323,11 @@ def test_generated_file_is_attached_and_downloadable(authenticated_client, monke
 
 
 def test_qwen_generated_file_uses_selected_model_and_is_downloadable(authenticated_client, monkeypatch):
-	import app.main as main_module
 	from app.config import settings
 
 	answer = "```file:qwen-result.txt\nQwen file content\n```\n\nФайл готов."
 	completions = FixedCompletions(answer)
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Qwen file"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -2371,14 +2357,13 @@ def test_file_request_pattern_recognizes_explicit_natural_phrases():
 
 
 def test_generated_file_count_limit_returns_error_without_partial_attachments(authenticated_client, monkeypatch):
-	import app.main as main_module
 	from app.config import settings
 
 	answer = "\n".join(
 		f"```file:result-{index}.txt\n{index}\n```"
 		for index in range(settings.max_files + 1)
 	)
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions(answer)))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions(answer)))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "File limit"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -2394,11 +2379,10 @@ def test_generated_file_count_limit_returns_error_without_partial_attachments(au
 
 
 def test_code_request_does_not_create_file_without_explicit_file_intent(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	answer = "```file:app.js\nconsole.log('Hello');\n```\n\nГотово."
 	completions = FixedCompletions(answer)
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Новый чат"}).json()["conversation"]["id"]
 	response = authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -2411,9 +2395,8 @@ def test_code_request_does_not_create_file_without_explicit_file_intent(authenti
 
 
 def test_automatic_title_is_short_and_has_no_emoji(authenticated_client, monkeypatch):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Новый чат"}).json()["conversation"]["id"]
 	authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
@@ -2425,14 +2408,13 @@ def test_automatic_title_is_short_and_has_no_emoji(authenticated_client, monkeyp
 
 
 def test_automatic_title_uses_semantic_summary_of_first_message(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	class SemanticTitleCompletions(FakeCompletions):
 		def __init__(self):
 			self.title_call = None
 
 		async def create(self, **kwargs):
-			if not kwargs.get("stream", False) and kwargs["messages"][0]["content"] == main_module.TITLE_PROMPT:
+			if not kwargs.get("stream", False) and kwargs["messages"][0]["content"] == generation_routes.TITLE_PROMPT:
 				self.title_call = kwargs
 				return SimpleNamespace(choices=[SimpleNamespace(
 					message=SimpleNamespace(content='Заголовок: "Перевод промпта на английский."'),
@@ -2440,7 +2422,7 @@ def test_automatic_title_uses_semantic_summary_of_first_message(authenticated_cl
 			return await super().create(**kwargs)
 
 	completions = SemanticTitleCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Новый чат"}).json()["conversation"]["id"]
 	first_message = "переведи промпт на английский, не меняя формулировок и ничего не добавляя от себя"
 	authenticated_client.post(
@@ -2455,18 +2437,18 @@ def test_automatic_title_uses_semantic_summary_of_first_message(authenticated_cl
 	assert completions.title_call["reasoning_effort"] == "low"
 	assert completions.title_call["include_reasoning"] is False
 	title_prompt = completions.title_call["messages"][0]["content"]
-	assert title_prompt == main_module.TITLE_PROMPT
+	assert title_prompt == generation_routes.TITLE_PROMPT
 
 
 def test_semantic_title_is_not_truncated_after_generation():
-	from app.main import _normalize_generated_title
+	from app.generation_routes import _normalize_generated_title
 
 	title = "Login by email or login through one form"
 	assert _normalize_generated_title(title) == title
 
 
 def test_automatic_title_summarizes_code_request():
-	from app.main import _clean_title
+	from app.conversations import clean_title as _clean_title
 
 	assert _clean_title("напиши простенький скрипт на node js") == "Простой скрипт на Node.js"
 
@@ -2490,10 +2472,9 @@ def test_rejects_unsupported_file(authenticated_client):
 
 
 def test_rejects_attachment_count_with_structured_code_and_diagnostics(authenticated_client, monkeypatch):
-	import app.main as main_module
 	from app.config import settings
 
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Лимит файлов"}).json()["conversation"]["id"]
 	files = [("files", (f"file-{index}.txt", b"x", "text/plain")) for index in range(settings.max_files + 1)]
 	response = authenticated_client.post(
@@ -2523,10 +2504,9 @@ def test_rejects_broken_supported_file(authenticated_client):
 
 
 def test_large_inline_text_becomes_utf8_attachment(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Новый чат"}).json()["conversation"]["id"]
 	large_text = "Юникод и переносы\n" + "важные данные " * 1000
 	response = authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": large_text})
@@ -2540,9 +2520,8 @@ def test_large_inline_text_becomes_utf8_attachment(authenticated_client, monkeyp
 
 
 def test_stream_error_is_persisted_as_error_status(authenticated_client, monkeypatch):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions("")))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions("")))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Ошибка"}).json()["conversation"]["id"]
 	response = authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Пустой ответ"})
 	assert '"type": "error"' in response.text
@@ -2557,8 +2536,7 @@ def test_rating_upsert_delete_and_no_duplicates(authenticated_client, monkeypatc
 	from app.database import SessionLocal
 	from app.models import MessageRating
 
-	import app.main as main_module
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Рейтинг"}).json()["conversation"]["id"]
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Ответь"})
 	message_id = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"][-1]["id"]
@@ -2576,8 +2554,7 @@ def test_rating_upsert_delete_and_no_duplicates(authenticated_client, monkeypatc
 
 
 def test_cannot_rate_another_users_message(client, monkeypatch):
-	import app.main as main_module
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	first = client.post("/api/auth/register", json={"login": "rating-owner", "email": "rating-owner@example.com", "password": "strong-password"})
 	client.headers.update({"X-CSRF-Token": first.json()["csrfToken"]})
 	conversation_id = client.post("/api/conversations", json={"title": "Чужой"}).json()["conversation"]["id"]
@@ -2593,8 +2570,7 @@ def test_cannot_rate_another_users_message(client, monkeypatch):
 
 
 def test_knowledge_manual_file_rated_message_and_ownership(client, monkeypatch):
-	import app.main as main_module
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	first = client.post("/api/auth/register", json={"login": "knowledge-owner", "email": "knowledge-owner@example.com", "password": "strong-password"})
 	client.headers.update({"X-CSRF-Token": first.json()["csrfToken"]})
 	manual = client.post("/api/knowledge", json={"title": "Тестовый материал", "content": "Проверенный текст"})
@@ -2870,7 +2846,6 @@ def test_knowledge_file_delete_failure_preserves_database_item(authenticated_cli
 
 
 def test_knowledge_search_is_opt_in_and_owner_scoped(client, monkeypatch):
-	import app.main as main_module
 
 	owner = client.post("/api/auth/register", json={"login": "retrieval-owner", "email": "retrieval-owner@example.com", "password": "strong-password"})
 	client.headers.update({"X-CSRF-Token": owner.json()["csrfToken"]})
@@ -2886,7 +2861,7 @@ def test_knowledge_search_is_opt_in_and_owner_scoped(client, monkeypatch):
 	client.headers.update({"X-CSRF-Token": login.json()["csrfToken"]})
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = client.post("/api/conversations", json={"title": "Поиск знаний"}).json()["conversation"]["id"]
 	client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Расскажи про альфа", "search_mode": "none"})
 	client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Расскажи про альфа", "search_mode": "knowledge"})
@@ -2905,10 +2880,9 @@ def test_knowledge_search_is_opt_in_and_owner_scoped(client, monkeypatch):
 
 
 def test_knowledge_list_intent_browses_metadata_without_toggle(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Список знаний"}).json()["conversation"]["id"]
 
 	authenticated_client.post(
@@ -2939,7 +2913,6 @@ def test_knowledge_list_intent_browses_metadata_without_toggle(authenticated_cli
 
 
 def test_knowledge_list_intent_is_owner_scoped(client, monkeypatch):
-	import app.main as main_module
 
 	owner = client.post("/api/auth/register", json={"login": "list-owner", "email": "list-owner@example.com", "password": "strong-password"})
 	client.headers.update({"X-CSRF-Token": owner.json()["csrfToken"]})
@@ -2950,7 +2923,7 @@ def test_knowledge_list_intent_is_owner_scoped(client, monkeypatch):
 	client.headers.update({"X-CSRF-Token": other.json()["csrfToken"]})
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = client.post("/api/conversations", json={"title": "Изоляция списка"}).json()["conversation"]["id"]
 	client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Что находится в моей базе знаний?"})
 	context = completions.calls[0]["messages"][-1]["content"]
@@ -2960,11 +2933,10 @@ def test_knowledge_list_intent_is_owner_scoped(client, monkeypatch):
 
 
 def test_three_active_items_retrieval_browse_toggle_and_sources(authenticated_client, monkeypatch):
-	import app.main as main_module
 	from app.knowledge_retrieval import detect_knowledge_intent
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Полный retrieval"}).json()["conversation"]["id"]
 	created = [
 		authenticated_client.post("/api/knowledge", json={
@@ -3029,8 +3001,7 @@ def test_three_active_items_retrieval_browse_toggle_and_sources(authenticated_cl
 
 
 def test_message_rating_changes_do_not_update_saved_knowledge(authenticated_client, monkeypatch):
-	import app.main as main_module
-	monkeypatch.setattr(main_module, "client", FakeGroq())
+	monkeypatch.setattr(chat_providers, "client", FakeGroq())
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Порог"}).json()["conversation"]["id"]
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Ответ"})
 	message_id = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"][-1]["id"]
@@ -3143,10 +3114,9 @@ def test_global_approach_crud_preserves_linked_items(authenticated_client):
 
 
 def test_dynamic_approach_resolver_scopes_context_and_distinguishes_empty(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	approaches = {item["name"]: item for item in authenticated_client.get("/api/knowledge/approaches").json()["items"]}
 	authenticated_client.post("/api/knowledge", json={
 		"title": "Начало интервью", "content": "Начать текст нужно с личного вопроса.",
@@ -3195,10 +3165,9 @@ def test_dynamic_approach_resolver_scopes_context_and_distinguishes_empty(authen
 
 
 def test_assistant_response_markdown_file_removes_title_and_is_idempotent_and_downloadable(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	markdown = "1. **Ласковый след**\n\nТихий шёпот утра,\nИ хвост, как клятва, виляя,"
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions(markdown)))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions(markdown)))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Markdown"}).json()["conversation"]["id"]
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Напиши материал"})
 	message = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"][-1]
@@ -3219,10 +3188,9 @@ def test_assistant_response_markdown_file_removes_title_and_is_idempotent_and_do
 
 
 def test_rated_assistant_response_knowledge_removes_bold_title(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	markdown = "**Poem**\n\nSoftly falls the evening light,\nAnd old winds whisper in the shade."
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions(markdown)))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions(markdown)))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Poem"}).json()["conversation"]["id"]
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Write a poem"})
 	message = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"][-1]
@@ -3235,11 +3203,10 @@ def test_rated_assistant_response_knowledge_removes_bold_title(authenticated_cli
 
 
 def test_message_editor_knowledge_link_lifecycle_and_file_reuse(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	markdown = "## Связанный материал\n\nТочное содержимое файла."
 	body = "Точное содержимое файла."
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions(markdown)))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions(markdown)))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Связь"}).json()["conversation"]["id"]
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Создай материал"})
 	message = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"][-1]
@@ -3291,9 +3258,8 @@ def test_message_editor_knowledge_link_lifecycle_and_file_reuse(authenticated_cl
 
 
 def test_message_editor_text_source_preserves_selected_or_absent_rating(authenticated_client, monkeypatch):
-	import app.main as main_module
 
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions("Текст ответа")))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions("Текст ответа")))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Оценки редактора"}).json()["conversation"]["id"]
 	created_ratings = []
 	created_ids = []
@@ -3317,12 +3283,11 @@ def test_message_editor_text_source_preserves_selected_or_absent_rating(authenti
 
 
 def test_generated_markdown_file_to_knowledge_filters_and_retrieval(authenticated_client, monkeypatch):
-	import app.main as main_module
 
 	markdown = "## Материал 1\n\nНейтральный тестовый текст с **Markdown**."
 	body = "Нейтральный тестовый текст с **Markdown**."
 	completions = RecordingCompletions()
-	monkeypatch.setattr(main_module, "client", FakeGroq(FixedCompletions(markdown)))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(FixedCompletions(markdown)))
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Фильтры"}).json()["conversation"]["id"]
 	authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": "Подготовь текст"})
 	message_id = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]["messages"][-1]["id"]
@@ -3368,7 +3333,7 @@ def test_generated_markdown_file_to_knowledge_filters_and_retrieval(authenticate
 			assert [entry["id"] for entry in result.json()["items"]] == [item["id"]]
 
 	# Explicit metadata narrows candidates, while normal lexical retrieval still ranks inside that scope.
-	monkeypatch.setattr(main_module, "client", FakeGroq(completions))
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
 	authenticated_client.post(
 		f"/api/conversations/{conversation_id}/stream",
 		data={"prompt": "Найди материалы для Региона 1 по Предложению 1", "search_mode": "none"},

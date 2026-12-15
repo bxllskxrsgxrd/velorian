@@ -1,0 +1,241 @@
+import asyncio
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+
+from sqlalchemy import select
+
+from .database import SessionLocal
+from .generation_runs import interrupt_orphaned_generation_runs
+from .models import GenerationRun, GenerationRunStatus
+from .observability import log_technical_event
+
+
+logger = logging.getLogger("velorian")
+GENERATION_EVENT_QUEUE_SIZE = 128
+GENERATION_CANCEL_GRACE_SECONDS = 1.0
+
+GenerationEvent = bytes | None
+GenerationPublisher = Callable[[bytes], None]
+GenerationWorker = Callable[[GenerationPublisher, Callable[[], GenerationRunStatus]], Awaitable[None]]
+
+
+def _log_interrupted_generation_runs(run_ids: list[str]) -> None:
+	if not run_ids:
+		return
+	with SessionLocal() as db:
+		runs = list(db.scalars(select(GenerationRun).where(GenerationRun.id.in_(run_ids))))
+	for run in runs:
+		started_at = run.started_at or run.created_at
+		finished_at = run.finished_at or run.updated_at
+		latency_ms = max(0.0, (finished_at - started_at).total_seconds() * 1000)
+		log_technical_event(
+			"warning",
+			"GENERATION_INTERRUPTED",
+			correlation_id=run.correlation_id,
+			run_id=run.id,
+			provider=run.provider,
+			model=run.model,
+			status=run.status.value,
+			latency_ms=round(latency_ms, 2),
+		)
+
+
+@dataclass
+class _ManagedGeneration:
+	task: asyncio.Task[None] | None = None
+	subscribers: set[asyncio.Queue[GenerationEvent]] = field(default_factory=set)
+	cancel_status: GenerationRunStatus = GenerationRunStatus.INTERRUPTED
+	assistant_message_id: str | None = None
+	sequence: int = 0
+	content: str = ""
+	status: GenerationRunStatus = GenerationRunStatus.RUNNING
+	error_code: str | None = None
+	request_id: str | None = None
+
+
+class GenerationTaskManager:
+	"""In-process task ownership for the supported single-backend-worker mode."""
+
+	def __init__(self) -> None:
+		self._active: dict[str, _ManagedGeneration] = {}
+
+	@staticmethod
+	def _event_payload(event: bytes) -> dict[str, object] | None:
+		try:
+			payload = json.loads(event)
+		except (TypeError, json.JSONDecodeError):
+			return None
+		return payload if isinstance(payload, dict) else None
+
+	@staticmethod
+	def _event_bytes(payload: dict[str, object]) -> bytes:
+		return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+	@staticmethod
+	def _clear_queue(queue: asyncio.Queue[GenerationEvent]) -> None:
+		while not queue.empty():
+			with suppress(asyncio.QueueEmpty):
+				queue.get_nowait()
+
+	def _snapshot_payload(self, run_id: str, managed: _ManagedGeneration) -> dict[str, object]:
+		return {
+			"type": "snapshot",
+			"generationRunId": run_id,
+			"assistantMessageId": managed.assistant_message_id,
+			"sequence": managed.sequence,
+			"status": managed.status.value,
+			"content": managed.content,
+			"errorCode": managed.error_code,
+			"requestId": managed.request_id,
+		}
+
+	def snapshot(self, run_id: str) -> dict[str, object] | None:
+		managed = self._active.get(run_id)
+		return self._snapshot_payload(run_id, managed) if managed is not None else None
+
+	def _publish(self, run_id: str, event: GenerationEvent) -> None:
+		managed = self._active.get(run_id)
+		if managed is None:
+			return
+		if event is None:
+			for queue in tuple(managed.subscribers):
+				if queue.full():
+					self._clear_queue(queue)
+					queue.put_nowait(self._event_bytes(self._snapshot_payload(run_id, managed)))
+				queue.put_nowait(None)
+			return
+		payload = self._event_payload(event)
+		if payload is not None:
+			event_type = payload.get("type")
+			if event_type == "delta" and isinstance(payload.get("content"), str):
+				managed.sequence += 1
+				managed.content += str(payload["content"])
+				payload["sequence"] = managed.sequence
+				payload["generationRunId"] = run_id
+				event = self._event_bytes(payload)
+			elif event_type == "done":
+				managed.status = GenerationRunStatus.COMPLETED
+				message = payload.get("message")
+				if isinstance(message, dict) and isinstance(message.get("content"), str):
+					managed.content = str(message["content"])
+				payload["sequence"] = managed.sequence
+				payload["generationRunId"] = run_id
+				event = self._event_bytes(payload)
+			elif event_type == "error":
+				code = payload.get("code")
+				managed.error_code = str(code) if isinstance(code, str) else None
+				request_id = payload.get("requestId")
+				managed.request_id = str(request_id) if isinstance(request_id, str) else None
+				managed.status = (
+					GenerationRunStatus.STOPPED if code == "GENERATION_STOPPED"
+					else GenerationRunStatus.INTERRUPTED if code == "GENERATION_INTERRUPTED"
+					else GenerationRunStatus.FAILED
+				)
+				payload["sequence"] = managed.sequence
+				payload["generationRunId"] = run_id
+				event = self._event_bytes(payload)
+		for queue in tuple(managed.subscribers):
+			if queue.full():
+				self._clear_queue(queue)
+				queue.put_nowait(self._event_bytes(self._snapshot_payload(run_id, managed)))
+				if payload is not None and payload.get("type") == "delta":
+					continue
+			queue.put_nowait(event)
+
+	def start(
+		self,
+		run_id: str,
+		worker: GenerationWorker,
+		*,
+		assistant_message_id: str | None = None,
+	) -> asyncio.Queue[GenerationEvent]:
+		managed = self._active.get(run_id)
+		if managed is not None:
+			return self.subscribe(run_id)
+		managed = _ManagedGeneration(assistant_message_id=assistant_message_id)
+		queue: asyncio.Queue[GenerationEvent] = asyncio.Queue(maxsize=GENERATION_EVENT_QUEUE_SIZE)
+		managed.subscribers.add(queue)
+		self._active[run_id] = managed
+
+		async def run() -> None:
+			try:
+				await worker(
+					lambda event: self._publish(run_id, event),
+					lambda: managed.cancel_status,
+				)
+			finally:
+				self._publish(run_id, None)
+				managed.task = None
+				if not managed.subscribers:
+					self._active.pop(run_id, None)
+
+		managed.task = asyncio.create_task(run(), name=f"generation:{run_id}")
+		return queue
+
+	def subscribe(self, run_id: str) -> asyncio.Queue[GenerationEvent]:
+		managed = self._active.get(run_id)
+		if managed is None or managed.task is None:
+			raise KeyError(run_id)
+		queue: asyncio.Queue[GenerationEvent] = asyncio.Queue(maxsize=GENERATION_EVENT_QUEUE_SIZE)
+		managed.subscribers.add(queue)
+		return queue
+
+	def subscribe_with_snapshot(self, run_id: str) -> tuple[asyncio.Queue[GenerationEvent], bytes]:
+		managed = self._active.get(run_id)
+		if managed is None or managed.task is None:
+			raise KeyError(run_id)
+		queue: asyncio.Queue[GenerationEvent] = asyncio.Queue(maxsize=GENERATION_EVENT_QUEUE_SIZE)
+		managed.subscribers.add(queue)
+		return queue, self._event_bytes(self._snapshot_payload(run_id, managed))
+
+	def unsubscribe(self, run_id: str, queue: asyncio.Queue[GenerationEvent]) -> None:
+		managed = self._active.get(run_id)
+		if managed is None:
+			return
+		managed.subscribers.discard(queue)
+		if managed.task is None and not managed.subscribers:
+			self._active.pop(run_id, None)
+
+	def has_task(self, run_id: str) -> bool:
+		managed = self._active.get(run_id)
+		return managed is not None and managed.task is not None and not managed.task.done()
+
+	async def cancel(self, run_id: str, status: GenerationRunStatus) -> bool:
+		managed = self._active.get(run_id)
+		if managed is None or managed.task is None or managed.task.done():
+			return False
+		managed.cancel_status = status
+		managed.task.cancel()
+		done, _pending = await asyncio.wait({managed.task}, timeout=GENERATION_CANCEL_GRACE_SECONDS)
+		if not done:
+			logger.warning("Generation task did not acknowledge cancellation before grace timeout: run_id=%s", run_id)
+		return True
+
+	async def shutdown(self) -> None:
+		tasks: list[asyncio.Task[None]] = []
+		for managed in tuple(self._active.values()):
+			if managed.task is None or managed.task.done():
+				continue
+			managed.cancel_status = GenerationRunStatus.INTERRUPTED
+			managed.task.cancel()
+			tasks.append(managed.task)
+		if tasks:
+			done, pending = await asyncio.wait(tasks, timeout=GENERATION_CANCEL_GRACE_SECONDS)
+			for task in done:
+				with suppress(asyncio.CancelledError, Exception):
+					task.result()
+			if pending:
+				logger.warning("Generation tasks still pending during shutdown: count=%s", len(pending))
+				_log_interrupted_generation_runs(interrupt_orphaned_generation_runs())
+		self._active.clear()
+
+
+generation_task_manager = GenerationTaskManager()
+
+
+
+def _event(event_type: str, **payload) -> bytes:
+	return (json.dumps({"type": event_type, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
