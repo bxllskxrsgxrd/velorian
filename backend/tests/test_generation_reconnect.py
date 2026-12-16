@@ -26,9 +26,6 @@ def test_missing_task_ends_read_only_subscription_with_partial_and_error(authent
     with SessionLocal() as db:
         assert db.get(GenerationRun, ids['run_id']).status == GenerationRunStatus.RUNNING
         assert db.get(Message, ids['assistant_message_id']).status == 'streaming'
-    next_message = authenticated_client.post(f"/api/conversations/{ids['conversation_id']}/stream", data={'prompt':'Next message'})
-    assert next_message.status_code == 409
-    assert next_message.json()['error']['code'] == 'GENERATION_ALREADY_ACTIVE'
 
 
 def test_reconnect_waits_for_registration_then_sees_task_completion(authenticated_client):

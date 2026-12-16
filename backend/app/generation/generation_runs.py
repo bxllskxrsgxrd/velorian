@@ -371,32 +371,40 @@ def list_active_generation_runs(
 		return runs
 
 
-def interrupt_orphaned_generation_runs() -> list[str]:
+def interrupt_orphaned_generation_runs(
+	*, user_id: str | None = None, conversation_id: str | None = None, run_id: str | None = None,
+) -> list[str]:
 	"""Finalize runs left active by the previous single-worker process.
+
+	Runtime callers must specify the owner, conversation and run, and hold
+	startup/registration serialization while verifying that no task is alive.
 
 	This recovery deliberately assumes exactly one backend worker. Without a
 	distributed lease, calling it from multiple live workers would let one worker
 	interrupt another worker's tasks.
 	"""
 	with SessionLocal() as db:
-		runs = list(db.scalars(select(GenerationRun).where(
-			GenerationRun.status.in_(ACTIVE_GENERATION_STATUSES),
-		)))
+		filters = [GenerationRun.status.in_(ACTIVE_GENERATION_STATUSES)]
+		for column, value in ((GenerationRun.user_id, user_id), (GenerationRun.conversation_id, conversation_id), (GenerationRun.id, run_id)):
+			if value is not None:
+				filters.append(column == value)
+		runs = list(db.scalars(select(GenerationRun).where(*filters)))
 		if not runs:
 			return []
 		now = utc_now()
 		run_ids = [run.id for run in runs]
-		assistant_ids = [run.assistant_message_id for run in runs if run.assistant_message_id]
-		db.execute(
+		changed_ids = list(db.scalars(
 			update(GenerationRun)
-			.where(GenerationRun.id.in_(run_ids))
+			.where(GenerationRun.id.in_(run_ids), *filters)
 			.values(
 				status=GenerationRunStatus.INTERRUPTED,
 				error_code=None,
 				updated_at=now,
 				finished_at=now,
 			)
-		)
+			.returning(GenerationRun.id)
+		))
+		assistant_ids = [run.assistant_message_id for run in runs if run.id in changed_ids and run.assistant_message_id]
 		if assistant_ids:
 			db.execute(
 				update(Message)
@@ -404,7 +412,7 @@ def interrupt_orphaned_generation_runs() -> list[str]:
 				.values(status="cancelled", error_code=None)
 			)
 		db.commit()
-		return run_ids
+		return changed_ids
 
 
 def transition_generation_run(

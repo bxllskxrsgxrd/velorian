@@ -627,6 +627,12 @@ def test_conflicting_active_generation_is_rejected_for_same_branch(authenticated
 
 def test_stream_endpoint_rejects_second_generation_on_active_branch_without_new_messages(authenticated_client):
 	ids = _seed_generation(authenticated_client, title="Endpoint branch conflict")
+	async def register_live_task():
+		async def blocked_worker(_publish, _cancel):
+			await asyncio.Event().wait()
+		return generation_tasks.generation_task_manager.start(ids["run_id"], blocked_worker,
+			assistant_message_id=ids["assistant_message_id"])
+	queue = authenticated_client.portal.call(register_live_task)
 	response = authenticated_client.post(
 		f"/api/conversations/{ids['conversation_id']}/stream",
 		data={"prompt": "Do not overlap"},
@@ -640,6 +646,8 @@ def test_stream_endpoint_rejects_second_generation_on_active_branch_without_new_
 		assert db.scalar(select(func.count(GenerationRun.id)).where(
 			GenerationRun.conversation_id == ids["conversation_id"],
 		)) == 1
+	authenticated_client.portal.call(generation_tasks.generation_task_manager.cancel, ids["run_id"], GenerationRunStatus.STOPPED)
+	generation_tasks.generation_task_manager.unsubscribe(ids["run_id"], queue)
 
 
 def test_sibling_branch_can_start_while_original_branch_is_active(authenticated_client):

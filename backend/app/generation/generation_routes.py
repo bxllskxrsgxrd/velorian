@@ -27,6 +27,7 @@ from app.chat.conversations import clean_title as _clean_title, message_payload 
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.generation.generation_runs import (
+	interrupt_orphaned_generation_runs,
 	get_generation_run,
 	get_generation_run_by_assistant_message,
 	get_generation_run_by_idempotency_key,
@@ -437,11 +438,15 @@ async def stream_chat(
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
 ):
-	async with generation_task_manager.serialize_request(user.id, _generation_idempotency_key(_request_id(request))):
-		return await _start_chat(
-			request, conversation_id, prompt, web_search, search_mode, model_id,
-			retry_message_id, edit_message_id, files, user, db,
-		)
+	user_id = user.id
+	key = _generation_idempotency_key(_request_id(request))
+	db.rollback()
+	async with generation_task_manager.serialize_conversation(user_id, conversation_id):
+		async with generation_task_manager.serialize_request(user_id, key):
+			return await _start_chat(
+				request, conversation_id, prompt, web_search, search_mode, model_id,
+				retry_message_id, edit_message_id, files, user, db,
+			)
 
 
 async def _start_chat(
@@ -487,11 +492,32 @@ async def _start_chat(
 	parent_ids = _message_parent_ids(branch_history)
 	active_branch = _active_branch_messages(branch_history)
 	active_branch_ids = {message.id for message in active_branch}
-	if not edit_message_id and any(
-		run.branch_anchor_message_id in active_branch_ids
-		for run in list_active_generation_runs(user_id=user.id, conversation_id=conversation.id)
-	):
-		raise AppError(409, "GENERATION_ALREADY_ACTIVE", "В этой ветке уже выполняется генерация")
+	if not edit_message_id:
+		candidates = list_active_generation_runs(user_id=user.id, conversation_id=conversation.id)
+		owner_id, chat_id = user.id, conversation.id
+		for candidate in candidates:
+			if candidate.branch_anchor_message_id not in active_branch_ids:
+				continue
+			db.rollback()
+			# The conversation gate excludes other starters. The old request gate
+			# additionally rules out an in-flight creation/registration of this run.
+			async with generation_task_manager.serialize_request(owner_id, candidate.idempotency_key):
+				try:
+					current = get_generation_run_by_idempotency_key(user_id=owner_id, idempotency_key=candidate.idempotency_key)
+					if current is None or current.conversation_id != chat_id:
+						raise AppError(503, "AI_SERVICE_ERROR", "Не удалось подтвердить состояние генерации")
+					if current.status not in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING}:
+						continue
+					if generation_task_manager.has_task(current.id):
+						raise AppError(409, "GENERATION_ALREADY_ACTIVE", "В этой ветке уже выполняется генерация")
+					interrupt_orphaned_generation_runs(user_id=owner_id, conversation_id=chat_id, run_id=current.id)
+					confirmed = get_generation_run_by_idempotency_key(user_id=owner_id, idempotency_key=current.idempotency_key)
+					if confirmed is None or confirmed.status in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING}:
+						raise AppError(503, "AI_SERVICE_ERROR", "Не удалось сохранить восстановление генерации")
+				except DBAPIError:
+					raise AppError(503, "AI_SERVICE_ERROR", "Не удалось сохранить восстановление генерации") from None
+		# Discard the pre-recovery ORM snapshot before preparing the next messages.
+		db.expire_all()
 	active_parent_id = next(
 		(message.id for message in reversed(active_branch) if message.role == "assistant"),
 		None,
@@ -755,6 +781,16 @@ async def stop_message_generation(
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
 ):
+	run = get_generation_run_by_assistant_message(user_id=user.id, assistant_message_id=message_id)
+	if run is None:
+		raise AppError(404, "GENERATION_NOT_FOUND", "Активная генерация не найдена")
+	user_id, conversation_id = user.id, run.conversation_id
+	db.rollback()
+	async with generation_task_manager.serialize_conversation(user_id, conversation_id):
+		return await _stop_message_generation(message_id, user, db)
+
+
+async def _stop_message_generation(message_id: str, user: User, db: Session):
 	run = get_generation_run_by_assistant_message(user_id=user.id, assistant_message_id=message_id)
 	if run is None:
 		raise AppError(404, "GENERATION_NOT_FOUND", "Активная генерация не найдена")

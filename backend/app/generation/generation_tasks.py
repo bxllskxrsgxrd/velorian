@@ -91,6 +91,10 @@ class GenerationTaskManager:
 			return None
 		return payload if isinstance(payload, dict) else None
 
+	def serialize_conversation(self, user_id: str, conversation_id: str):
+		"""Hold startup/recovery/Stop serialization through registration, not streaming."""
+		return self.serialize_request(user_id, f"conversation:{conversation_id}")
+
 	@staticmethod
 	def _event_bytes(payload: dict[str, object]) -> bytes:
 		return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
