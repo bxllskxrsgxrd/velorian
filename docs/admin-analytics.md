@@ -52,3 +52,28 @@ admin/users, roles, observability, HTTP/NDJSON/OpenAPI-контракты. OpenA
 Использована изолированная SQLite-БД. Реальный PostgreSQL в этом этапе
 не запускался; readers используют переносимые SQLAlchemy-агрегаты и пагинацию.
 Frontend относится к 6.9.4b.
+
+## Итоговая приёмка 6.9.4a–6.9.4b
+
+16 декабря 2026 года на ветке `feat/admin-analytics`, после отдельных
+коммитов `4f8ccb9` (API) и `ad2b918` (страницы): полный backend-прогон
+225 passed, полный frontend-прогон 169 passed. Production-сборка
+предыдущего подэтапа использована без повторного запуска: frontend с тех
+пор не менялся. Backend-тест контрактов подтверждает полный эталон
+этапа 1 плюс ровно четыре новых административных пути.
+
+Дополнительный HTTP-тест `backend/pg_analytics_tests/test_admin_analytics_postgres.py`
+использует локальный PostgreSQL из `backend/integration_tests/compose.yaml`
+с уникальной схемой и тестовыми реквизитами. S3 и AI не запускались.
+Схема, контейнер и сеть удалены после проверки. Проверены агрегаты,
+фильтры, UTC-граница, NULL, обе страницы пагинации, общие события без
+user_id, права, отзыв admin и изоляция `/api/profile/*`. Результат
+дополненного теста: 1 passed (4 предупреждения pytest подавлены настройкой
+`--disable-warnings`).
+
+Общий `npm run lint` завершается с пятью ошибками
+`react-hooks/set-state-in-effect` в AdminUsersPage, ProfileActivityPage,
+ProfileSecurityPage и ProfileUsagePage. Эти строки и lint-конфигурация
+существовали до 6.9.4a (сверено с `6ca530d`), а изменённые в 6.9.4b
+файлы, кроме уже существовавшего эффекта AdminUsersPage, проходили
+адресный ESLint. Это оставшийся блокирующий quality gate для объединения.
