@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
@@ -9,7 +10,8 @@ from uuid import uuid4
 
 from groq import APIStatusError
 from prometheus_client import Counter, Histogram
-from sqlalchemy import select
+from sqlalchemy import select, update, func
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, selectinload
 
 from app.providers import chat_providers
@@ -29,9 +31,9 @@ from app.core.database import SessionLocal
 from app.core.errors import AppError
 from app.generation.generation_runs import InvalidGenerationRunTransition, finalize_generation_run, get_generation_run, start_generation_run
 from app.generation.generation_tasks import GenerationPublisher, _event
-from app.providers.groq_diagnostics import is_groq_provider_error, log_compact_fallback_started, log_groq_api_error
+from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
 from app.chat.memory import add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory
-from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Message, utc_now
+from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
 from app.core.observability import defer_activity_event, log_technical_event
 
 
@@ -253,13 +255,17 @@ def _persist_generation_message(
 	request_id: str | None = None,
 ) -> None:
 	with SessionLocal() as db:
-		message = db.get(Message, assistant_message_id)
-		if message is None:
-			return
-		message.content = content
-		message.status = status
-		message.error_code = error_code
-		message.request_id = request_id
+		# The predicates are checked by the write, not by an earlier stale ORM read.
+		active_run = select(GenerationRun.id).where(
+			GenerationRun.assistant_message_id == assistant_message_id,
+			GenerationRun.status.in_((GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING)),
+		).exists()
+		db.execute(update(Message).where(
+			Message.id == assistant_message_id,
+			Message.status == "streaming",
+			func.length(Message.content) <= len(content),
+			active_run,
+		).values(content=content, status=status, error_code=error_code, request_id=request_id))
 		db.commit()
 
 
@@ -289,7 +295,17 @@ def _finalize_generation_safely(
 		return get_generation_run(user_id=user_id, run_id=run_id), False
 	except Exception as error:
 		if db is not None:
-			db.rollback()
+			with suppress(Exception):
+				db.rollback()
+		# A failed commit acknowledgement is not evidence that the transaction failed.
+		if isinstance(error, DBAPIError):
+			with suppress(Exception):
+				persisted = get_generation_run(user_id=user_id, run_id=run_id)
+				if persisted.status in {
+					GenerationRunStatus.COMPLETED, GenerationRunStatus.FAILED,
+					GenerationRunStatus.STOPPED, GenerationRunStatus.INTERRUPTED,
+				}:
+					return persisted, False
 		log_technical_event(
 			"error",
 			"GENERATION_FINALIZATION_FAILED",
@@ -299,6 +315,81 @@ def _finalize_generation_safely(
 			error_code=type(error).__name__,
 		)
 		raise
+
+
+def _transient_generation_write_error(error: DBAPIError) -> bool:
+	"""Retry only SQLite contention and explicit PostgreSQL transaction failures."""
+	original = error.orig
+	if isinstance(original, sqlite3.OperationalError):
+		code = getattr(original, "sqlite_errorcode", None)
+		if code is not None:
+			return code & 0xff in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+		return str(original).lower() in {"database is locked", "database table is locked"}
+	return getattr(original, "sqlstate", None) in {"40001", "40P01", "55P03"} or error.connection_invalidated
+
+
+async def _retry_generation_write(operation, *, deadline: float):
+	for attempt in range(3):
+		try:
+			return await operation()
+		except DBAPIError as error:
+			delay = 0.05 * (2 ** attempt)
+			if not _transient_generation_write_error(error) or attempt == 2 or time.monotonic() + delay >= deadline:
+				raise
+			await asyncio.sleep(delay)
+
+
+async def _save_generation_draft(spec: ChatGenerationSpec, content: str, deadline: float) -> bool:
+	async def save():
+		_persist_generation_message(spec.assistant_message_id, content=content, status="streaming")
+	try:
+		await _retry_generation_write(save, deadline=deadline)
+		return True
+	except DBAPIError as error:
+		log_technical_event("warning", "GENERATION_DRAFT_SAVE_FAILED", run_id=spec.run_id,
+			correlation_id=spec.request_id, error_code=type(error).__name__)
+		return False
+
+
+async def _finalize_generation_with_retries(**kwargs):
+	async def finalize():
+		return _finalize_generation_safely(**kwargs)
+	# Bound retry/backoff time; individual SQL calls retain the existing driver timeout.
+	return await _retry_generation_write(finalize, deadline=time.monotonic() + 0.5)
+
+
+async def _cleanup_unreferenced_generated_files(keys: list[str]) -> None:
+	if not keys:
+		return
+	try:
+		with SessionLocal() as db:
+			referenced = set(db.scalars(select(Attachment.storage_key).where(Attachment.storage_key.in_(keys))))
+			for column in (KnowledgeItem.storage_key, KnowledgeItem.current_storage_key):
+				referenced.update(db.scalars(select(column).where(column.in_(keys))))
+	except Exception:
+		return  # Never delete files when commit outcome/reference checks are unavailable.
+	await delete_generated_files([key for key in keys if key not in referenced])
+
+
+async def _complete_generation(spec: ChatGenerationSpec, answer: str, generated_files):
+	async def complete():
+		keys: list[str] = []
+		try:
+			with SessionLocal() as db:
+				message = db.get(Message, spec.assistant_message_id)
+				conversation = db.get(Conversation, spec.conversation_id)
+				if message is None or conversation is None:
+					raise AppError(404, "GENERATION_TARGET_MISSING", "Сообщение генерации больше недоступно")
+				keys = await store_generated_files(db, spec.user_id, spec.conversation_id, message, generated_files)
+				conversation.updated_at = utc_now()
+				run, changed = _finalize_generation_safely(user_id=spec.user_id, run_id=spec.run_id,
+					status=GenerationRunStatus.COMPLETED, assistant_content=answer, request_id=spec.request_id, db=db)
+			await _cleanup_unreferenced_generated_files(keys)
+			return run, changed
+		except BaseException:
+			await _cleanup_unreferenced_generated_files(keys)
+			raise
+	return await _retry_generation_write(complete, deadline=time.monotonic() + 0.5)
 
 
 def _completed_message_payload(assistant_message_id: str) -> dict | None:
@@ -407,6 +498,22 @@ async def _execute_chat_generation(
 	publish: GenerationPublisher,
 	cancel_status: Callable[[], GenerationRunStatus],
 ) -> None:
+	try:
+		await _execute_chat_generation_impl(spec, publish, cancel_status)
+	except (Exception, asyncio.CancelledError) as error:
+		# No assertion of persisted failure: startup recovery still owns orphaned DB rows.
+		log_technical_event("error", "GENERATION_PERSISTENCE_EXHAUSTED", run_id=spec.run_id,
+			correlation_id=spec.request_id, error_code=type(error).__name__)
+		publish(_event("error", code="AI_ERROR",
+			message="Не удалось подтвердить сохранение ответа. Попробуйте обновить страницу позже.",
+			requestId=spec.request_id))
+
+
+async def _execute_chat_generation_impl(
+	spec: ChatGenerationSpec,
+	publish: GenerationPublisher,
+	cancel_status: Callable[[], GenerationRunStatus],
+) -> None:
 	answer_parts: list[str] = []
 	answer_chars = 0
 	last_saved_chars = 0
@@ -426,6 +533,7 @@ async def _execute_chat_generation(
 				status=running_run.status.value,
 			)
 		generation_deadline = asyncio.get_running_loop().time() + GENERATION_TOTAL_TIMEOUT_SECONDS
+		draft_deadline = time.monotonic() + GENERATION_TOTAL_TIMEOUT_SECONDS
 		full_usage_state = ProviderUsageState()
 		try:
 			async for delta in _stream_with_generation_timeouts(
@@ -454,12 +562,9 @@ async def _execute_chat_generation(
 					answer_chars - last_saved_chars >= GENERATION_PARTIAL_SAVE_CHARS
 					or now - last_saved_at >= GENERATION_PARTIAL_SAVE_INTERVAL_SECONDS
 				):
-					_persist_generation_message(
-						spec.assistant_message_id,
-						content="".join(answer_parts),
-						status="streaming",
-					)
-					last_saved_chars = answer_chars
+					saved = await _save_generation_draft(spec, "".join(answer_parts), draft_deadline)
+					if saved:
+						last_saved_chars = answer_chars
 					last_saved_at = now
 				publish(_event("delta", content=delta))
 		except Exception as error:
@@ -510,12 +615,9 @@ async def _execute_chat_generation(
 						answer_chars - last_saved_chars >= GENERATION_PARTIAL_SAVE_CHARS
 						or now - last_saved_at >= GENERATION_PARTIAL_SAVE_INTERVAL_SECONDS
 					):
-						_persist_generation_message(
-							spec.assistant_message_id,
-							content="".join(answer_parts),
-							status="streaming",
-						)
-						last_saved_chars = answer_chars
+						saved = await _save_generation_draft(spec, "".join(answer_parts), draft_deadline)
+						if saved:
+							last_saved_chars = answer_chars
 						last_saved_at = now
 					publish(_event("delta", content=delta))
 			except Exception:
@@ -527,40 +629,9 @@ async def _execute_chat_generation(
 		if not answer:
 			raise AppError(502, "AI_EMPTY_RESPONSE", "AI-сервис вернул пустой ответ")
 		answer, generated_files = extract_generated_files(answer, spec.prompt)
-		generated_storage_keys: list[str] = []
-		try:
-			with SessionLocal() as db:
-				assistant_message = db.get(Message, spec.assistant_message_id)
-				conversation = db.get(Conversation, spec.conversation_id)
-				if assistant_message is None or conversation is None:
-					raise AppError(404, "GENERATION_TARGET_MISSING", "Сообщение генерации больше недоступно")
-				generated_storage_keys = await store_generated_files(
-					db,
-					spec.user_id,
-					spec.conversation_id,
-					assistant_message,
-					generated_files,
-				)
-				conversation.updated_at = utc_now()
-				final_run, changed = _finalize_generation_safely(
-					user_id=spec.user_id,
-					run_id=spec.run_id,
-					status=GenerationRunStatus.COMPLETED,
-					assistant_content=answer,
-					request_id=spec.request_id,
-					db=db,
-				)
-		except Exception:
-			await delete_generated_files(generated_storage_keys)
-			raise
-		if final_run.status != GenerationRunStatus.COMPLETED or not changed:
-			await delete_generated_files(generated_storage_keys)
-			_publish_persisted_generation_terminal(
-				spec,
-				final_run,
-				publish,
-				fallback_message="Генерация уже завершена другим действием",
-			)
+		final_run, _changed = await _complete_generation(spec, answer, generated_files)
+		if final_run.status != GenerationRunStatus.COMPLETED:
+			_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация уже завершена другим действием")
 			return
 		completion_committed = True
 		log_technical_event(
@@ -601,7 +672,7 @@ async def _execute_chat_generation(
 		if terminal_status not in {GenerationRunStatus.STOPPED, GenerationRunStatus.INTERRUPTED}:
 			terminal_status = GenerationRunStatus.INTERRUPTED
 		partial = "".join(answer_parts)
-		final_run, changed = _finalize_generation_safely(
+		final_run, changed = await _finalize_generation_with_retries(
 			user_id=spec.user_id,
 			run_id=spec.run_id,
 			status=terminal_status,
@@ -621,10 +692,12 @@ async def _execute_chat_generation(
 			)
 		AI_REQUESTS_TOTAL.labels(_generation_metric_status(final_run), str(spec.web_search).lower()).inc()
 		_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация остановлена")
+	except DBAPIError:
+		raise
 	except AppError as error:
 		logger.warning("AI application error: code=%s request_id=%s message=%s", error.code, spec.request_id, error.message)
 		partial = "".join(answer_parts)
-		final_run, changed = _finalize_generation_safely(
+		final_run, changed = await _finalize_generation_with_retries(
 			user_id=spec.user_id,
 			run_id=spec.run_id,
 			status=GenerationRunStatus.FAILED,
@@ -665,10 +738,7 @@ async def _execute_chat_generation(
 			"providerStatus": provider_status,
 			"durationMs": duration_ms,
 		}, ensure_ascii=False)
-		if is_groq_provider_error(error) or settings.is_production:
-			logger.error(failure_diagnostic)
-		else:
-			logger.exception(failure_diagnostic)
+		logger.error(failure_diagnostic)
 		log_technical_event(
 			"warning" if code == "AI_TIMEOUT" else "error",
 			"GENERATION_TIMEOUT" if code == "AI_TIMEOUT" else "AI_REQUEST_FAILED",
@@ -684,7 +754,7 @@ async def _execute_chat_generation(
 			latency_ms=duration_ms,
 		)
 		partial = "".join(answer_parts)
-		final_run, _changed = _finalize_generation_safely(
+		final_run, _changed = await _finalize_generation_with_retries(
 			user_id=spec.user_id,
 			run_id=spec.run_id,
 			status=GenerationRunStatus.FAILED,
