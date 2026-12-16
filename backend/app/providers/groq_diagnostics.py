@@ -228,6 +228,7 @@ def log_groq_api_error(
 	request_options: Mapping[str, Any] | None = None,
 	correlation_id: str | None = None,
 	attempt: str | None = None,
+	run_id: str | None = None,
 ) -> None:
 	"""Always emit safe telemetry. Detailed diagnostics require development and the debug flag."""
 	if not is_groq_diagnostic_error(error):
@@ -238,6 +239,7 @@ def log_groq_api_error(
 		"error",
 		"GROQ_API_ERROR",
 		correlation_id=correlation_id,
+		run_id=run_id,
 		purpose=purpose,
 		provider=provider,
 		model=model,
@@ -246,6 +248,8 @@ def log_groq_api_error(
 		latency_ms=round(latency_ms, 2),
 		task_type=task_type,
 		attempt=attempt,
+		error_stage="provider_stream",
+		exception_type=metadata.get("exception_type"),
 	)
 	if not groq_debug_errors_enabled():
 		return
@@ -276,7 +280,11 @@ def log_groq_api_error(
 			**_limit_values(error),
 			"constraint_type": _constraint_type(error),
 		})
-	logger.error(json.dumps(diagnostic, ensure_ascii=False, sort_keys=True))
+	try:
+		logger.error(json.dumps(diagnostic, ensure_ascii=False, sort_keys=True))
+	except Exception:
+		# Development diagnostics must not replace the provider exception.
+		pass
 
 
 def log_compact_fallback_started(
@@ -290,15 +298,18 @@ def log_compact_fallback_started(
 ) -> None:
 	if not groq_debug_errors_enabled():
 		return
-	logger.warning(json.dumps({
-		"event": "GROQ_COMPACT_FALLBACK_STARTED",
-		"correlation_id": correlation_id,
-		"reason": reason,
-		"full_input_tokens_estimate": estimate_request_input_tokens(full_request_options),
-		"compact_input_tokens_estimate": estimate_request_input_tokens(compact_request_options),
-		"initial_provider_request_id": provider_request_id(error),
-		"initial_http_status": getattr(error, "status_code", None),
-	}, ensure_ascii=False, sort_keys=True))
+	try:
+		logger.warning(json.dumps({
+			"event": "GROQ_COMPACT_FALLBACK_STARTED",
+			"correlation_id": correlation_id,
+			"reason": reason,
+			"full_input_tokens_estimate": estimate_request_input_tokens(full_request_options),
+			"compact_input_tokens_estimate": estimate_request_input_tokens(compact_request_options),
+			"initial_provider_request_id": provider_request_id(error),
+			"initial_http_status": getattr(error, "status_code", None),
+		}, ensure_ascii=False, sort_keys=True))
+	except Exception:
+		pass
 
 
 def log_compact_fallback_result(
@@ -327,4 +338,7 @@ def log_compact_fallback_result(
 			"error_code": metadata["error_code"],
 			"error_message": metadata["error_message"],
 		})
-	logger.log(logging.WARNING if result == "success" else logging.ERROR, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+	try:
+		logger.log(logging.WARNING if result == "success" else logging.ERROR, json.dumps(payload, ensure_ascii=False, sort_keys=True))
+	except Exception:
+		pass

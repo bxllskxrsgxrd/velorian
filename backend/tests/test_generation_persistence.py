@@ -97,6 +97,45 @@ def test_write_failures_do_not_repeat_provider_or_lose_terminal_notification(aut
     if mode == 'uncertain':
         assert attempts['terminal'] == 1
     text = '\n'.join(record.getMessage() for record in caplog.records)
+    diagnostic_events = [json.loads(record.getMessage()) for record in caplog.records
+                         if record.name == 'velorian.observability' and record.getMessage().startswith('{')]
+    diagnostic_events = [event for event in diagnostic_events if event.get('run_id') == ids['run_id']]
+    if mode == 'draft':
+        draft_failures = [event for event in diagnostic_events if event['event'] == 'GENERATION_DRAFT_SAVE_FAILED']
+        assert draft_failures[0]['error_stage'] == 'draft'
+        assert draft_failures[0]['save_attempt'] == 1
+        assert draft_failures[0]['exception_type'] == 'OperationalError'
+        assert draft_failures[0]['partial_chars'] == len('Partial ')
+        assert draft_failures[0]['sequence'] == 0
+    if mode == 'double':
+        provider = [event for event in diagnostic_events if event['event'] == 'AI_PROVIDER_ATTEMPT_FINISHED']
+        primary = [event for event in diagnostic_events if event['event'] == 'AI_REQUEST_FAILED']
+        finalization = [event for event in diagnostic_events if event['event'] == 'GENERATION_FINALIZATION_FAILED']
+        assert len(provider) == 1 and primary and finalization
+        assert provider[0]['status'] == 'error'
+        assert provider[0]['finish_reason'] == 'unknown'
+        assert provider[0]['exception_type'] == 'RuntimeError'
+        assert primary[0]['error_stage'] == 'provider_stream'
+        assert primary[0]['exception_type'] == 'RuntimeError'
+        assert primary[0]['partial_chars'] == len('Partial ')
+        assert primary[0]['timestamp'] <= finalization[0]['timestamp']
+        assert finalization[0]['error_stage'] == 'finalization'
+        assert finalization[0]['save_attempt'] == 1
+        assert finalization[0]['sequence'] == 1
+        assert finalization[0].get('db_driver_code') is None
+    if mode == 'uncertain':
+        write_errors = [event for event in diagnostic_events if event['event'] == 'GENERATION_FINALIZATION_WRITE_ERROR']
+        assert len(write_errors) == 1
+        assert write_errors[0]['save_attempt'] == 1
+        assert write_errors[0]['result'] == 'transaction_outcome_unconfirmed'
+        assert any(event['event'] == 'GENERATION_FINALIZATION_RECOVERED' for event in diagnostic_events)
+    if mode == 'permanent':
+        provider_attempt, = [event for event in diagnostic_events if event['event'] == 'AI_PROVIDER_ATTEMPT_FINISHED']
+        assert provider_attempt['status'] == 'success'
+        exhausted, = [event for event in diagnostic_events if event['event'] == 'GENERATION_PERSISTENCE_EXHAUSTED']
+        assert exhausted['error_stage'] == 'persistence_exhausted'
+        assert exhausted['exception_type'] == 'OperationalError'
+        assert exhausted['provider'] == 'groq'
     assert 'PRIVATE SQL' not in text and 'PRIVATE PARAMS' not in text
     assert 'PRIVATE PROVIDER ERROR' not in text
     if mode == 'nonretryable':

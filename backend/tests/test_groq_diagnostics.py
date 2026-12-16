@@ -261,6 +261,8 @@ def test_detailed_diagnostics_are_disabled_outside_development(
 		"latency_ms": 1.23,
 		"task_type": "chat",
 		"attempt": "full",
+		"error_stage": "provider_stream",
+		"exception_type": type(error).__name__,
 	}
 	for sensitive in (
 		"must not be logged", "private user prompt", "private-provider-id", "private reason",

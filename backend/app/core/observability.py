@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import case, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -30,7 +31,32 @@ _SAFE_TECHNICAL_FIELDS = {
 	"error_code", "provider_status", "latency_ms", "task_type", "prompt_version", "attempt", "phase", "result",
 	"input_tokens", "output_tokens", "cached_tokens", "total_tokens", "message_count",
 	"summary_tokens", "memory_tokens", "history_tokens", "system_tokens", "user_tokens",
+	"error_stage", "exception_type", "db_driver_code", "save_attempt", "partial_chars", "sequence",
+	"finish_reason_raw", "finish_reason", "output_limit", "close_reason", "subscription_type",
+	"usage_event_id",
+	"prompt_block_reason_raw", "prompt_block_reason",
 }
+
+
+def safe_db_driver_code(error: BaseException) -> str | None:
+	"""Return only structured, bounded SQLite/PostgreSQL driver codes."""
+	if not isinstance(error, DBAPIError):
+		return None
+	original = error.orig
+	if isinstance(original, sqlite3.Error):
+		code = getattr(original, "sqlite_errorcode", None)
+		name = getattr(original, "sqlite_errorname", None)
+		if isinstance(code, int):
+			if isinstance(name, str) and name.startswith("SQLITE_") and name.replace("_", "").isalnum():
+				return name[:64]
+			if code == sqlite3.SQLITE_BUSY:
+				return "SQLITE_BUSY"
+			if code == sqlite3.SQLITE_LOCKED:
+				return "SQLITE_LOCKED"
+			return f"SQLITE_{code & 0xff}"
+		return None
+	code = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+	return code if isinstance(code, str) and len(code) == 5 and code.isalnum() and code.isascii() else None
 
 
 def configure_observability_logging(
@@ -71,7 +97,11 @@ def log_technical_event(level: str, event: str, **fields: object) -> None:
 		elif isinstance(value, (int, float, bool)):
 			payload[key] = value
 	log_method = getattr(structured_logger, level.lower(), structured_logger.info)
-	log_method(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+	try:
+		log_method(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+	except Exception:
+		# Diagnostic IO must never replace the generation error or break finalization.
+		pass
 
 
 def _pricing_config(value: str | Mapping[str, object] | None = None) -> Mapping[str, object]:

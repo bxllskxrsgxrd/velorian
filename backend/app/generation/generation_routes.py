@@ -37,7 +37,7 @@ from app.generation.generation_runs import (
 from app.generation.generation_tasks import GENERATION_EVENT_QUEUE_SIZE, GenerationEvent, _event, generation_task_manager
 from app.generation.generation_worker import ChatGenerationSpec, _execute_chat_generation, _finalize_generation_safely
 from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Message, User, utc_now
-from app.core.observability import defer_activity_event, log_technical_event
+from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 from app.knowledge.rag import estimate_tokens
 from app.core.rate_limit import rate_limiter
 
@@ -206,17 +206,41 @@ def _generation_streaming_response(
 	run_id: str,
 	queue: asyncio.Queue[GenerationEvent],
 	meta_event: bytes,
+	subscription_type: str = "initial",
+	correlation_id: str | None = None,
 ) -> StreamingResponse:
 	async def events() -> AsyncIterator[bytes]:
-		yield meta_event
+		close_reason = "unknown"
+		terminal_kind: str | None = None
+		log_technical_event("info", "GENERATION_SUBSCRIPTION_OPENED", run_id=run_id,
+			correlation_id=correlation_id, subscription_type=subscription_type)
 		try:
+			if meta_event.startswith(b'{"type": "snapshot"'):
+				log_technical_event("info", "GENERATION_SNAPSHOT_SENT", run_id=run_id,
+					correlation_id=correlation_id, subscription_type=subscription_type)
+			yield meta_event
 			while True:
 				event = await queue.get()
 				if event is None:
+					close_reason = f"terminal_{terminal_kind}" if terminal_kind else "task_ended"
 					break
+				if event.startswith(b'{"type": "done"'):
+					terminal_kind = "done"
+				elif event.startswith(b'{"type": "error"'):
+					terminal_kind = "error"
+					terminal_payload = generation_task_manager._event_payload(event) or {}
+					log_technical_event("warning", "GENERATION_SUBSCRIPTION_TERMINAL_ERROR", run_id=run_id,
+						correlation_id=correlation_id, subscription_type=subscription_type,
+						error_code=terminal_payload.get("code"),
+						sequence=terminal_payload.get("sequence"))
 				yield event
+		except (asyncio.CancelledError, GeneratorExit):
+			close_reason = "connection_closed"
+			raise
 		finally:
 			generation_task_manager.unsubscribe(run_id, queue)
+			log_technical_event("info", "GENERATION_SUBSCRIPTION_CLOSED", run_id=run_id,
+				correlation_id=correlation_id, subscription_type=subscription_type, close_reason=close_reason)
 
 	return StreamingResponse(
 		events(),
@@ -254,7 +278,8 @@ def _existing_generation_response(
 	)
 	if generation_task_manager.has_task(run.id):
 		queue = generation_task_manager.subscribe(run.id)
-		return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=meta)
+		return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=meta,
+			correlation_id=run.correlation_id)
 	queue: asyncio.Queue[GenerationEvent] = asyncio.Queue(maxsize=GENERATION_EVENT_QUEUE_SIZE)
 	if run.status == GenerationRunStatus.COMPLETED and assistant_message.status == "done":
 		queue.put_nowait(_event("done", messageId=assistant_message.id, message=_message_payload(assistant_message)))
@@ -265,7 +290,8 @@ def _existing_generation_response(
 		message = assistant_message.content or "Генерация не была завершена"
 		queue.put_nowait(_event("error", code=code, message=message, requestId=run.correlation_id))
 	queue.put_nowait(None)
-	return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=meta)
+	return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=meta,
+		correlation_id=run.correlation_id)
 
 
 def _generation_scope(
@@ -392,12 +418,17 @@ async def reconnect_generation_stream(
 				run_id=run_id, assistant_message_id=assistant_message_id)
 			if run.status in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING} and generation_task_manager.has_task(run.id):
 				queue, snapshot_event = generation_task_manager.subscribe_with_snapshot(run.id)
-				return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=snapshot_event)
+				return _generation_streaming_response(run_id=run.id, queue=queue,
+					meta_event=snapshot_event, subscription_type="reconnect",
+					correlation_id=run.correlation_id)
 			state = _generation_state_payload(run, assistant_message)
 			if run.status not in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING}:
 				state.update(status=run.status.value, content=assistant_message.content, message=_message_payload(assistant_message))
-	except DBAPIError:
+	except DBAPIError as error:
 		db.rollback()
+		log_technical_event("error", "GENERATION_RECONNECT_FAILED", run_id=run_id,
+			error_stage="state_recovery", exception_type=type(error).__name__,
+			db_driver_code=safe_db_driver_code(error), subscription_type="reconnect")
 		raise AppError(503, "AI_SERVICE_ERROR", "Не удалось проверить состояние генерации. Повторите подключение позже.") from None
 	snapshot_event = _event(
 		"snapshot",
@@ -412,11 +443,32 @@ async def reconnect_generation_stream(
 	)
 
 	async def terminal_snapshot() -> AsyncIterator[bytes]:
-		yield snapshot_event
-		if state["status"] in {"queued", "running"}:
-			yield _event("error", code="AI_ERROR",
-				message="Задача генерации недоступна. Завершение сохранённого ответа не подтверждено.",
-				requestId=state["requestId"], generationRunId=run_id, sequence=state["sequence"])
+		log_technical_event("info", "GENERATION_SUBSCRIPTION_OPENED", run_id=run_id,
+			correlation_id=run.correlation_id, subscription_type="reconnect")
+		close_reason = "unknown"
+		try:
+			log_technical_event("info", "GENERATION_SNAPSHOT_SENT", run_id=run_id,
+				correlation_id=run.correlation_id, subscription_type="reconnect",
+				sequence=state["sequence"], status=state["status"])
+			yield snapshot_event
+			if state["status"] in {"queued", "running"}:
+				log_technical_event("warning", "GENERATION_TASK_MISSING", run_id=run_id,
+					correlation_id=run.correlation_id, error_stage="state_recovery",
+					partial_chars=len(str(state["content"] or "")), sequence=state["sequence"])
+				log_technical_event("warning", "GENERATION_SUBSCRIPTION_TERMINAL_ERROR", run_id=run_id,
+					correlation_id=run.correlation_id, error_code="AI_ERROR", sequence=state["sequence"])
+				yield _event("error", code="AI_ERROR",
+					message="Задача генерации недоступна. Завершение сохранённого ответа не подтверждено.",
+					requestId=state["requestId"], generationRunId=run_id, sequence=state["sequence"])
+				close_reason = "terminal_error"
+			else:
+				close_reason = "terminal_snapshot"
+		except (asyncio.CancelledError, GeneratorExit):
+			close_reason = "connection_closed"
+			raise
+		finally:
+			log_technical_event("info", "GENERATION_SUBSCRIPTION_CLOSED", run_id=run_id,
+				correlation_id=run.correlation_id, subscription_type="reconnect", close_reason=close_reason)
 	return StreamingResponse(
 		terminal_snapshot(),
 		media_type="application/x-ndjson",
@@ -514,7 +566,14 @@ async def _start_chat(
 					confirmed = get_generation_run_by_idempotency_key(user_id=owner_id, idempotency_key=current.idempotency_key)
 					if confirmed is None or confirmed.status in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING}:
 						raise AppError(503, "AI_SERVICE_ERROR", "Не удалось сохранить восстановление генерации")
-				except DBAPIError:
+					log_technical_event("warning", "GENERATION_ORPHAN_RECOVERED", run_id=current.id,
+						correlation_id=current.correlation_id, provider=current.provider,
+						model=current.model, status=confirmed.status.value, error_stage="state_recovery")
+				except DBAPIError as error:
+					log_technical_event("error", "GENERATION_ORPHAN_RECOVERY_FAILED", run_id=candidate.id,
+						correlation_id=candidate.correlation_id, provider=candidate.provider,
+						model=candidate.model, error_stage="state_recovery",
+						exception_type=type(error).__name__, db_driver_code=safe_db_driver_code(error))
 					raise AppError(503, "AI_SERVICE_ERROR", "Не удалось сохранить восстановление генерации") from None
 		# Discard the pre-recovery ORM snapshot before preparing the next messages.
 		db.expire_all()
@@ -762,6 +821,7 @@ async def _start_chat(
 		generation_run.id,
 		lambda publish, cancel_status: _execute_chat_generation(spec, publish, cancel_status),
 		assistant_message_id=assistant_id,
+		request_id=request_id,
 	)
 	meta = _event(
 		"meta",
@@ -772,7 +832,8 @@ async def _start_chat(
 		generationRunId=generation_run.id,
 		requestId=request_id,
 	)
-	return _generation_streaming_response(run_id=generation_run.id, queue=queue, meta_event=meta)
+	return _generation_streaming_response(run_id=generation_run.id, queue=queue, meta_event=meta,
+		correlation_id=request_id)
 
 
 @router.post("/messages/{message_id}/stop-generation")

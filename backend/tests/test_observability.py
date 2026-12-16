@@ -330,8 +330,11 @@ def test_gemini_server_error_status_is_in_failure_diagnostics(authenticated_clie
 			continue
 		if payload.get("event") == "AI_REQUEST_FAILED":
 			diagnostics.append(payload)
-	assert any(payload.get("providerStatus") == 503 for payload in diagnostics)
-	assert any(payload.get("provider_status") == 503 for payload in diagnostics)
+	assert len(diagnostics) == 1
+	assert diagnostics[0]["provider_status"] == 503
+	assert diagnostics[0]["exception_type"] == "ServerError"
+	assert diagnostics[0]["run_id"]
+	assert diagnostics[0]["error_stage"] == "provider_stream"
 
 
 def test_chat_and_each_branch_summary_call_store_separate_actual_usage(client, monkeypatch):

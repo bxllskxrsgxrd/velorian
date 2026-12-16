@@ -10,7 +10,7 @@ from app.generation.generation_runs import start_generation_run
 from test_independent_generations import _seed_generation
 
 
-def test_missing_task_ends_read_only_subscription_with_partial_and_error(authenticated_client):
+def test_missing_task_ends_read_only_subscription_with_partial_and_error(authenticated_client, caplog):
     ids = _seed_generation(authenticated_client)
     start_generation_run(user_id=ids['user_id'], run_id=ids['run_id'])
     with SessionLocal() as db:
@@ -23,6 +23,15 @@ def test_missing_task_ends_read_only_subscription_with_partial_and_error(authent
     assert events[0]['type'] == 'snapshot' and events[0]['content'] == 'Saved partial'
     assert events[0]['status'] == 'running'
     assert events[-1]['type'] == 'error'
+    diagnostics = [json.loads(record.getMessage()) for record in caplog.records
+                   if record.name == 'velorian.observability' and record.getMessage().startswith('{')]
+    linked = [event for event in diagnostics if event.get('run_id') == ids['run_id']]
+    assert any(event['event'] == 'GENERATION_SUBSCRIPTION_OPENED' and event['subscription_type'] == 'reconnect'
+               for event in linked)
+    assert any(event['event'] == 'GENERATION_SNAPSHOT_SENT' for event in linked)
+    assert any(event['event'] == 'GENERATION_TASK_MISSING' for event in linked)
+    assert any(event['event'] == 'GENERATION_SUBSCRIPTION_CLOSED' and event['close_reason'] == 'terminal_error'
+               for event in linked)
     with SessionLocal() as db:
         assert db.get(GenerationRun, ids['run_id']).status == GenerationRunStatus.RUNNING
         assert db.get(Message, ids['assistant_message_id']).status == 'streaming'

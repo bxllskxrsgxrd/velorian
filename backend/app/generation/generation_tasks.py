@@ -60,6 +60,7 @@ class _ManagedGeneration:
 	status: GenerationRunStatus = GenerationRunStatus.RUNNING
 	error_code: str | None = None
 	request_id: str | None = None
+	overflow_reported: bool = False
 
 
 class GenerationTaskManager:
@@ -121,6 +122,15 @@ class GenerationTaskManager:
 		managed = self._active.get(run_id)
 		return self._snapshot_payload(run_id, managed) if managed is not None else None
 
+	@staticmethod
+	def _report_overflow(run_id: str, managed: _ManagedGeneration) -> None:
+		if managed.overflow_reported:
+			return
+		managed.overflow_reported = True
+		log_technical_event("warning", "GENERATION_SUBSCRIBER_OVERFLOW", run_id=run_id,
+			correlation_id=managed.request_id, sequence=managed.sequence,
+			partial_chars=len(managed.content))
+
 	def _publish(self, run_id: str, event: GenerationEvent) -> None:
 		managed = self._active.get(run_id)
 		if managed is None:
@@ -128,6 +138,7 @@ class GenerationTaskManager:
 		if event is None:
 			for queue in tuple(managed.subscribers):
 				if queue.full():
+					self._report_overflow(run_id, managed)
 					self._clear_queue(queue)
 					queue.put_nowait(self._event_bytes(self._snapshot_payload(run_id, managed)))
 				queue.put_nowait(None)
@@ -164,6 +175,7 @@ class GenerationTaskManager:
 				event = self._event_bytes(payload)
 		for queue in tuple(managed.subscribers):
 			if queue.full():
+				self._report_overflow(run_id, managed)
 				self._clear_queue(queue)
 				queue.put_nowait(self._event_bytes(self._snapshot_payload(run_id, managed)))
 				if payload is not None and payload.get("type") == "delta":
@@ -176,11 +188,12 @@ class GenerationTaskManager:
 		worker: GenerationWorker,
 		*,
 		assistant_message_id: str | None = None,
+		request_id: str | None = None,
 	) -> asyncio.Queue[GenerationEvent]:
 		managed = self._active.get(run_id)
 		if managed is not None:
 			return self.subscribe(run_id)
-		managed = _ManagedGeneration(assistant_message_id=assistant_message_id)
+		managed = _ManagedGeneration(assistant_message_id=assistant_message_id, request_id=request_id)
 		queue: asyncio.Queue[GenerationEvent] = asyncio.Queue(maxsize=GENERATION_EVENT_QUEUE_SIZE)
 		managed.subscribers.add(queue)
 		self._active[run_id] = managed
@@ -241,9 +254,12 @@ class GenerationTaskManager:
 
 	async def shutdown(self) -> None:
 		tasks: list[asyncio.Task[None]] = []
-		for managed in tuple(self._active.values()):
+		for run_id, managed in tuple(self._active.items()):
 			if managed.task is None or managed.task.done():
 				continue
+			log_technical_event("warning", "GENERATION_SHUTDOWN_REQUESTED", run_id=run_id,
+				correlation_id=managed.request_id, sequence=managed.sequence,
+				partial_chars=len(managed.content), error_stage="shutdown")
 			managed.cancel_status = GenerationRunStatus.INTERRUPTED
 			managed.task.cancel()
 			tasks.append(managed.task)

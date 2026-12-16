@@ -210,7 +210,7 @@ def test_explicit_stop_cancels_task_and_preserves_partial_text(authenticated_cli
 	assert get_generation_run(user_id=ids["user_id"], run_id=ids["run_id"]).status == GenerationRunStatus.STOPPED
 	lifecycle = [event for event in _technical_events(caplog) if event.get("run_id") == ids["run_id"]]
 	assert [event["event"] for event in lifecycle if event["event"].startswith("GENERATION_")] == [
-		"GENERATION_STARTED", "GENERATION_STOPPED",
+		"GENERATION_STARTED", "GENERATION_CANCELLED", "GENERATION_STOPPED",
 	]
 
 
@@ -374,7 +374,7 @@ def test_first_chunk_timeout_fails_run_without_dangling_state(authenticated_clie
 		assert message.error_code == "AI_FIRST_CHUNK_TIMEOUT"
 	lifecycle = [event for event in _technical_events(caplog) if event.get("run_id") == ids["run_id"]]
 	assert [event["event"] for event in lifecycle if event["event"].startswith("GENERATION_")] == [
-		"GENERATION_STARTED", "GENERATION_TIMEOUT",
+		"GENERATION_STARTED", "GENERATION_PRIMARY_ERROR", "GENERATION_TIMEOUT",
 	]
 	assert lifecycle[-1]["error_code"] == "AI_FIRST_CHUNK_TIMEOUT"
 	assert "Continue independently" not in "\n".join(record.getMessage() for record in caplog.records)
@@ -748,6 +748,7 @@ def test_graceful_shutdown_interrupts_managed_task(authenticated_client, monkeyp
 		generation_tasks.generation_task_manager.start(
 			spec.run_id,
 			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
+			request_id=spec.request_id,
 		)
 		await asyncio.wait_for(provider_waiting.wait(), timeout=1)
 		await generation_tasks.generation_task_manager.shutdown()
@@ -761,8 +762,9 @@ def test_graceful_shutdown_interrupts_managed_task(authenticated_client, monkeyp
 	assert get_generation_run(user_id=ids["user_id"], run_id=ids["run_id"]).status == GenerationRunStatus.INTERRUPTED
 	lifecycle = [event for event in _technical_events(caplog) if event.get("run_id") == ids["run_id"]]
 	assert [event["event"] for event in lifecycle if event["event"].startswith("GENERATION_")] == [
-		"GENERATION_STARTED", "GENERATION_INTERRUPTED",
+		"GENERATION_STARTED", "GENERATION_SHUTDOWN_REQUESTED", "GENERATION_CANCELLED", "GENERATION_INTERRUPTED",
 	]
+	assert next(event for event in lifecycle if event["event"] == "GENERATION_SHUTDOWN_REQUESTED")["correlation_id"] == _spec(ids).request_id
 
 
 def test_stop_endpoint_is_user_scoped_and_stops_unattached_queued_run(authenticated_client, client):
@@ -844,7 +846,7 @@ def test_reconnect_snapshot_then_new_deltas_supports_multiple_subscribers(authen
 	assert provider_calls == 1
 
 
-def test_queue_overflow_replaces_missing_events_with_fresh_snapshot(monkeypatch):
+def test_queue_overflow_replaces_missing_events_with_fresh_snapshot(monkeypatch, caplog):
 
 	monkeypatch.setattr(generation_tasks, "GENERATION_EVENT_QUEUE_SIZE", 2)
 	manager = generation_tasks.GenerationTaskManager()
@@ -879,6 +881,12 @@ def test_queue_overflow_replaces_missing_events_with_fresh_snapshot(monkeypatch)
 		manager.unsubscribe("overflow-run", queue)
 
 	asyncio.run(scenario())
+	diagnostics = [json.loads(record.getMessage()) for record in caplog.records
+		if record.name == "velorian.observability" and record.getMessage().startswith("{")]
+	overflows = [event for event in diagnostics if event.get("event") == "GENERATION_SUBSCRIBER_OVERFLOW"]
+	assert len(overflows) == 1
+	assert overflows[0]["run_id"] == "overflow-run"
+	assert overflows[0]["sequence"] >= 2
 
 
 def test_completed_generation_state_and_reconnect_return_persisted_result(authenticated_client):

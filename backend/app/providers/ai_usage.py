@@ -10,6 +10,14 @@ AITaskType = Literal["chat", "title", "summary", "memory", "knowledge", "file_ge
 AIInteractionStatus = Literal["success", "error", "cancelled"]
 
 
+def _safe_usage_log(level: str, message: str, *args: object) -> None:
+	try:
+		getattr(ai_usage_logger, level)(message, *args)
+	except Exception:
+		# The text logger is best effort; the usage event still must be persisted.
+		pass
+
+
 def _usage_value(value, field: str):
 	if isinstance(value, dict):
 		return value.get(field)
@@ -73,7 +81,7 @@ def _log_ai_usage(
 	usage = _normalize_ai_usage(value)
 	reasoning_effort_value = reasoning_effort or "none"
 	if usage is None:
-		ai_usage_logger.warning(
+		_safe_usage_log("warning",
 			"AI usage unavailable purpose=%s task_type=%s provider=%s model=%s prompt_version=%s reasoning_effort=%s status=%s latency_ms=%.2f",
 			purpose,
 			task_type,
@@ -85,7 +93,7 @@ def _log_ai_usage(
 			latency_ms,
 		)
 	else:
-		ai_usage_logger.info(
+		_safe_usage_log("info",
 			"AI usage purpose=%s task_type=%s provider=%s model=%s prompt_version=%s reasoning_effort=%s status=%s latency_ms=%.2f input_tokens=%s cached_tokens=%s output_tokens=%s",
 			purpose,
 			task_type,

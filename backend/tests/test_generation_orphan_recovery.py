@@ -41,7 +41,7 @@ class Completions:
         return chunks()
 
 
-def test_new_request_recovers_only_orphan_and_preserves_idempotency(authenticated_client, monkeypatch):
+def test_new_request_recovers_only_orphan_and_preserves_idempotency(authenticated_client, monkeypatch, caplog):
     ids = orphan(authenticated_client)
     other = orphan(authenticated_client)
     provider = Completions()
@@ -56,6 +56,10 @@ def test_new_request_recovers_only_orphan_and_preserves_idempotency(authenticate
     assert response.status_code == 200
     assert json.loads(response.text.splitlines()[-1])['type'] == 'done'
     assert provider.calls == 1
+    recovery_events = [json.loads(record.getMessage()) for record in caplog.records
+                       if record.name == 'velorian.observability' and record.getMessage().startswith('{')]
+    assert len([event for event in recovery_events if event.get('event') == 'GENERATION_ORPHAN_RECOVERED'
+                and event.get('run_id') == ids['run_id']]) == 1
     assert authenticated_client.post(url, data={'prompt':'Next'}, headers={'X-Request-ID':'recover-new'}).status_code == 200
     assert provider.calls == 1
     authenticated_client.portal.call(drain_observability_writes)
@@ -70,7 +74,7 @@ def test_new_request_recovers_only_orphan_and_preserves_idempotency(authenticate
         assert db.scalar(select(func.count(AIUsageEvent.id)).where(AIUsageEvent.conversation_id == ids['conversation_id'], AIUsageEvent.purpose == 'chat')) == 1
 
 
-def test_recovery_write_failure_does_not_start_new_generation(authenticated_client, monkeypatch):
+def test_recovery_write_failure_does_not_start_new_generation(authenticated_client, monkeypatch, caplog):
     ids = orphan(authenticated_client)
     provider = Completions()
     monkeypatch.setattr(chat_providers, 'client', SimpleNamespace(chat=SimpleNamespace(completions=provider)))
@@ -80,6 +84,12 @@ def test_recovery_write_failure_does_not_start_new_generation(authenticated_clie
     response = authenticated_client.post(f"/api/conversations/{ids['conversation_id']}/stream", data={'prompt':'Next'})
     assert response.status_code == 503 and 'PRIVATE SQL' not in response.text
     assert provider.calls == 0
+    failures = [json.loads(record.getMessage()) for record in caplog.records
+                if record.name == 'velorian.observability' and record.getMessage().startswith('{')]
+    failure, = [event for event in failures if event.get('event') == 'GENERATION_ORPHAN_RECOVERY_FAILED'
+                and event.get('run_id') == ids['run_id']]
+    assert failure['error_stage'] == 'state_recovery'
+    assert failure['exception_type'] == 'OperationalError'
     with SessionLocal() as db:
         assert db.get(GenerationRun, ids['run_id']).status == GenerationRunStatus.RUNNING
         assert db.scalar(select(func.count(Message.id)).where(Message.conversation_id == ids['conversation_id'])) == 2

@@ -14,7 +14,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
 
-from app.providers.ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage, _normalize_ai_usage, ai_usage_logger
+from app.providers.ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage, _normalize_ai_usage, _safe_usage_log, ai_usage_logger
 from app.chat.branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX
 from app.chat.chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX
 from app.core.config import settings
@@ -49,6 +49,89 @@ class ChatModelSpec:
 @dataclass
 class ProviderUsageState:
 	cancelled_status: AIInteractionStatus = "cancelled"
+	finish_reason_raw: str | None = None
+	finish_reason: str = "unknown"
+	input_tokens: int | None = None
+	cached_tokens: int | None = None
+	output_tokens: int | None = None
+	output_limit: int | None = None
+	provider_error_type: str | None = None
+	usage_event_id: str | None = None
+	prompt_block_reason_raw: str | None = None
+	prompt_block_reason: str | None = None
+
+
+_GROQ_FINISH_REASONS = {
+	"stop": "stop", "length": "output_limit", "content_filter": "safety",
+	"tool_calls": "tool_call", "function_call": "tool_call",
+}
+_GEMINI_FINISH_REASONS = {
+	"STOP": "stop", "MAX_TOKENS": "output_limit", "CONTINUATION": "output_limit",
+	"SAFETY": "safety", "RECITATION": "safety", "BLOCKLIST": "safety",
+	"PROHIBITED_CONTENT": "safety", "SPII": "safety", "IMAGE_SAFETY": "safety",
+	"IMAGE_PROHIBITED_CONTENT": "safety", "IMAGE_RECITATION": "safety",
+	"MALFORMED_FUNCTION_CALL": "tool_call", "UNEXPECTED_TOOL_CALL": "tool_call",
+	"TOO_MANY_TOOL_CALLS": "tool_call", "OTHER": "other", "LANGUAGE": "other",
+	"NO_IMAGE": "other", "IMAGE_OTHER": "other",
+	"MALFORMED_RESPONSE": "other", "FINISH_REASON_UNSPECIFIED": "unknown",
+}
+_GEMINI_PROMPT_BLOCK_REASONS = {
+	"SAFETY": "safety", "BLOCKLIST": "safety", "PROHIBITED_CONTENT": "safety",
+	"IMAGE_SAFETY": "safety", "MODEL_ARMOR": "safety", "JAILBREAK": "safety",
+	"OTHER": "other",
+}
+
+
+def _finish_reason(value: object, provider: str) -> tuple[str | None, str]:
+	if value is None:
+		return None, "unknown"
+	raw = getattr(value, "value", value)
+	allowed = _GROQ_FINISH_REASONS if provider == "groq" else _GEMINI_FINISH_REASONS
+	if not isinstance(raw, str) or raw not in allowed:
+		return None, "unknown"
+	return raw, allowed[raw]
+
+
+def _prompt_block_reason(value: object) -> tuple[str | None, str | None]:
+	raw = getattr(value, "value", value)
+	if not isinstance(raw, str) or raw not in _GEMINI_PROMPT_BLOCK_REASONS:
+		return None, None
+	return raw, _GEMINI_PROMPT_BLOCK_REASONS[raw]
+
+
+def _record_provider_attempt(
+	*, run_id: str | None, correlation_id: str | None, model: ChatModelSpec,
+	attempt: str, task_type: AITaskType, status: AIInteractionStatus,
+	usage: dict[str, int | None] | None, output_limit: int | None,
+	finish_raw: str | None, finish_reason: str, usage_event_id: str,
+	latency_ms: float, error_type: str | None, usage_state: ProviderUsageState | None,
+	prompt_block_raw: str | None = None, prompt_block_reason: str | None = None,
+) -> None:
+	if usage_state is not None:
+		usage_state.finish_reason_raw = finish_raw
+		usage_state.finish_reason = finish_reason
+		usage_state.input_tokens = usage.get("input_tokens") if usage else None
+		usage_state.cached_tokens = usage.get("cached_tokens") if usage else None
+		usage_state.output_tokens = usage.get("output_tokens") if usage else None
+		usage_state.output_limit = output_limit
+		usage_state.provider_error_type = error_type
+		usage_state.usage_event_id = usage_event_id
+		usage_state.prompt_block_reason_raw = prompt_block_raw
+		usage_state.prompt_block_reason = prompt_block_reason
+	if run_id is not None:
+		log_technical_event(
+			"info" if status == "success" else "warning", "AI_PROVIDER_ATTEMPT_FINISHED",
+			run_id=run_id, correlation_id=correlation_id, provider=model.provider,
+			model=model.provider_model, task_type=task_type, attempt=attempt, status=status,
+			output_limit=output_limit, finish_reason_raw=finish_raw, finish_reason=finish_reason,
+			input_tokens=usage.get("input_tokens") if usage else None,
+			cached_tokens=usage.get("cached_tokens") if usage else None,
+			output_tokens=usage.get("output_tokens") if usage else None,
+			latency_ms=round(latency_ms, 2), exception_type=error_type,
+			usage_event_id=usage_event_id,
+			prompt_block_reason_raw=prompt_block_raw,
+			prompt_block_reason=prompt_block_reason,
+		)
 
 
 def _chat_model_specs() -> dict[str, ChatModelSpec]:
@@ -183,6 +266,8 @@ def _log_final_ai_context(
 	correlation_id: str | None,
 	task_type: AITaskType,
 	attempt: str,
+	run_id: str | None = None,
+	output_limit: int | None = None,
 ) -> None:
 	current_user_index = next(
 		(index for index in range(len(messages) - 1, -1, -1) if messages[index].get("role") == "user"),
@@ -208,7 +293,7 @@ def _log_final_ai_context(
 		else:
 			history_tokens += tokens
 	input_tokens = system_tokens + summary_tokens + memory_tokens + history_tokens + user_tokens
-	ai_usage_logger.info(
+	_safe_usage_log("info",
 		"AI final context correlation_id=%s attempt=%s provider=%s model=%s purpose=chat task_type=%s "
 		"message_count=%s summary_present=%s system_tokens=%s summary_tokens=%s memory_tokens=%s history_tokens=%s "
 		"user_tokens=%s input_tokens=%s context_budget=%s history_budget=%s max_output_tokens=%s",
@@ -233,6 +318,8 @@ def _log_final_ai_context(
 		"info",
 		"AI_FINAL_CONTEXT",
 		correlation_id=correlation_id,
+		run_id=run_id,
+		output_limit=output_limit,
 		purpose="chat",
 		provider=model.provider,
 		model=model.provider_model,
@@ -262,6 +349,7 @@ async def _stream_groq_deltas(
 	correlation_id: str | None = None,
 	attempt: str = "full",
 	usage_state: ProviderUsageState | None = None,
+	run_id: str | None = None,
 ) -> AsyncIterator[str]:
 	kwargs = providers.chat_completion_options(messages, user_id, web_search, model)
 	started = time.perf_counter()
@@ -269,6 +357,9 @@ async def _stream_groq_deltas(
 	usage = None
 	status: AIInteractionStatus = "error"
 	stream_provider_request_id = None
+	finish_raw = None
+	finish_normalized = "unknown"
+	error_type = None
 	try:
 		_log_final_ai_context(
 			messages,
@@ -276,6 +367,8 @@ async def _stream_groq_deltas(
 			correlation_id=correlation_id,
 			task_type=task_type,
 			attempt=attempt,
+			run_id=run_id,
+			output_limit=kwargs["max_completion_tokens"],
 		)
 		stream = await providers.groq.chat.completions.create(**kwargs)
 		stream_provider_request_id = provider_request_id(stream)
@@ -283,6 +376,10 @@ async def _stream_groq_deltas(
 			chunk_usage = _normalize_ai_usage(chunk)
 			if chunk_usage is not None:
 				usage = chunk_usage
+			if chunk.choices:
+				raw, normalized = _finish_reason(getattr(chunk.choices[0], "finish_reason", None), "groq")
+				if raw is not None:
+					finish_raw, finish_normalized = raw, normalized
 			delta = chunk.choices[0].delta.content if chunk.choices else None
 			if delta:
 				yield delta
@@ -291,6 +388,7 @@ async def _stream_groq_deltas(
 		status = usage_state.cancelled_status if usage_state is not None else "cancelled"
 		raise
 	except (APIStatusError, APIConnectionError, APITimeoutError) as error:
+		error_type = type(error).__name__
 		latency_ms = (time.perf_counter() - started) * 1000
 		log_groq_api_error(
 			logger,
@@ -303,6 +401,7 @@ async def _stream_groq_deltas(
 			request_options=kwargs,
 			correlation_id=correlation_id,
 			attempt=attempt,
+			run_id=run_id,
 		)
 		if attempt == "compact" and correlation_id is not None:
 			log_compact_fallback_result(
@@ -314,6 +413,7 @@ async def _stream_groq_deltas(
 			)
 		raise
 	except Exception as error:
+		error_type = type(error).__name__
 		if attempt == "compact" and correlation_id is not None:
 			log_compact_fallback_result(
 				logger,
@@ -325,6 +425,11 @@ async def _stream_groq_deltas(
 		raise
 	finally:
 		latency_ms = (time.perf_counter() - started) * 1000
+		_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
+			attempt=attempt, task_type=task_type, status=status, usage=usage,
+			output_limit=kwargs["max_completion_tokens"], finish_raw=finish_raw,
+			finish_reason=finish_normalized, usage_event_id=usage_event_id,
+			latency_ms=latency_ms, error_type=error_type, usage_state=usage_state)
 		_log_ai_usage(
 			usage,
 			purpose="chat",
@@ -398,6 +503,8 @@ async def _stream_gemini_deltas(
 	prompt_version: str,
 	correlation_id: str | None = None,
 	usage_state: ProviderUsageState | None = None,
+	run_id: str | None = None,
+	attempt: str = "full",
 ) -> AsyncIterator[str]:
 	if providers.gemini is None:
 		raise AppError(503, "AI_MODEL_UNAVAILABLE", "Gemini не настроена на сервере")
@@ -406,6 +513,11 @@ async def _stream_gemini_deltas(
 	usage_event_id = str(uuid4())
 	usage = None
 	status: AIInteractionStatus = "error"
+	finish_raw = None
+	finish_normalized = "unknown"
+	prompt_block_raw = None
+	prompt_block_normalized = None
+	error_type = None
 	try:
 		stream = await providers.gemini.models.generate_content_stream(
 			model=model.provider_model,
@@ -416,6 +528,16 @@ async def _stream_gemini_deltas(
 			chunk_usage = _gemini_usage(chunk)
 			if chunk_usage is not None:
 				usage = chunk_usage
+			candidates = getattr(chunk, "candidates", None)
+			if candidates:
+				raw, normalized = _finish_reason(getattr(candidates[0], "finish_reason", None), "gemini")
+				if raw is not None:
+					finish_raw, finish_normalized = raw, normalized
+			feedback = getattr(chunk, "prompt_feedback", None)
+			if feedback is not None:
+				raw, normalized = _prompt_block_reason(getattr(feedback, "block_reason", None))
+				if raw is not None:
+					prompt_block_raw, prompt_block_normalized = raw, normalized
 			content = getattr(chunk, "text", None)
 			if content:
 				yield content
@@ -423,7 +545,17 @@ async def _stream_gemini_deltas(
 	except (asyncio.CancelledError, GeneratorExit):
 		status = usage_state.cancelled_status if usage_state is not None else "cancelled"
 		raise
+	except Exception as error:
+		error_type = type(error).__name__
+		raise
 	finally:
+		latency_ms = (time.perf_counter() - started) * 1000
+		_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
+			attempt=attempt, task_type=task_type, status=status, usage=usage,
+			output_limit=config.max_output_tokens, finish_raw=finish_raw,
+			finish_reason=finish_normalized, usage_event_id=usage_event_id,
+			latency_ms=latency_ms, error_type=error_type, usage_state=usage_state,
+			prompt_block_raw=prompt_block_raw, prompt_block_reason=prompt_block_normalized)
 		_log_ai_usage(
 			usage,
 			purpose="chat",
@@ -433,7 +565,7 @@ async def _stream_gemini_deltas(
 			prompt_version=prompt_version,
 			reasoning_effort=None,
 			status=status,
-			latency_ms=(time.perf_counter() - started) * 1000,
+			latency_ms=latency_ms,
 			event_id=usage_event_id,
 			user_id=user_id,
 			conversation_id=conversation_id,
@@ -455,6 +587,7 @@ async def _stream_ai_deltas(
 	correlation_id: str | None = None,
 	attempt: str = "full",
 	usage_state: ProviderUsageState | None = None,
+	run_id: str | None = None,
 ) -> AsyncIterator[str]:
 	if model.provider == "gemini":
 		async for delta in _stream_gemini_deltas(
@@ -468,6 +601,8 @@ async def _stream_ai_deltas(
 			prompt_version=prompt_version,
 			correlation_id=correlation_id,
 			usage_state=usage_state,
+			run_id=run_id,
+			attempt=attempt,
 		):
 			yield delta
 		return
@@ -483,6 +618,7 @@ async def _stream_ai_deltas(
 		correlation_id=correlation_id,
 		attempt=attempt,
 		usage_state=usage_state,
+		run_id=run_id,
 	):
 		yield delta
 
