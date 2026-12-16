@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from groq import APIConnectionError, APIStatusError, APITimeoutError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.exc import DBAPIError
 
 from app.providers import chat_providers
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, ai_usage_logger
@@ -371,24 +372,32 @@ def get_generation_state(
 
 
 @router.get("/generation-runs/{run_id}/stream")
-def reconnect_generation_stream(
+async def reconnect_generation_stream(
 	run_id: str,
 	conversation_id: str,
 	assistant_message_id: str,
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
 ):
-	run, assistant_message = _generation_scope(
-		db,
-		user_id=user.id,
-		conversation_id=conversation_id,
-		run_id=run_id,
-		assistant_message_id=assistant_message_id,
-	)
-	if generation_task_manager.has_task(run.id):
-		queue, snapshot_event = generation_task_manager.subscribe_with_snapshot(run.id)
-		return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=snapshot_event)
-	state = _generation_state_payload(run, assistant_message)
+	try:
+		run, assistant_message = _generation_scope(db, user_id=user.id, conversation_id=conversation_id,
+			run_id=run_id, assistant_message_id=assistant_message_id)
+		user_id, key = user.id, run.idempotency_key
+		# POST holds this gate through registration. End the read transaction
+		# before waiting, and re-read after creation/registration has settled.
+		db.rollback()
+		async with generation_task_manager.serialize_request(user_id, key):
+			run, assistant_message = _generation_scope(db, user_id=user_id, conversation_id=conversation_id,
+				run_id=run_id, assistant_message_id=assistant_message_id)
+			if run.status in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING} and generation_task_manager.has_task(run.id):
+				queue, snapshot_event = generation_task_manager.subscribe_with_snapshot(run.id)
+				return _generation_streaming_response(run_id=run.id, queue=queue, meta_event=snapshot_event)
+			state = _generation_state_payload(run, assistant_message)
+			if run.status not in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING}:
+				state.update(status=run.status.value, content=assistant_message.content, message=_message_payload(assistant_message))
+	except DBAPIError:
+		db.rollback()
+		raise AppError(503, "AI_SERVICE_ERROR", "Не удалось проверить состояние генерации. Повторите подключение позже.") from None
 	snapshot_event = _event(
 		"snapshot",
 		generationRunId=run.id,
@@ -403,7 +412,10 @@ def reconnect_generation_stream(
 
 	async def terminal_snapshot() -> AsyncIterator[bytes]:
 		yield snapshot_event
-
+		if state["status"] in {"queued", "running"}:
+			yield _event("error", code="AI_ERROR",
+				message="Задача генерации недоступна. Завершение сохранённого ответа не подтверждено.",
+				requestId=state["requestId"], generationRunId=run_id, sequence=state["sequence"])
 	return StreamingResponse(
 		terminal_snapshot(),
 		media_type="application/x-ndjson",

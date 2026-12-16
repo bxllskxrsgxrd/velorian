@@ -218,15 +218,20 @@ async function consumeEventStream(response: Response, onEvent: (event: StreamEve
 		if (event.type === 'error') throw new ApiError(event.code, 200, event.requestId, event.message);
 	};
 
-	while (true) {
-		const { value, done } = await reader.read();
-		buffer += decoder.decode(value, { stream: !done });
-		const lines = buffer.split('\n');
-		buffer = lines.pop() ?? '';
-		for (const line of lines) emit(line);
-		if (done) break;
+	try {
+		while (true) {
+			const { value, done } = await reader.read();
+			buffer += decoder.decode(value, { stream: !done });
+			const lines = buffer.split('\n');
+			buffer = lines.pop() ?? '';
+			for (const line of lines) emit(line);
+			if (done) break;
+		}
+		if (buffer.trim()) emit(buffer);
+	} finally {
+		await reader.cancel().catch(() => undefined);
+		reader.releaseLock();
 	}
-	if (buffer.trim()) emit(buffer);
 }
 
 async function runChatStream(options: StreamChatOptions): Promise<void> {
@@ -246,8 +251,8 @@ async function runChatStream(options: StreamChatOptions): Promise<void> {
 	await consumeEventStream(response, options.onEvent);
 }
 
-export async function getConversationGeneration(conversationId: string): Promise<GenerationSnapshot | null> {
-	const result = await requestJson<{ generation: GenerationSnapshot | null }>(`/conversations/${conversationId}/generation`);
+export async function getConversationGeneration(conversationId: string, signal?: AbortSignal): Promise<GenerationSnapshot | null> {
+	const result = await requestJson<{ generation: GenerationSnapshot | null }>(`/conversations/${conversationId}/generation`, { signal });
 	return result.generation ? { ...result.generation, message: normalizeMessage(result.generation.message) } : null;
 }
 

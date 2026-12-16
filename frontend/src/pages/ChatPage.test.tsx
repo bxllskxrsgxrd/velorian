@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatPage } from './ChatPage';
 import { ToastProvider } from '../components/Toast/ToastProvider';
@@ -577,6 +577,102 @@ describe('ChatPage resumable generations', () => {
 		await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith(snapshot.assistantMessageId));
 		expect(await screen.findByText('Генерация остановлена')).toBeVisible();
 		expect(screen.getByRole('button', { name: 'Повторить' })).toBeVisible();
+	});
+
+	it('ends identical reconnect snapshots after four attempts without losing partial text', async () => {
+		vi.useFakeTimers();
+		try {
+			api.resumeGeneration.mockImplementation(async ({ onEvent }: { onEvent: (event: StreamEvent) => void }) => {
+				onEvent({ type: 'snapshot', generationRunId: snapshot.runId, assistantMessageId: snapshot.assistantMessageId,
+					sequence: 1, status: 'running', content: 'Частичный', message: assistantMessage });
+			});
+			renderChatPage();
+			await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+			expect(api.resumeGeneration).toHaveBeenCalledTimes(4);
+			expect(useChatStore.getState().generationByConversation[conversation.id]).toBeUndefined();
+			const message = useChatStore.getState().messagesByConversation[conversation.id].find((item) => item.id === assistantMessage.id);
+			expect(message?.content).toBe('Частичный');
+			expect(message?.status).toBe('error');
+			expect(api.streamChat).not.toHaveBeenCalled();
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('resets reconnect budget only for progress and accepts terminal snapshot at unchanged sequence', async () => {
+		vi.useFakeTimers();
+		try {
+			let count = 0;
+			api.resumeGeneration.mockImplementation(async ({ onEvent }: { onEvent: (event: StreamEvent) => void }) => {
+				count += 1;
+				if (count === 3) onEvent({ type: 'delta', generationRunId: snapshot.runId, sequence: 2, content: ' ответ' });
+				if (count === 5) onEvent({ type: 'snapshot', generationRunId: snapshot.runId,
+					assistantMessageId: snapshot.assistantMessageId, sequence: 2, status: 'completed', content: 'Частичный ответ' });
+			});
+			renderChatPage();
+			await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+			expect(api.resumeGeneration).toHaveBeenCalledTimes(5);
+			expect(useChatStore.getState().generationByConversation[conversation.id]).toBeUndefined();
+			const message = useChatStore.getState().messagesByConversation[conversation.id].find((item) => item.id === assistantMessage.id);
+			expect(message?.content).toBe('Частичный ответ');
+			expect(message?.status).toBe('done');
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('does not retry a forbidden subscription and preserves the partial answer', async () => {
+		api.resumeGeneration.mockRejectedValue(new ApiError('INSUFFICIENT_ROLE',403));
+		renderChatPage();
+		await waitFor(() => expect(useChatStore.getState().generationByConversation[conversation.id]).toBeUndefined());
+		expect(api.resumeGeneration).toHaveBeenCalledTimes(1);
+		expect(useChatStore.getState().messagesByConversation[conversation.id].find((item) => item.id === assistantMessage.id)?.content).toBe('Частичный');
+	});
+
+	it('cancels reconnect backoff on unmount without another subscription', async () => {
+		vi.useFakeTimers();
+		try {
+			api.resumeGeneration.mockResolvedValue(undefined);
+			const view = renderChatPage();
+			await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+			expect(api.resumeGeneration).toHaveBeenCalledTimes(1);
+			view.unmount();
+			await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+			expect(api.resumeGeneration).toHaveBeenCalledTimes(1);
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('repairs a sequence gap from a full snapshot without appending missing deltas twice', async () => {
+		vi.useFakeTimers();
+		try {
+			api.resumeGeneration.mockImplementationOnce(async ({ onEvent }: { onEvent: (event: StreamEvent) => void }) => {
+				onEvent({ type: 'delta', generationRunId: snapshot.runId, sequence: 3, content: ' конец' });
+			}).mockImplementationOnce(async ({ onEvent }: { onEvent: (event: StreamEvent) => void }) => {
+				onEvent({ type: 'snapshot', generationRunId: snapshot.runId, assistantMessageId: snapshot.assistantMessageId,
+					sequence: 3, status: 'running', content: 'Частичный ответ конец' });
+				onEvent({ type: 'delta', generationRunId: snapshot.runId, sequence: 3, content: ' ДУБЛЬ' });
+				onEvent({ type: 'done', generationRunId: snapshot.runId, sequence: 3, messageId: snapshot.assistantMessageId });
+			});
+			renderChatPage();
+			await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+			const message = useChatStore.getState().messagesByConversation[conversation.id].find((item) => item.id === assistantMessage.id);
+			expect(message?.content).toBe('Частичный ответ конец');
+			expect(message?.status).toBe('done');
+			expect(api.resumeGeneration).toHaveBeenCalledTimes(2);
+		} finally { vi.useRealTimers(); }
+	});
+
+	it('keeps a live quiet subscription open without a client idle timeout', async () => {
+		vi.useFakeTimers();
+		try {
+			let signal!: AbortSignal;
+			api.resumeGeneration.mockImplementation((options: { signal: AbortSignal }) => {
+				signal = options.signal;
+				return new Promise<void>((resolve) => options.signal.addEventListener('abort', () => resolve(), { once: true }));
+			});
+			const view = renderChatPage();
+			await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+			expect(api.resumeGeneration).toHaveBeenCalledTimes(1);
+			expect(signal.aborted).toBe(false);
+			view.unmount();
+			expect(signal.aborted).toBe(true);
+		} finally { vi.useRealTimers(); }
 	});
 
 	it('shows an interrupted run after server restart without waiting forever', async () => {

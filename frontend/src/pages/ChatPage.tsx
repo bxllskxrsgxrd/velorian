@@ -112,6 +112,11 @@ export function ChatPage() {
 	function applyGenerationSnapshot(conversationId: string, snapshot: GenerationSnapshot) {
 		if (!isMountedRef.current || previousConversationIdRef.current !== conversationId) return;
 		const running = snapshot.status === 'queued' || snapshot.status === 'running';
+		const current = useChatStore.getState().generationByConversation[conversationId];
+		const saved = useChatStore.getState().messagesByConversation[conversationId]?.find((item) => item.id === snapshot.assistantMessageId);
+		if (running && current?.runId === snapshot.runId && (
+			snapshot.sequence < current.sequence || (snapshot.sequence === current.sequence && snapshot.content.length < (saved?.content.length ?? 0))
+		)) return;
 		const nextMessage: ChatMessage = {
 			...snapshot.message,
 			content: snapshot.content,
@@ -153,9 +158,12 @@ export function ChatPage() {
 		const currentGeneration = useChatStore.getState().generationByConversation[conversationId];
 		if (!currentGeneration) return false;
 		if (currentGeneration?.runId && currentGeneration.runId !== runId) return false;
+		if ('generationRunId' in event && event.generationRunId && event.generationRunId !== runId) return false;
 		if (event.type === 'snapshot') {
 			if (event.generationRunId !== runId || event.assistantMessageId !== assistantMessageId) return false;
 			const running = event.status === 'queued' || event.status === 'running';
+			const content = useChatStore.getState().messagesByConversation[conversationId]?.find((item) => item.id === assistantMessageId)?.content ?? '';
+			if (running && (event.sequence < currentGeneration.sequence || (event.sequence === currentGeneration.sequence && event.content.length < content.length))) return false;
 			setConversationMessages(conversationId, (current) => current.map((message) =>
 				message.id === assistantMessageId
 					? {
@@ -187,6 +195,7 @@ export function ChatPage() {
 			if (event.generationRunId && event.generationRunId !== runId) return false;
 			const sequence = event.sequence ?? ((currentGeneration?.sequence ?? 0) + 1);
 			if (sequence <= (currentGeneration?.sequence ?? 0)) return false;
+			if (sequence > currentGeneration.sequence + 1) throw new ApiError('NETWORK_ERROR', 0);
 			setConversationMessages(conversationId, (current) => current.map((message) =>
 				message.id === assistantMessageId
 					? { ...message, content: message.content + event.content, status: CHAT_MESSAGE_STATUSES.STREAMING }
@@ -198,6 +207,7 @@ export function ChatPage() {
 			return false;
 		}
 		if (event.type === 'done') {
+			if (event.messageId !== assistantMessageId) return false;
 			setConversationMessages(conversationId, (current) => current.map((message) =>
 				message.id === assistantMessageId
 					? (event.message ?? { ...message, status: CHAT_MESSAGE_STATUSES.DONE })
@@ -223,63 +233,78 @@ export function ChatPage() {
 	}
 
 	async function reconnectGeneration(conversationId: string, initialSnapshot?: GenerationSnapshot) {
+		requestControllersRef.current.get(conversationId)?.abort();
+		const controller = new AbortController();
+		requestControllersRef.current.set(conversationId, controller);
 		const reconnectSequence = (reconnectSequenceRef.current.get(conversationId) ?? 0) + 1;
 		reconnectSequenceRef.current.set(conversationId, reconnectSequence);
+		const active = () => !controller.signal.aborted && isMountedRef.current &&
+			previousConversationIdRef.current === conversationId && reconnectSequenceRef.current.get(conversationId) === reconnectSequence;
 		let snapshot = initialSnapshot;
-		for (let attempt = 0; attempt < RECONNECT_DELAYS_MS.length; attempt += 1) {
-			let subscriptionController: AbortController | undefined;
-			let terminalReceivedDuringAttempt = false;
-			if (
-				!isMountedRef.current || previousConversationIdRef.current !== conversationId ||
-				reconnectSequenceRef.current.get(conversationId) !== reconnectSequence
-			) return;
-			if (RECONNECT_DELAYS_MS[attempt] > 0)
-				await new Promise((resolve) => window.setTimeout(resolve, RECONNECT_DELAYS_MS[attempt]));
-			if (!isMountedRef.current || previousConversationIdRef.current !== conversationId) return;
-			try {
-				snapshot = snapshot ?? await getConversationGeneration(conversationId) ?? undefined;
-				if (!snapshot) {
-					clearConversationGeneration(conversationId);
-					return;
+		let runId = initialSnapshot?.runId ?? useChatStore.getState().generationByConversation[conversationId]?.runId;
+		let assistantId = initialSnapshot?.assistantMessageId ?? useChatStore.getState().generationByConversation[conversationId]?.assistantMessageId;
+		let failures = 0;
+		const progress = () => {
+			const state = useChatStore.getState();
+			return { sequence: state.generationByConversation[conversationId]?.sequence ?? 0,
+				length: state.messagesByConversation[conversationId]?.find((item) => item.id === assistantId)?.content.length ?? 0 };
+		};
+		try {
+			while (failures < RECONNECT_DELAYS_MS.length && active()) {
+				let terminal = false;
+				let progressed = false;
+				if (RECONNECT_DELAYS_MS[failures] > 0) {
+					await new Promise<void>((resolve) => {
+						const finish = () => { window.clearTimeout(timer); controller.signal.removeEventListener('abort', finish); resolve(); };
+						const timer = window.setTimeout(finish, RECONNECT_DELAYS_MS[failures]);
+						controller.signal.addEventListener('abort', finish, { once: true });
+					});
 				}
-				applyGenerationSnapshot(conversationId, snapshot);
-				if (snapshot.status !== 'queued' && snapshot.status !== 'running') return;
-				setConversationGeneration(conversationId, {
-					status: 'running', connection: 'reconnecting',
-					runId: snapshot.runId, assistantMessageId: snapshot.assistantMessageId, sequence: snapshot.sequence,
-				});
-				const controller = new AbortController();
-				subscriptionController = controller;
-				requestControllersRef.current.set(conversationId, controller);
+				if (!active()) return;
 				try {
+					snapshot = snapshot ?? await getConversationGeneration(conversationId, controller.signal) ?? undefined;
+					if (!active()) return;
+					if (!snapshot) break;
+					if (runId && snapshot.runId !== runId) break;
+					runId = snapshot.runId;
+					assistantId = snapshot.assistantMessageId;
+					const before = progress();
+					applyGenerationSnapshot(conversationId, snapshot);
+					const after = progress();
+					progressed = after.sequence > before.sequence || after.length > before.length;
+					if (snapshot.status !== 'queued' && snapshot.status !== 'running') return;
+					const subscribingRun = runId;
+					const subscribingMessage = assistantId;
 					await resumeGeneration({
-						runId: snapshot.runId,
-						conversationId,
-						assistantMessageId: snapshot.assistantMessageId,
-						signal: controller.signal,
+						runId: subscribingRun, conversationId, assistantMessageId: subscribingMessage, signal: controller.signal,
 						onEvent: (event) => {
-							terminalReceivedDuringAttempt = applyReconnectEvent(
-								conversationId, snapshot!.runId, snapshot!.assistantMessageId, event,
-							) || terminalReceivedDuringAttempt;
+							if (!active() || terminal) return;
+							const beforeEvent = progress();
+							terminal = applyReconnectEvent(conversationId, subscribingRun, subscribingMessage, event);
+							if (terminal) controller.abort();
+							const afterEvent = progress();
+							progressed = progressed || afterEvent.sequence > beforeEvent.sequence || afterEvent.length > beforeEvent.length;
 						},
 					});
-				} finally {
-					if (requestControllersRef.current.get(conversationId) === controller)
-						requestControllersRef.current.delete(conversationId);
+					if (terminal || !active()) return;
+				} catch (error) {
+					if (!active() || terminal) return;
+					if (error instanceof ApiError && [400, 401, 403, 404, 409, 422].includes(error.status)) break;
 				}
-				if (terminalReceivedDuringAttempt || controller.signal.aborted) return;
+				failures = progressed ? 0 : failures + 1;
 				snapshot = undefined;
-			} catch (error) {
-				if (subscriptionController?.signal.aborted || previousConversationIdRef.current !== conversationId) return;
-				if (terminalReceivedDuringAttempt) return;
-				if (attempt === RECONNECT_DELAYS_MS.length - 1)
-					reportError('Не удалось восстановить поток генерации', error, { conversationId });
-				snapshot = undefined;
+				const current = useChatStore.getState().generationByConversation[conversationId];
+				if (current) setConversationGeneration(conversationId, { ...current, connection: 'reconnecting' });
 			}
-			const current = useChatStore.getState().generationByConversation[conversationId];
-			if (current) setConversationGeneration(conversationId, { ...current, connection: 'reconnecting' });
+			if (active() && runId && assistantId) {
+				applyReconnectEvent(conversationId, runId, assistantId, { type: 'error', code: 'NETWORK_ERROR', message: '', generationRunId: runId });
+			}
+		} finally {
+			controller.abort();
+			if (requestControllersRef.current.get(conversationId) === controller) requestControllersRef.current.delete(conversationId);
 		}
 	}
+
 	useEffect(() => {
 		const previousId = previousConversationIdRef.current;
 		if (previousId && previousId !== activeConversationId) {
