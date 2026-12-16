@@ -156,4 +156,32 @@ describe('profile analytics pages', () => {
 		expect(screen.getByText('История входов пока отсутствует.')).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: /Сменить пароль|Завершить все сессии|Включить 2FA/ })).not.toBeInTheDocument();
 	});
+
+	it('hides stale usage and history when the period changes', async () => {
+		let resolveSummary!: (value: ProfileUsageSummary) => void;
+		api.getProfileUsage.mockResolvedValueOnce(summary).mockReturnValueOnce(new Promise((resolve) => { resolveSummary = resolve; }));
+		api.getProfileUsageEvents.mockResolvedValueOnce({ events: [], page: 1, pageSize: 20, total: 0, totalPages: 0 })
+			.mockReturnValueOnce(new Promise(() => {}));
+		renderProfileRoute('/profile/usage');
+		await screen.findByText('Использование моделей');
+		fireEvent.click(screen.getByRole('button', { name: 'Период статистики' }));
+		fireEvent.click(screen.getByRole('option', { name: '7 дней' }));
+		expect(screen.getByText('Загрузка статистики…')).toBeInTheDocument();
+		expect(screen.getByText('Загрузка истории…')).toBeInTheDocument();
+		resolveSummary({ ...summary, models: [], purposes: [] });
+		expect(await screen.findByText('За выбранный период вызовов нет.')).toBeInTheDocument();
+		expect(api.getProfileUsage).toHaveBeenCalledTimes(2);
+	});
+
+	it('shows loading on a security retry instead of the prior error', async () => {
+		let resolveRetry!: (value: ProfileSecurity) => void;
+		api.getProfileSecurity.mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(new Promise((resolve) => { resolveRetry = resolve; }));
+		renderProfileRoute('/profile/security');
+		const alert = await screen.findByRole('alert');
+		fireEvent.click(within(alert).getByRole('button', { name: 'Повторить' }));
+		expect(screen.getByText('Загрузка сведений безопасности…')).toBeInTheDocument();
+		resolveRetry(security);
+		expect(await screen.findByText('profile@example.com')).toBeInTheDocument();
+		expect(api.getProfileSecurity).toHaveBeenCalledTimes(2);
+	});
 });

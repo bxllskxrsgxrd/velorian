@@ -136,4 +136,18 @@ describe('AdminUsersPage', () => {
 		expect(within(row!).getByText('User')).toBeInTheDocument();
 		expect(useNotificationsStore.getState().toasts.at(-1)?.kind).toBe('error');
 	});
+
+	it('hides the previous page while a new search is pending and ignores its late result', async () => {
+		let resolveSearch!: (value: AdminUsersResult) => void;
+		api.listAdminUsers.mockResolvedValueOnce(result()).mockReturnValueOnce(new Promise((resolve) => { resolveSearch = resolve; }));
+		renderPage('admin');
+		await screen.findByText('alice@example.com');
+		fireEvent.change(screen.getByRole('textbox', { name: 'Поиск пользователей по логину или email' }), { target: { value: 'nobody' } });
+		fireEvent.click(screen.getByRole('button', { name: 'Найти' }));
+		expect(screen.getByText('Загрузка пользователей…')).toBeInTheDocument();
+		expect(screen.queryByText('alice@example.com')).not.toBeInTheDocument();
+		resolveSearch(result({ users: [], total: 0, totalPages: 0 }));
+		expect(await screen.findByText('Пользователи не найдены')).toBeInTheDocument();
+		expect(api.listAdminUsers).toHaveBeenCalledTimes(2);
+	});
 });

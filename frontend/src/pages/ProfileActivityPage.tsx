@@ -15,25 +15,25 @@ export function ProfileActivityPage() {
 	const [period, setPeriod] = useState<ProfilePeriod>('30d');
 	const [eventType, setEventType] = useState('');
 	const [page, setPage] = useState(1);
-	const [result, setResult] = useState<PaginatedResult<ProfileActivityEvent> | null>(null);
-	const [loading, setLoading] = useState(true);
-	const [error, setError] = useState(false);
+	const [requestState, setRequestState] = useState<{ key: string; result?: PaginatedResult<ProfileActivityEvent>; error?: boolean } | null>(null);
 	const [reload, setReload] = useState(0);
+	const requestKey = JSON.stringify([period, eventType, page, reload]);
+	const current = requestState?.key === requestKey ? requestState : null;
+	const result = current?.result ?? null;
+	const loading = current === null;
+	const error = current?.error ?? false;
 
 	useEffect(() => {
 		let active = true;
-		setLoading(true);
-		setError(false);
 		getProfileActivity({ period, page, pageSize: PAGE_SIZE, eventType })
-			.then((response) => { if (active) setResult(response); })
+			.then((response) => { if (active) setRequestState({ key: requestKey, result: response }); })
 			.catch((loadError: unknown) => {
 				if (!active) return;
-				setError(true);
+				setRequestState({ key: requestKey, error: true });
 				reportError('PROFILE_ACTIVITY_LOAD_FAILED', loadError, { period, page, eventType });
-			})
-			.finally(() => { if (active) setLoading(false); });
+			});
 		return () => { active = false; };
-	}, [eventType, page, period, reload]);
+	}, [eventType, page, period, requestKey]);
 
 	return (
 		<ProfileShell section="activity" title="Активность" description="История значимых действий в вашей учётной записи">

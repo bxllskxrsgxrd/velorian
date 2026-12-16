@@ -10,23 +10,22 @@ import { formatLocalDate } from '../utils/profileAnalytics';
 import './_profileAnalytics.scss';
 
 export function ProfileSecurityPage() {
-	const [security, setSecurity] = useState<ProfileSecurity | null>(null);
-	const [loading, setLoading] = useState(true);
-	const [error, setError] = useState(false);
+	const [requestState, setRequestState] = useState<{ key: number; security?: ProfileSecurity; error?: boolean } | null>(null);
 	const [reload, setReload] = useState(0);
+	const current = requestState?.key === reload ? requestState : null;
+	const security = current?.security ?? null;
+	const loading = current === null;
+	const error = current?.error ?? false;
 
 	useEffect(() => {
 		let active = true;
-		setLoading(true);
-		setError(false);
 		getProfileSecurity()
-			.then((response) => { if (active) setSecurity(response); })
+			.then((response) => { if (active) setRequestState({ key: reload, security: response }); })
 			.catch((loadError: unknown) => {
 				if (!active) return;
-				setError(true);
+				setRequestState({ key: reload, error: true });
 				reportError('PROFILE_SECURITY_LOAD_FAILED', loadError);
-			})
-			.finally(() => { if (active) setLoading(false); });
+			});
 		return () => { active = false; };
 	}, [reload]);
 

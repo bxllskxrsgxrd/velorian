@@ -22,9 +22,12 @@ export function AdminUsersPage({ currentUser }: { currentUser: AuthUser }) {
 	const [search, setSearch] = useState('');
 	const [page, setPage] = useState(1);
 	const [reloadKey, setReloadKey] = useState(0);
-	const [result, setResult] = useState<AdminUsersResult | null>(null);
-	const [loading, setLoading] = useState(true);
-	const [loadError, setLoadError] = useState(false);
+	const [requestState, setRequestState] = useState<{ key: string; result?: AdminUsersResult; error?: boolean } | null>(null);
+	const requestKey = JSON.stringify([search, page, reloadKey]);
+	const current = requestState?.key === requestKey ? requestState : null;
+	const result = current?.result ?? null;
+	const loading = current === null;
+	const loadError = current?.error ?? false;
 	const [mutationError, setMutationError] = useState<string | null>(null);
 	const [pendingChange, setPendingChange] = useState<PendingRoleChange | null>(null);
 	const [updating, setUpdating] = useState(false);
@@ -32,22 +35,17 @@ export function AdminUsersPage({ currentUser }: { currentUser: AuthUser }) {
 
 	useEffect(() => {
 		let active = true;
-		setLoading(true);
-		setLoadError(false);
 		listAdminUsers({ search, page, pageSize: PAGE_SIZE })
 			.then((response) => {
-				if (active) setResult(response);
+				if (active) setRequestState({ key: requestKey, result: response });
 			})
 			.catch((error: unknown) => {
 				if (!active) return;
-				setLoadError(true);
+				setRequestState({ key: requestKey, error: true });
 				reportError('ADMIN_USERS_LOAD_FAILED', error, { search, page });
-			})
-			.finally(() => {
-				if (active) setLoading(false);
 			});
 		return () => { active = false; };
-	}, [page, reloadKey, search]);
+	}, [page, requestKey, search]);
 
 	function handleSearch(event: FormEvent) {
 		event.preventDefault();
@@ -61,10 +59,13 @@ export function AdminUsersPage({ currentUser }: { currentUser: AuthUser }) {
 		setMutationError(null);
 		try {
 			const response = await updateAdminUserRole(pendingChange.user.id, pendingChange.nextRole);
-			setResult((current) => current ? {
-				...current,
-				users: current.users.map((user) => user.id === response.user.id ? response.user : user),
-			} : current);
+			setRequestState((state) => state?.key === requestKey && state.result ? {
+				key: requestKey,
+				result: {
+					...state.result,
+					users: state.result.users.map((user) => user.id === response.user.id ? response.user : user),
+				},
+			} : state);
 			setPendingChange(null);
 			showToast(
 				pendingChange.nextRole === 'admin'

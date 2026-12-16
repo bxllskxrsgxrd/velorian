@@ -23,48 +23,48 @@ const STATUS_OPTIONS = [
 
 export function ProfileUsagePage() {
 	const [period, setPeriod] = useState<ProfilePeriod>('30d');
-	const [summary, setSummary] = useState<ProfileUsageSummary | null>(null);
-	const [summaryLoading, setSummaryLoading] = useState(true);
-	const [summaryError, setSummaryError] = useState(false);
+	const [summaryState, setSummaryState] = useState<{ key: string; summary?: ProfileUsageSummary; error?: boolean } | null>(null);
 	const [summaryReload, setSummaryReload] = useState(0);
-	const [history, setHistory] = useState<PaginatedResult<ProfileUsageEvent> | null>(null);
-	const [historyLoading, setHistoryLoading] = useState(true);
-	const [historyError, setHistoryError] = useState(false);
+	const [historyState, setHistoryState] = useState<{ key: string; history?: PaginatedResult<ProfileUsageEvent>; error?: boolean } | null>(null);
 	const [historyReload, setHistoryReload] = useState(0);
 	const [page, setPage] = useState(1);
 	const [model, setModel] = useState('');
 	const [purpose, setPurpose] = useState('');
 	const [status, setStatus] = useState<UsageStatus | ''>('');
+	const summaryKey = JSON.stringify([period, summaryReload]);
+	const historyKey = JSON.stringify([period, page, model, purpose, status, historyReload]);
+	const currentSummary = summaryState?.key === summaryKey ? summaryState : null;
+	const currentHistory = historyState?.key === historyKey ? historyState : null;
+	const summary = currentSummary?.summary ?? null;
+	const history = currentHistory?.history ?? null;
+	const summaryLoading = currentSummary === null;
+	const historyLoading = currentHistory === null;
+	const summaryError = currentSummary?.error ?? false;
+	const historyError = currentHistory?.error ?? false;
 
 	useEffect(() => {
 		let active = true;
-		setSummaryLoading(true);
-		setSummaryError(false);
 		getProfileUsage(period)
-			.then((result) => { if (active) setSummary(result); })
+			.then((result) => { if (active) setSummaryState({ key: summaryKey, summary: result }); })
 			.catch((error: unknown) => {
 				if (!active) return;
-				setSummaryError(true);
+				setSummaryState({ key: summaryKey, error: true });
 				reportError('PROFILE_USAGE_LOAD_FAILED', error, { period });
-			})
-			.finally(() => { if (active) setSummaryLoading(false); });
+			});
 		return () => { active = false; };
-	}, [period, summaryReload]);
+	}, [period, summaryKey]);
 
 	useEffect(() => {
 		let active = true;
-		setHistoryLoading(true);
-		setHistoryError(false);
 		getProfileUsageEvents({ period, page, pageSize: PAGE_SIZE, model, purpose, status })
-			.then((result) => { if (active) setHistory(result); })
+			.then((result) => { if (active) setHistoryState({ key: historyKey, history: result }); })
 			.catch((error: unknown) => {
 				if (!active) return;
-				setHistoryError(true);
+				setHistoryState({ key: historyKey, error: true });
 				reportError('PROFILE_USAGE_EVENTS_LOAD_FAILED', error, { period, page, model, purpose, status });
-			})
-			.finally(() => { if (active) setHistoryLoading(false); });
+			});
 		return () => { active = false; };
-	}, [historyReload, model, page, period, purpose, status]);
+	}, [historyKey, model, page, period, purpose, status]);
 
 	const modelOptions = useMemo(() => {
 		const models = new Map<string, string>();
