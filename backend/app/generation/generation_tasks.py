@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 
 from app.core.database import SessionLocal
-from app.generation.generation_runs import interrupt_orphaned_generation_runs
 from app.core.models import GenerationRun, GenerationRunStatus
 from app.core.observability import log_technical_event
 
@@ -32,14 +31,9 @@ def _log_interrupted_generation_runs(run_ids: list[str]) -> None:
 		finished_at = run.finished_at or run.updated_at
 		latency_ms = max(0.0, (finished_at - started_at).total_seconds() * 1000)
 		log_technical_event(
-			"warning",
-			"GENERATION_INTERRUPTED",
-			correlation_id=run.correlation_id,
-			run_id=run.id,
-			provider=run.provider,
-			model=run.model,
-			status=run.status.value,
-			latency_ms=round(latency_ms, 2),
+			"warning", "GENERATION_INTERRUPTED", correlation_id=run.correlation_id,
+			run_id=run.id, provider=run.provider, model=run.model,
+			status=run.status.value, latency_ms=round(latency_ms, 2),
 		)
 
 
@@ -270,7 +264,12 @@ class GenerationTaskManager:
 					task.result()
 			if pending:
 				logger.warning("Generation tasks still pending during shutdown: count=%s", len(pending))
-				_log_interrupted_generation_runs(interrupt_orphaned_generation_runs())
+				# A task waiting on SQL still owns its transaction. It will finalize
+				# after that call returns, or startup recovery will handle process loss.
+				# Do not mark it orphaned while it is still running.
+				self._active = {run_id: managed for run_id, managed in self._active.items()
+					if managed.task in pending}
+				return
 		self._active.clear()
 
 

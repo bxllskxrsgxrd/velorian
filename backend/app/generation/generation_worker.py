@@ -6,8 +6,10 @@ import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import TypeVar
 from uuid import uuid4
 
+import anyio
 from groq import APIStatusError
 from prometheus_client import Counter, Histogram
 from sqlalchemy import select, update, func
@@ -44,6 +46,8 @@ GENERATION_MAX_BUFFER_CHARS = max(32_768, settings.max_output_tokens * 16)
 GENERATION_TOTAL_TIMEOUT_SECONDS = settings.generation_total_timeout_seconds
 GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS = settings.generation_first_chunk_timeout_seconds
 GENERATION_IDLE_TIMEOUT_SECONDS = settings.generation_idle_timeout_seconds
+_GENERATION_DB_WRITE_LIMITER = anyio.CapacityLimiter(max(1, min(4, settings.database_pool_size)))
+_DbResult = TypeVar("_DbResult")
 
 AI_REQUESTS_TOTAL = Counter("velorian_ai_requests_total", "AI requests", ["status", "web_search"])
 AI_DURATION = Histogram("velorian_ai_request_duration_seconds", "AI request duration")
@@ -248,6 +252,27 @@ class ChatGenerationSpec:
 	prompt_version: str
 
 
+@dataclass(frozen=True)
+class _GenerationState:
+	status: GenerationRunStatus
+	error_code: str | None
+
+
+def _state_result(result: tuple[GenerationRun, bool]) -> tuple[_GenerationState, bool]:
+	run, changed = result
+	return _GenerationState(status=run.status, error_code=run.error_code), changed
+
+
+def _get_generation_state(user_id: str, run_id: str) -> _GenerationState:
+	run = get_generation_run(user_id=user_id, run_id=run_id)
+	return _GenerationState(status=run.status, error_code=run.error_code)
+
+
+async def _run_generation_db(operation: Callable[[], _DbResult]) -> _DbResult:
+	# AnyIO keeps cancellation pending until the worker returns; no SQL attempt is abandoned.
+	return await anyio.to_thread.run_sync(operation, limiter=_GENERATION_DB_WRITE_LIMITER)
+
+
 def _persist_generation_message(
 	assistant_message_id: str,
 	*,
@@ -339,6 +364,10 @@ def _finalize_generation_safely(
 		raise
 
 
+async def _finalize_generation_in_thread(**kwargs) -> tuple[_GenerationState, bool]:
+	return await _run_generation_db(lambda: _state_result(_finalize_generation_safely(**kwargs)))
+
+
 def _transient_generation_write_error(error: DBAPIError) -> bool:
 	"""Retry only SQLite contention and explicit PostgreSQL transaction failures."""
 	original = error.orig
@@ -368,7 +397,8 @@ async def _save_generation_draft(spec: ChatGenerationSpec, content: str, deadlin
 		attempt += 1
 		started = time.perf_counter()
 		try:
-			_persist_generation_message(spec.assistant_message_id, content=content, status="streaming")
+			await _run_generation_db(
+				lambda: _persist_generation_message(spec.assistant_message_id, content=content, status="streaming"))
 		except DBAPIError as error:
 			log_technical_event("warning", "GENERATION_DRAFT_SAVE_FAILED", run_id=spec.run_id,
 				correlation_id=spec.request_id, provider=spec.model.provider, model=spec.model.provider_model,
@@ -389,7 +419,7 @@ async def _finalize_generation_with_retries(**kwargs):
 	async def finalize():
 		nonlocal attempt
 		attempt += 1
-		return _finalize_generation_safely(**kwargs, save_attempt=attempt)
+		return await _finalize_generation_in_thread(**kwargs, save_attempt=attempt)
 	# Bound retry/backoff time; individual SQL calls retain the existing driver timeout.
 	return await _retry_generation_write(finalize, deadline=time.monotonic() + 0.5)
 
@@ -397,11 +427,14 @@ async def _finalize_generation_with_retries(**kwargs):
 async def _cleanup_unreferenced_generated_files(keys: list[str]) -> None:
 	if not keys:
 		return
-	try:
+	def referenced_keys() -> set[str]:
 		with SessionLocal() as db:
 			referenced = set(db.scalars(select(Attachment.storage_key).where(Attachment.storage_key.in_(keys))))
 			for column in (KnowledgeItem.storage_key, KnowledgeItem.current_storage_key):
 				referenced.update(db.scalars(select(column).where(column.in_(keys))))
+			return referenced
+	try:
+		referenced = await _run_generation_db(referenced_keys)
 	except Exception:
 		return  # Never delete files when commit outcome/reference checks are unavailable.
 	await delete_generated_files([key for key in keys if key not in referenced])
@@ -413,17 +446,24 @@ async def _complete_generation(spec: ChatGenerationSpec, answer: str, generated_
 		nonlocal attempt
 		attempt += 1
 		keys: list[str] = []
-		try:
+		def transaction() -> tuple[_GenerationState, bool]:
 			with SessionLocal() as db:
 				message = db.get(Message, spec.assistant_message_id)
 				conversation = db.get(Conversation, spec.conversation_id)
 				if message is None or conversation is None:
 					raise AppError(404, "GENERATION_TARGET_MISSING", "Сообщение генерации больше недоступно")
-				keys = await store_generated_files(db, spec.user_id, spec.conversation_id, message, generated_files)
+				# FileStorage is async; its I/O runs on this worker's loop while the
+				# transaction and all Session operations remain in this same thread.
+				if generated_files:
+					keys.extend(asyncio.run(store_generated_files(db, spec.user_id,
+						spec.conversation_id, message, generated_files)))
 				conversation.updated_at = utc_now()
-				run, changed = _finalize_generation_safely(user_id=spec.user_id, run_id=spec.run_id,
-						status=GenerationRunStatus.COMPLETED, assistant_content=answer, request_id=spec.request_id,
-						db=db, save_attempt=attempt, sequence=sequence)
+				return _state_result(_finalize_generation_safely(
+					user_id=spec.user_id, run_id=spec.run_id,
+					status=GenerationRunStatus.COMPLETED, assistant_content=answer,
+					request_id=spec.request_id, db=db, save_attempt=attempt, sequence=sequence))
+		try:
+			run, changed = await _run_generation_db(transaction)
 			await _cleanup_unreferenced_generated_files(keys)
 			return run, changed
 		except BaseException:
@@ -442,14 +482,14 @@ def _completed_message_payload(assistant_message_id: str) -> dict | None:
 		return _message_payload(message) if message is not None else None
 
 
-def _publish_persisted_generation_terminal(
+async def _publish_persisted_generation_terminal(
 	spec: ChatGenerationSpec,
-	run: GenerationRun,
+	run: _GenerationState,
 	publish: GenerationPublisher,
 	*,
 	fallback_message: str,
 ) -> None:
-	message_payload = _completed_message_payload(spec.assistant_message_id)
+	message_payload = await _run_generation_db(lambda: _completed_message_payload(spec.assistant_message_id))
 	if run.status == GenerationRunStatus.COMPLETED:
 		publish(_event(
 			"done",
@@ -471,7 +511,7 @@ def _publish_persisted_generation_terminal(
 	))
 
 
-def _generation_metric_status(run: GenerationRun) -> AIInteractionStatus:
+def _generation_metric_status(run: _GenerationState) -> AIInteractionStatus:
 	if run.status == GenerationRunStatus.COMPLETED:
 		return "success"
 	if run.status in {GenerationRunStatus.STOPPED, GenerationRunStatus.INTERRUPTED}:
@@ -565,7 +605,8 @@ async def _execute_chat_generation_impl(
 	error_stage = "start"
 	sequence = 0
 	try:
-		running_run, started_changed = start_generation_run(user_id=spec.user_id, run_id=spec.run_id)
+		running_run, started_changed = await _run_generation_db(
+			lambda: _state_result(start_generation_run(user_id=spec.user_id, run_id=spec.run_id)))
 		if started_changed:
 			log_technical_event(
 				"info",
@@ -684,7 +725,7 @@ async def _execute_chat_generation_impl(
 		error_stage = "finalization"
 		final_run, _changed = await _complete_generation(spec, answer, generated_files, sequence=sequence)
 		if final_run.status != GenerationRunStatus.COMPLETED:
-			_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация уже завершена другим действием")
+			await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация уже завершена другим действием")
 			return
 		completion_committed = True
 		error_stage = "post_completion"
@@ -715,12 +756,12 @@ async def _execute_chat_generation_impl(
 				correlation_id=spec.request_id,
 			)
 		AI_REQUESTS_TOTAL.labels("success", str(spec.web_search).lower()).inc()
-		_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=answer)
+		await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=answer)
 	except asyncio.CancelledError:
 		if completion_committed:
-			final_run = get_generation_run(user_id=spec.user_id, run_id=spec.run_id)
+			final_run = await _run_generation_db(lambda: _get_generation_state(spec.user_id, spec.run_id))
 			AI_REQUESTS_TOTAL.labels("success", str(spec.web_search).lower()).inc()
-			_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация завершена")
+			await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация завершена")
 			return
 		terminal_status = cancel_status()
 		if terminal_status not in {GenerationRunStatus.STOPPED, GenerationRunStatus.INTERRUPTED}:
@@ -750,7 +791,7 @@ async def _execute_chat_generation_impl(
 				latency_ms=round((time.perf_counter() - started) * 1000, 2),
 			)
 		AI_REQUESTS_TOTAL.labels(_generation_metric_status(final_run), str(spec.web_search).lower()).inc()
-		_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация остановлена")
+		await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация остановлена")
 	except DBAPIError as error:
 		if error_stage == "start":
 			log_technical_event("error", "GENERATION_START_FAILED", run_id=spec.run_id,
@@ -792,7 +833,7 @@ async def _execute_chat_generation_impl(
 				latency_ms=round((time.perf_counter() - started) * 1000, 2),
 			)
 		AI_REQUESTS_TOTAL.labels(_generation_metric_status(final_run), str(spec.web_search).lower()).inc()
-		_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=error.message)
+		await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=error.message)
 	except Exception as error:
 		code, message = _safe_ai_error(error)
 		provider_status = _provider_status_code(error)
@@ -834,6 +875,6 @@ async def _execute_chat_generation_impl(
 			sequence=sequence,
 		)
 		AI_REQUESTS_TOTAL.labels(_generation_metric_status(final_run), str(spec.web_search).lower()).inc()
-		_publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=message)
+		await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=message)
 	finally:
 		AI_DURATION.observe(time.perf_counter() - started)

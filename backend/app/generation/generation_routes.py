@@ -35,7 +35,7 @@ from app.generation.generation_runs import (
 	list_active_generation_runs,
 )
 from app.generation.generation_tasks import GENERATION_EVENT_QUEUE_SIZE, GenerationEvent, _event, generation_task_manager
-from app.generation.generation_worker import ChatGenerationSpec, _execute_chat_generation, _finalize_generation_safely
+from app.generation.generation_worker import ChatGenerationSpec, _execute_chat_generation, _finalize_generation_in_thread, _run_generation_db
 from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Message, User, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 from app.knowledge.rag import estimate_tokens
@@ -562,7 +562,9 @@ async def _start_chat(
 						continue
 					if generation_task_manager.has_task(current.id):
 						raise AppError(409, "GENERATION_ALREADY_ACTIVE", "В этой ветке уже выполняется генерация")
-					interrupt_orphaned_generation_runs(user_id=owner_id, conversation_id=chat_id, run_id=current.id)
+					current_run_id = current.id
+					await _run_generation_db(lambda: interrupt_orphaned_generation_runs(
+						user_id=owner_id, conversation_id=chat_id, run_id=current_run_id))
 					confirmed = get_generation_run_by_idempotency_key(user_id=owner_id, idempotency_key=current.idempotency_key)
 					if confirmed is None or confirmed.status in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING}:
 						raise AppError(503, "AI_SERVICE_ERROR", "Не удалось сохранить восстановление генерации")
@@ -770,7 +772,7 @@ async def _start_chat(
 	except asyncio.CancelledError:
 		db.rollback()
 		failed_assistant = db.get(Message, assistant_id)
-		_finalize_generation_safely(
+		await _finalize_generation_in_thread(
 			user_id=user.id,
 			run_id=generation_run.id,
 			status=GenerationRunStatus.INTERRUPTED,
@@ -780,7 +782,7 @@ async def _start_chat(
 		raise
 	except AppError as error:
 		db.rollback()
-		_finalize_generation_safely(
+		await _finalize_generation_in_thread(
 			user_id=user.id,
 			run_id=generation_run.id,
 			status=GenerationRunStatus.FAILED,
@@ -792,7 +794,7 @@ async def _start_chat(
 	except Exception as error:
 		db.rollback()
 		code, message = _safe_ai_error(error)
-		_finalize_generation_safely(
+		await _finalize_generation_in_thread(
 			user_id=user.id,
 			run_id=generation_run.id,
 			status=GenerationRunStatus.FAILED,
@@ -867,7 +869,7 @@ async def _stop_message_generation(message_id: str, user: User, db: Session):
 	await generation_task_manager.cancel(run.id, GenerationRunStatus.STOPPED)
 	assistant_message = db.get(Message, message_id)
 	managed_content = managed_snapshot.get("content") if managed_snapshot is not None else None
-	final_run, changed = _finalize_generation_safely(
+	final_run, changed = await _finalize_generation_in_thread(
 		user_id=user.id,
 		run_id=run.id,
 		status=GenerationRunStatus.STOPPED,
@@ -888,5 +890,7 @@ async def _stop_message_generation(message_id: str, user: User, db: Session):
 			model=run.model,
 			status=final_run.status.value,
 		)
-	final_run = get_generation_run(user_id=user.id, run_id=run.id)
-	return {"generation": {"id": final_run.id, "status": final_run.status.value, "messageId": message_id}}
+	final_user_id, final_run_id = user.id, run.id
+	final_status = await _run_generation_db(
+		lambda: get_generation_run(user_id=final_user_id, run_id=final_run_id).status)
+	return {"generation": {"id": final_run_id, "status": final_status.value, "messageId": message_id}}
