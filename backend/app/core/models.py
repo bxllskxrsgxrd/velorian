@@ -3,7 +3,7 @@ from decimal import Decimal
 from enum import Enum
 from uuid import uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum as SQLAlchemyEnum, Float, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum as SQLAlchemyEnum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -50,11 +50,12 @@ class User(Base):
 	)
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
-	conversations: Mapped[list["Conversation"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+	conversations: Mapped[list["Conversation"]] = relationship(back_populates="user", cascade="all, delete-orphan", foreign_keys="Conversation.user_id")
+	projects: Mapped[list["Project"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 	ratings: Mapped[list["MessageRating"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 	knowledge_items: Mapped[list["KnowledgeItem"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 	knowledge_approaches: Mapped[list["KnowledgeApproach"]] = relationship(back_populates="user", cascade="all, delete-orphan")
-	structured_memory_items: Mapped[list["StructuredMemoryItem"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+	structured_memory_items: Mapped[list["StructuredMemoryItem"]] = relationship(back_populates="user", cascade="all, delete-orphan", foreign_keys="StructuredMemoryItem.user_id")
 
 
 class RoleChangeAudit(Base):
@@ -138,17 +139,39 @@ class ActivityEvent(Base):
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
+class Project(Base):
+	__tablename__ = "projects"
+	__table_args__ = (
+		UniqueConstraint("user_id", "id", name="uq_projects_user_id"),
+		Index("ix_projects_user_updated", "user_id", "updated_at"),
+	)
+
+	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+	user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+	name: Mapped[str] = mapped_column(String(160))
+	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+	updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+	archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+	user: Mapped[User] = relationship(back_populates="projects")
+
+
 class Conversation(Base):
 	__tablename__ = "conversations"
+	__table_args__ = (
+		ForeignKeyConstraint(["user_id", "project_id"], ["projects.user_id", "projects.id"], name="fk_conversations_owner_project"),
+		Index("ix_conversations_user_project_updated", "user_id", "project_id", "updated_at"),
+	)
 
 	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
 	user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+	project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 	title: Mapped[str] = mapped_column(String(160), default="Новый чат")
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 	updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 	deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
-	user: Mapped[User] = relationship(back_populates="conversations")
+	user: Mapped[User] = relationship(back_populates="conversations", foreign_keys=[user_id])
 	messages: Mapped[list["Message"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
 	attachments: Mapped[list["Attachment"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
 	branch_summaries: Mapped[list["BranchSummary"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
@@ -247,7 +270,9 @@ class BranchSummary(Base):
 class StructuredMemoryItem(Base):
 	__tablename__ = "structured_memory_items"
 	__table_args__ = (
-		UniqueConstraint("user_id", "category", "name", name="uq_structured_memory_user_category_name"),
+		ForeignKeyConstraint(["user_id", "project_id"], ["projects.user_id", "projects.id"], name="fk_structured_memory_owner_project"),
+		CheckConstraint("scope IN ('global', 'project', 'unassigned')", name="ck_structured_memory_scope"),
+		CheckConstraint("(scope = 'project' AND project_id IS NOT NULL) OR (scope IN ('global', 'unassigned') AND project_id IS NULL)", name="ck_structured_memory_scope_project"),
 		CheckConstraint(
 			"category IN ('project', 'preferences', 'decisions')",
 			name="ck_structured_memory_category",
@@ -258,10 +283,19 @@ class StructuredMemoryItem(Base):
 			name="ck_structured_memory_name",
 		),
 		Index("ix_structured_memory_user_category", "user_id", "category"),
+		Index("ix_structured_memory_scope", "user_id", "scope", "project_id", "category"),
+		Index("uq_structured_memory_global_name", "user_id", "category", "name", unique=True,
+			sqlite_where=text("scope = 'global' AND name IS NOT NULL"), postgresql_where=text("scope = 'global' AND name IS NOT NULL")),
+		Index("uq_structured_memory_unassigned_name", "user_id", "category", "name", unique=True,
+			sqlite_where=text("scope = 'unassigned' AND name IS NOT NULL"), postgresql_where=text("scope = 'unassigned' AND name IS NOT NULL")),
+		Index("uq_structured_memory_project_name", "user_id", "project_id", "category", "name", unique=True,
+			sqlite_where=text("scope = 'project' AND name IS NOT NULL"), postgresql_where=text("scope = 'project' AND name IS NOT NULL")),
 	)
 
 	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
 	user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+	scope: Mapped[str] = mapped_column(String(16), default="unassigned", server_default="unassigned")
+	project_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 	category: Mapped[str] = mapped_column(String(16))
 	name: Mapped[str | None] = mapped_column(String(160), nullable=True)
 	value: Mapped[object] = mapped_column(JSON)
@@ -272,7 +306,7 @@ class StructuredMemoryItem(Base):
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 	updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
-	user: Mapped[User] = relationship(back_populates="structured_memory_items")
+	user: Mapped[User] = relationship(back_populates="structured_memory_items", foreign_keys=[user_id])
 
 
 class MemoryExtractionRun(Base):

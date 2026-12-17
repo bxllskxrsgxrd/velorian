@@ -39,8 +39,23 @@ def init_database() -> None:
 
 	existing_tables = [table for name, table in Base.metadata.tables.items() if name not in {"message_ratings", "knowledge_items"}]
 	Base.metadata.create_all(bind=engine, tables=existing_tables)
-	with engine.begin() as connection:
-		run_migrations(connection)
+	if engine.dialect.name == "sqlite":
+		# SQLite cannot replace legacy UNIQUE/FK constraints while child tables are
+		# protected. Disable FK enforcement only around the transactional rebuild.
+		with engine.connect() as connection:
+			connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+			connection.commit()
+			try:
+				with connection.begin():
+					run_migrations(connection)
+					if connection.execute(text("PRAGMA foreign_key_check")).first():
+						raise RuntimeError("Database foreign key violation after migration")
+			finally:
+				connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+				connection.commit()
+	else:
+		with engine.begin() as connection:
+			run_migrations(connection)
 	columns = {column["name"] for column in inspect(engine).get_columns("messages")}
 	boolean_default = "1" if engine.dialect.name == "sqlite" else "TRUE"
 	statements = {

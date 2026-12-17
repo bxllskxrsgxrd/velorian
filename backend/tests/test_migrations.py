@@ -71,8 +71,9 @@ def test_cumulative_memory_migrations_preserve_populated_sqlite(tmp_path, starti
 				"generation_runs", "users"}
 			assert "ix_memory_extraction_runs_user_id" in {index["name"] for index in inspector.get_indexes("memory_extraction_runs")}
 			assert "ck_memory_extraction_runs_status" in {check["name"] for check in inspector.get_check_constraints("memory_extraction_runs")}
-			assert "uq_structured_memory_user_category_name" in {
-				constraint["name"] for constraint in inspector.get_unique_constraints("structured_memory_items")}
+			assert {"uq_structured_memory_global_name", "uq_structured_memory_unassigned_name",
+				"uq_structured_memory_project_name"} <= {
+				index["name"] for index in inspector.get_indexes("structured_memory_items")}
 		from app.core import database
 		from sqlalchemy.orm import Session
 		monkeypatch.setattr(database, "engine", engine)

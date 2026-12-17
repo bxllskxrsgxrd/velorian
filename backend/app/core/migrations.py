@@ -249,6 +249,75 @@ def _add_memory_provenance(connection: Connection) -> None:
 			connection.execute(text(f"ALTER TABLE structured_memory_items ADD COLUMN {name} {kind}"))
 
 
+def _add_projects_and_memory_scopes(connection: Connection) -> None:
+	"""Add owner-checked project references and preserve legacy Memory as unassigned."""
+	from app.core.database import Base
+
+	conversation_columns = {column["name"] for column in inspect(connection).get_columns("conversations")}
+	memory_columns = {column["name"] for column in inspect(connection).get_columns("structured_memory_items")}
+	if connection.dialect.name == "sqlite":
+		if ("project_id" not in conversation_columns or "scope" not in memory_columns) and connection.scalar(text("PRAGMA foreign_keys")):
+			raise RuntimeError("SQLite project migration requires foreign_keys=OFF before the transaction")
+	Base.metadata.tables["projects"].create(connection, checkfirst=True)
+	if connection.dialect.name == "sqlite":
+		if "project_id" not in conversation_columns:
+			connection.execute(text("""CREATE TABLE conversations_p1 (
+				id VARCHAR(36) PRIMARY KEY, user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				project_id VARCHAR(36), title VARCHAR(160) NOT NULL, created_at DATETIME NOT NULL,
+				updated_at DATETIME NOT NULL, deleted_at DATETIME,
+				CONSTRAINT fk_conversations_owner_project FOREIGN KEY (user_id, project_id)
+				REFERENCES projects(user_id, id))"""))
+			connection.execute(text("""INSERT INTO conversations_p1
+				(id, user_id, project_id, title, created_at, updated_at, deleted_at)
+				SELECT id, user_id, NULL, title, created_at, updated_at, deleted_at FROM conversations"""))
+			connection.execute(text("DROP TABLE conversations"))
+			connection.execute(text("ALTER TABLE conversations_p1 RENAME TO conversations"))
+			for index in Base.metadata.tables["conversations"].indexes:
+				index.create(connection, checkfirst=True)
+		if "scope" not in memory_columns:
+			connection.execute(text("""CREATE TABLE structured_memory_items_p1 (
+				id VARCHAR(36) PRIMARY KEY, user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				scope VARCHAR(16) NOT NULL DEFAULT 'unassigned', project_id VARCHAR(36),
+				category VARCHAR(16) NOT NULL, name VARCHAR(160), value JSON NOT NULL,
+				source_message_id VARCHAR(36), source_generation_run_id VARCHAR(36), source_created_at DATETIME,
+				created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+				CONSTRAINT ck_structured_memory_scope CHECK (scope IN ('global', 'project', 'unassigned')),
+				CONSTRAINT ck_structured_memory_scope_project CHECK ((scope = 'project' AND project_id IS NOT NULL)
+					OR (scope IN ('global', 'unassigned') AND project_id IS NULL)),
+				CONSTRAINT ck_structured_memory_category CHECK (category IN ('project', 'preferences', 'decisions')),
+				CONSTRAINT ck_structured_memory_name CHECK ((category = 'decisions' AND name IS NULL)
+					OR (category IN ('project', 'preferences') AND name IS NOT NULL)),
+				CONSTRAINT fk_structured_memory_owner_project FOREIGN KEY (user_id, project_id)
+				REFERENCES projects(user_id, id))"""))
+			connection.execute(text("""INSERT INTO structured_memory_items_p1
+				(id, user_id, scope, project_id, category, name, value, source_message_id,
+				source_generation_run_id, source_created_at, created_at, updated_at)
+				SELECT id, user_id, 'unassigned', NULL, category, name, value, source_message_id,
+				source_generation_run_id, source_created_at, created_at, updated_at FROM structured_memory_items"""))
+			connection.execute(text("DROP TABLE structured_memory_items"))
+			connection.execute(text("ALTER TABLE structured_memory_items_p1 RENAME TO structured_memory_items"))
+			for index in Base.metadata.tables["structured_memory_items"].indexes:
+				index.create(connection, checkfirst=True)
+		if connection.execute(text("PRAGMA foreign_key_check")).first():
+			raise RuntimeError("SQLite foreign key violation after project migration")
+		return
+
+	if "project_id" not in conversation_columns:
+		connection.execute(text("ALTER TABLE conversations ADD COLUMN project_id VARCHAR(36)"))
+		connection.execute(text("ALTER TABLE conversations ADD CONSTRAINT fk_conversations_owner_project FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id)"))
+		for index in Base.metadata.tables["conversations"].indexes:
+			index.create(connection, checkfirst=True)
+	if "scope" not in memory_columns:
+		connection.execute(text("ALTER TABLE structured_memory_items ADD COLUMN scope VARCHAR(16) NOT NULL DEFAULT 'unassigned'"))
+		connection.execute(text("ALTER TABLE structured_memory_items ADD COLUMN project_id VARCHAR(36)"))
+		connection.execute(text("ALTER TABLE structured_memory_items DROP CONSTRAINT uq_structured_memory_user_category_name"))
+		connection.execute(text("ALTER TABLE structured_memory_items ADD CONSTRAINT ck_structured_memory_scope CHECK (scope IN ('global', 'project', 'unassigned'))"))
+		connection.execute(text("ALTER TABLE structured_memory_items ADD CONSTRAINT ck_structured_memory_scope_project CHECK ((scope = 'project' AND project_id IS NOT NULL) OR (scope IN ('global', 'unassigned') AND project_id IS NULL))"))
+		connection.execute(text("ALTER TABLE structured_memory_items ADD CONSTRAINT fk_structured_memory_owner_project FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id)"))
+		for index in Base.metadata.tables["structured_memory_items"].indexes:
+			index.create(connection, checkfirst=True)
+
+
 MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20260825_01_ratings_and_knowledge", _create_ratings_and_knowledge),
 	("20260825_02_storage_keys", _add_storage_keys),
@@ -271,6 +340,7 @@ MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20261118_02_generation_runs", _create_generation_runs),
 	("20261217_01_memory_provenance", _add_memory_provenance),
 	("20261217_02_memory_extraction_runs", _create_memory_extraction_runs),
+	("20261217_03_projects_memory_scopes", _add_projects_and_memory_scopes),
 )
 
 

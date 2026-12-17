@@ -11,7 +11,7 @@ from typing import Literal, TypeVar
 
 import anyio
 
-from sqlalchemy import select, or_
+from sqlalchemy import select, or_, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.orm import Session
@@ -398,7 +398,7 @@ def retrieve_relevant_memory(
 		return []
 	items = list(db.scalars(
 		select(StructuredMemoryItem)
-		.where(StructuredMemoryItem.user_id == user_id)
+		.where(StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.scope == "unassigned")
 		.order_by(StructuredMemoryItem.updated_at.desc(), StructuredMemoryItem.id),
 	))
 	scored: list[tuple[float, int, StructuredMemoryItem]] = []
@@ -439,7 +439,7 @@ def retrieve_relevant_memory(
 def read_user_memory(db: Session, user_id: str) -> StructuredMemory:
 	items = list(db.scalars(
 		select(StructuredMemoryItem)
-		.where(StructuredMemoryItem.user_id == user_id)
+		.where(StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.scope == "unassigned")
 		.order_by(StructuredMemoryItem.created_at, StructuredMemoryItem.id)
 	))
 	project: dict[str, object] = {}
@@ -472,6 +472,7 @@ def _upsert_named_memory(
 		normalized_name = normalize_preference_name(normalized_name)
 		matches = [entry for entry in db.scalars(select(StructuredMemoryItem).where(
 			StructuredMemoryItem.user_id == user_id,
+			StructuredMemoryItem.scope == "unassigned",
 			StructuredMemoryItem.category == category,
 		)) if entry.name is not None and normalize_preference_name(entry.name) == normalized_name]
 		if len(matches) > 1:
@@ -480,6 +481,7 @@ def _upsert_named_memory(
 	else:
 		item = db.scalar(select(StructuredMemoryItem).where(
 			StructuredMemoryItem.user_id == user_id,
+			StructuredMemoryItem.scope == "unassigned",
 			StructuredMemoryItem.category == category,
 			StructuredMemoryItem.name == normalized_name,
 		))
@@ -488,17 +490,18 @@ def _upsert_named_memory(
 	name_to_write = item.name if item is not None else normalized_name
 	provenance = _source_values(user_id, source)
 	insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-	statement = insert(StructuredMemoryItem).values(user_id=user_id, category=category,
+	statement = insert(StructuredMemoryItem).values(user_id=user_id, scope="unassigned", category=category,
 		name=name_to_write, value=value, **provenance)
 	condition = StructuredMemoryItem.source_created_at.is_(None)
 	if source is not None:
 		condition = or_(condition, StructuredMemoryItem.source_created_at < source.created_at)
 	db.execute(statement.on_conflict_do_update(
 		index_elements=["user_id", "category", "name"],
+		index_where=text("scope = 'unassigned' AND name IS NOT NULL"),
 		set_=dict(value=value, updated_at=utc_now(), **provenance), where=condition,
 	))
 	item = db.scalar(select(StructuredMemoryItem).where(
-		StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.category == category,
+		StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.scope == "unassigned", StructuredMemoryItem.category == category,
 		StructuredMemoryItem.name == name_to_write,
 	).execution_options(populate_existing=True))
 	if commit:
