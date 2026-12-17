@@ -1,4 +1,11 @@
+from uuid import uuid4
+
+import pytest
 from sqlalchemy import create_engine, inspect, text
+
+from app.core.database import Base
+from app.core import models  # noqa: F401 - register the complete schema
+from app.core.migrations import MIGRATIONS, run_migrations
 
 from app.core.migrations import (
 	_add_user_logins,
@@ -9,6 +16,75 @@ from app.core.migrations import (
 	_add_memory_provenance,
 	_create_memory_extraction_runs,
 )
+
+
+@pytest.mark.parametrize("starting_schema", ["new", "before_provenance", "after_provenance"])
+def test_cumulative_memory_migrations_preserve_populated_sqlite(tmp_path, starting_schema, monkeypatch):
+	engine = create_engine(f"sqlite:///{tmp_path / 'cumulative-memory.db'}")
+	ids = {name: str(uuid4()) for name in ("user", "conversation", "message", "run", "memory", "usage")}
+	try:
+		with engine.begin() as connection:
+			Base.metadata.create_all(connection)
+			run_migrations(connection)
+			if starting_schema != "new":
+				connection.execute(text("DROP TABLE memory_extraction_runs"))
+				connection.execute(text("DELETE FROM schema_migrations WHERE version = '20261217_02_memory_extraction_runs'"))
+			if starting_schema == "before_provenance":
+				for column in ("source_message_id", "source_generation_run_id", "source_created_at"):
+					connection.execute(text(f"ALTER TABLE structured_memory_items DROP COLUMN {column}"))
+				connection.execute(text("DELETE FROM schema_migrations WHERE version = '20261217_01_memory_provenance'"))
+			connection.execute(text("INSERT INTO users (id, email, login, password_hash, role, created_at) "
+				"VALUES (:id, 'synthetic@example.test', 'synthetic', 'test-only', 'user', CURRENT_TIMESTAMP)"), {"id": ids["user"]})
+			connection.execute(text("INSERT INTO conversations (id, user_id, title, created_at, updated_at) "
+				"VALUES (:id, :user_id, 'Synthetic', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+				{"id": ids["conversation"], "user_id": ids["user"]})
+			connection.execute(text("INSERT INTO messages (id, conversation_id, role, content, status, search_mode, is_active, created_at) "
+				"VALUES (:id, :conversation_id, 'user', 'Synthetic', 'done', 'none', 1, CURRENT_TIMESTAMP)"),
+				{"id": ids["message"], "conversation_id": ids["conversation"]})
+			connection.execute(text("INSERT INTO generation_runs (id, user_id, conversation_id, branch_anchor_message_id, "
+				"idempotency_key, status, created_at, updated_at) VALUES (:id, :user_id, :conversation_id, "
+				":message_id, 'synthetic-key', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+				{"id": ids["run"], "user_id": ids["user"], "conversation_id": ids["conversation"], "message_id": ids["message"]})
+			connection.execute(text("INSERT INTO structured_memory_items (id, user_id, category, name, value, created_at, updated_at) "
+				"VALUES (:id, :user_id, 'preferences', 'language', :value, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+				{"id": ids["memory"], "user_id": ids["user"], "value": '"ru"'})
+			connection.execute(text("INSERT INTO ai_usage_events (id, user_id, conversation_id, purpose, task_type, provider, "
+				"model, prompt_version, status, latency_ms, created_at) VALUES (:id, :user_id, :conversation_id, "
+				"'chat', 'generation', 'groq', 'mock', 'test', 'success', 1, CURRENT_TIMESTAMP)"),
+				{"id": ids["usage"], "user_id": ids["user"], "conversation_id": ids["conversation"]})
+		with engine.begin() as connection:
+			run_migrations(connection)
+			run_migrations(connection)
+			assert len(connection.execute(text("SELECT version FROM schema_migrations")).all()) == len(MIGRATIONS)
+			assert not connection.execute(text("SELECT generation_run_id FROM memory_extraction_runs")).first()
+			for table, key in (("users", "user"), ("conversations", "conversation"), ("messages", "message"),
+				("generation_runs", "run"), ("structured_memory_items", "memory"), ("ai_usage_events", "usage")):
+				assert connection.scalar(text(f"SELECT id FROM {table} WHERE id = :id"), {"id": ids[key]}) == ids[key]
+			assert connection.execute(text("SELECT value, source_message_id, source_generation_run_id, "
+				"source_created_at FROM structured_memory_items WHERE id = :id"), {"id": ids["memory"]}).one() == ('"ru"', None, None, None)
+			inspector = inspect(connection)
+			assert {column["name"] for column in inspector.get_columns("memory_extraction_runs")} == {
+				"generation_run_id", "user_id", "status", "created_at", "started_at", "finished_at", "error_code"}
+			assert set(inspector.get_pk_constraint("memory_extraction_runs")["constrained_columns"]) == {
+				"generation_run_id"}
+			assert {fk["referred_table"] for fk in inspector.get_foreign_keys("memory_extraction_runs")} == {
+				"generation_runs", "users"}
+			assert "ix_memory_extraction_runs_user_id" in {index["name"] for index in inspector.get_indexes("memory_extraction_runs")}
+			assert "ck_memory_extraction_runs_status" in {check["name"] for check in inspector.get_check_constraints("memory_extraction_runs")}
+			assert "uq_structured_memory_user_category_name" in {
+				constraint["name"] for constraint in inspector.get_unique_constraints("structured_memory_items")}
+		from app.core import database
+		from sqlalchemy.orm import Session
+		monkeypatch.setattr(database, "engine", engine)
+		database.init_database()
+		database.init_database()
+		with Session(engine) as session:
+			item = session.get(models.StructuredMemoryItem, ids["memory"])
+			assert item is not None and item.value == "ru"
+			assert item.source_message_id is None and item.source_generation_run_id is None
+			assert session.query(models.MemoryExtractionRun).count() == 0
+	finally:
+		engine.dispose()
 
 
 def test_memory_provenance_preserves_legacy_rows_and_is_idempotent(tmp_path):

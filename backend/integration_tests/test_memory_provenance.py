@@ -1,37 +1,23 @@
 """PostgreSQL-only Memory checks using the existing isolated service configuration."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-import shutil
 import threading
 from uuid import uuid4
 
-import psycopg
-from psycopg import sql
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
+from sqlalchemy.orm import Session
 
-from conftest import PG, SCHEMA, TEST_DIR
-
-
-@pytest.fixture(scope='session', autouse=True)
-def isolated_services():
-    # Override the shared PostgreSQL/S3 fixture: these tests need no storage bucket.
+@pytest.fixture(scope='module', autouse=True)
+def memory_schema(isolated_services):
+    # The suite-wide fixture owns the isolated schema and bucket.
     from app.core.database import Base, engine
     from app.core import models  # noqa: F401
-    with psycopg.connect(**PG) as connection:
-        connection.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(SCHEMA)))
-    try:
-        assert engine.dialect.name == 'postgresql'
-        Base.metadata.create_all(engine)
-        from app.core.migrations import run_migrations
-        with engine.begin() as connection:
-            run_migrations(connection)
-        yield
-    finally:
-        engine.dispose()
-        with psycopg.connect(**PG) as connection:
-            connection.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(SCHEMA)))
-        shutil.rmtree(TEST_DIR, ignore_errors=True)
+    assert engine.dialect.name == 'postgresql'
+    Base.metadata.create_all(engine)
+    from app.core.migrations import run_migrations
+    with engine.begin() as connection:
+        run_migrations(connection)
 
 
 def test_pg_legacy_memory_migration():
@@ -54,6 +40,68 @@ def test_pg_legacy_memory_migration():
             row = connection.execute(text('SELECT * FROM structured_memory_items')).one()
             assert tuple(row) == ('legacy', {'language': 'ru'}, None, None, None)
         finally:
+            connection.execute(text(f'DROP SCHEMA {schema} CASCADE'))
+
+
+@pytest.mark.parametrize('starting_schema', ['new', 'before_provenance', 'after_provenance'])
+def test_pg_cumulative_memory_migrations_preserve_populated_schema(starting_schema):
+    from app.core.database import Base, engine
+    from app.core.migrations import MIGRATIONS, run_migrations
+    from app.core.models import StructuredMemoryItem
+    schema = 'memory_acceptance_' + uuid4().hex
+    ids = {name: str(uuid4()) for name in ('user', 'conversation', 'message', 'run', 'memory', 'usage')}
+    with engine.begin() as connection:
+        connection.execute(text(f'CREATE SCHEMA {schema}'))
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(f'SET LOCAL search_path TO {schema}'))
+            Base.metadata.create_all(connection)
+            run_migrations(connection)
+            if starting_schema != 'new':
+                connection.execute(text('DROP TABLE memory_extraction_runs'))
+                connection.execute(text("DELETE FROM schema_migrations WHERE version = '20261217_02_memory_extraction_runs'"))
+            if starting_schema == 'before_provenance':
+                for column in ('source_message_id', 'source_generation_run_id', 'source_created_at'):
+                    connection.execute(text(f'ALTER TABLE structured_memory_items DROP COLUMN {column}'))
+                connection.execute(text("DELETE FROM schema_migrations WHERE version = '20261217_01_memory_provenance'"))
+            connection.execute(text("INSERT INTO users (id, email, login, password_hash, role, created_at) "
+                "VALUES (:id, 'synthetic@example.test', 'synthetic', 'test-only', 'user', CURRENT_TIMESTAMP)"), {'id': ids['user']})
+            connection.execute(text("INSERT INTO conversations (id, user_id, title, created_at, updated_at) "
+                "VALUES (:id, :user_id, 'Synthetic', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+                {'id': ids['conversation'], 'user_id': ids['user']})
+            connection.execute(text("INSERT INTO messages (id, conversation_id, role, content, status, search_mode, is_active, created_at) "
+                "VALUES (:id, :conversation_id, 'user', 'Synthetic', 'done', 'none', TRUE, CURRENT_TIMESTAMP)"),
+                {'id': ids['message'], 'conversation_id': ids['conversation']})
+            connection.execute(text("INSERT INTO generation_runs (id, user_id, conversation_id, branch_anchor_message_id, "
+                "idempotency_key, status, created_at, updated_at) VALUES (:id, :user_id, :conversation_id, "
+                ":message_id, 'synthetic-key', 'completed', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+                {'id': ids['run'], 'user_id': ids['user'], 'conversation_id': ids['conversation'], 'message_id': ids['message']})
+            connection.execute(text("INSERT INTO structured_memory_items (id, user_id, category, name, value, created_at, updated_at) "
+                "VALUES (:id, :user_id, 'preferences', 'language', CAST(:value AS JSON), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"),
+                {'id': ids['memory'], 'user_id': ids['user'], 'value': '"ru"'})
+            connection.execute(text("INSERT INTO ai_usage_events (id, user_id, conversation_id, purpose, task_type, provider, "
+                "model, prompt_version, status, latency_ms, created_at) VALUES (:id, :user_id, :conversation_id, "
+                "'chat', 'generation', 'groq', 'mock', 'test', 'success', 1, CURRENT_TIMESTAMP)"),
+                {'id': ids['usage'], 'user_id': ids['user'], 'conversation_id': ids['conversation']})
+        with engine.begin() as connection:
+            connection.execute(text(f'SET LOCAL search_path TO {schema}'))
+            run_migrations(connection)
+            run_migrations(connection)
+            assert len(connection.execute(text('SELECT version FROM schema_migrations')).all()) == len(MIGRATIONS)
+            assert not connection.execute(text('SELECT generation_run_id FROM memory_extraction_runs')).first()
+            for table, key in (('users', 'user'), ('conversations', 'conversation'), ('messages', 'message'),
+                               ('generation_runs', 'run'), ('structured_memory_items', 'memory'), ('ai_usage_events', 'usage')):
+                assert connection.scalar(text(f'SELECT id FROM {table} WHERE id = :id'), {'id': ids[key]}) == ids[key]
+            with Session(bind=connection) as session:
+                item = session.get(StructuredMemoryItem, ids['memory'])
+                assert item is not None
+                assert item.source_message_id is None and item.source_generation_run_id is None and item.source_created_at is None
+            inspector = inspect(connection)
+            assert inspector.get_pk_constraint('memory_extraction_runs')['constrained_columns'] == ['generation_run_id']
+            assert {fk['referred_table'] for fk in inspector.get_foreign_keys('memory_extraction_runs')} == {'users', 'generation_runs'}
+            assert 'ix_memory_extraction_runs_user_id' in {index['name'] for index in inspector.get_indexes('memory_extraction_runs')}
+    finally:
+        with engine.begin() as connection:
             connection.execute(text(f'DROP SCHEMA {schema} CASCADE'))
 
 

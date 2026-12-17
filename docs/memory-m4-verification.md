@@ -1,5 +1,87 @@
 # Memory M.4: concurrency and idempotency
 
+## M.4.1c intermediate acceptance (2026-12-17)
+
+At `75702a6c3355` the full isolated backend suite passed **428/428**, including
+the OpenAPI snapshot (with the four administrative analytics additions) and the
+HTTP/NDJSON examples. The isolated PostgreSQL/S3 suite passed **40/40**. No
+frontend files changed relative to `main`, so the previously successful frontend
+tests, lint, and build were not repeated. `git diff --check` passed. The first
+attempts exposed only mistakes in new acceptance tests (an Inspector assertion and
+a duplicate schema fixture); corrected tests passed. No application regression was
+found.
+
+The new migration cases cover a fresh schema, a populated schema before M.4.1a,
+and a populated schema after M.4.1a, on both SQLite and PostgreSQL. Running the
+complete migration list twice preserves synthetic users, conversations, messages,
+GenerationRuns, Memory, and AI Usage. SQLite additionally reruns the database
+startup initializer twice. SQLAlchemy can read the upgraded Memory row; its three
+source fields remain NULL. The extraction receipt table starts empty, with the
+GenerationRun primary key, user/GenerationRun cascade foreign keys, status check,
+and user index. The named Memory uniqueness constraint remains in place. No
+historical extraction receipt is backfilled or enqueued. Existing Memory tests
+cover new eligible runs, legacy skipping, source freshness, concurrent claims,
+atomic patch/receipt completion, rollback, replay, restart, cancellation, queue
+limits, and done before extraction. The PostgreSQL tests exercise concurrent
+upserts and receipt claims with independent sessions; all AI calls use mocks.
+
+The durable claim is deliberately at most once for a run. A process crash after
+claiming can leave an extraction unperformed; startup marks processing as
+interrupted, without automatic replay. This preserves the no-duplicate-call
+policy but does not guarantee eventual extraction. Provenance from simultaneous
+source timestamps remains conservatively ambiguous as described below.
+
+### Local migration and recovery procedure
+
+The current local `.env` selects SQLite at
+`/Users/apple/Desktop/velorian/backend/data/velorian.db` and local uploads at
+`/Users/apple/Desktop/velorian/backend/data/uploads`. The default URL in
+`app/core/config.py` also points into `backend/data`, but an environment override
+can change this; a relative SQLite URL is resolved from the process working
+directory. Check the effective `DATABASE_URL` and `UPLOAD_DIR` before backup.
+For the **current** SQLite/local-storage configuration, copying all of
+`backend/data` while the backend is stopped includes the database, any SQLite
+WAL/SHM sidecars, and uploads. It is insufficient if either path is moved outside
+that directory or storage changes to S3. This acceptance did not read or migrate
+the working database.
+
+Stop all backend processes before backup, manual migration, or restore. From the
+repository root, create a backup outside the repository:
+
+```sh
+cd backend
+backup_dir="$HOME/velorian-backups/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$backup_dir"
+cp -a data "$backup_dir/data"
+```
+
+Keep `backup_dir` available for recovery. The exact manual command to apply all
+pending migrations to the **configured local database** is:
+
+```sh
+cd backend
+.venv/bin/python -c 'from app.core.database import engine
+from app.core.migrations import run_migrations
+with engine.begin() as connection:
+    run_migrations(connection)'
+```
+
+`init_database()` already applies pending migrations at backend startup, so the
+manual command is optional. Back up before the first startup with new code. To
+restore the saved SQLite database and local files, stop the backend again and use
+the same `backup_dir` from above:
+
+```sh
+cd backend
+replaced_dir="../velorian-data-before-restore-$(date +%Y%m%d-%H%M%S)"
+mv data "$replaced_dir"
+cp -a "$backup_dir/data" data
+```
+
+Keep `replaced_dir` until the restored application is verified. A PostgreSQL
+installation needs its own consistent database backup and restore procedure; a
+copy of `backend/data` does not cover PostgreSQL.
+
 ## M.4.1b update: durable extraction receipts
 
 Migration `20261217_02_memory_extraction_runs` creates `memory_extraction_runs`.
