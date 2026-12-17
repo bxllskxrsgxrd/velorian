@@ -100,3 +100,14 @@ def test_report_style_alias_is_recalled_across_languages(db: Session):
 	db.commit()
 
 	assert legacy in retrieve_relevant_memory(db, user.id, "Какой формат отчётов я предпочитаю?")
+
+
+def test_legacy_uppercase_preference_keeps_global_search_priority(db: Session):
+	user = User(email="case-memory@example.com", login="case-memory", password_hash="hash")
+	db.add(user)
+	db.commit()
+	preference = StructuredMemoryItem(user_id=user.id, category="preferences", name="LANGUAGE", value="ru")
+	db.add(preference)
+	db.commit()
+	upsert_project_memory(db, user.id, "language", "Python")
+	assert retrieve_relevant_memory(db, user.id, "language", limit=1) == [preference]

@@ -34,7 +34,7 @@ from app.core.errors import AppError
 from app.generation.generation_runs import InvalidGenerationRunTransition, finalize_generation_run, get_generation_run, start_generation_run
 from app.generation.generation_tasks import GenerationPublisher, _event
 from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
-from app.chat.memory import run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory
+from app.chat.memory import AmbiguousPreferenceError, run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory, validate_memory_patch
 from app.chat.memory_tasks import MemoryJob, memory_task_manager
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
@@ -113,16 +113,7 @@ MEMORY_EXTRACTION_PROMPT_VERSION = "memory_extraction:v1"
 
 
 def _parse_memory_patch(content: str) -> dict[str, dict[str, object] | list[object]]:
-	patch = json.loads(content)
-	if not isinstance(patch, dict) or set(patch) != {"project", "preferences", "decisions"}:
-		raise ValueError("Memory patch must contain exactly project, preferences, and decisions")
-	if not isinstance(patch["project"], dict) or not isinstance(patch["preferences"], dict):
-		raise ValueError("Named memory categories must be objects")
-	if not isinstance(patch["decisions"], list):
-		raise ValueError("Memory decisions must be an array")
-	if any(not isinstance(name, str) or not name.strip() for name in [*patch["project"], *patch["preferences"]]):
-		raise ValueError("Memory names must be non-empty strings")
-	return patch
+	return validate_memory_patch(json.loads(content))
 
 
 async def _extract_memory_patch(
@@ -227,7 +218,10 @@ async def _extract_and_store_memory(
 				for name, value in project.items():
 					upsert_project_memory(db, user_id, name, value, commit=False)
 				for name, value in preferences.items():
-					upsert_preference_memory(db, user_id, name, value, commit=False)
+					try:
+						upsert_preference_memory(db, user_id, name, value, commit=False)
+					except AmbiguousPreferenceError:
+						logger.warning("Memory preference skipped: reason=ambiguous_existing_entries")
 				existing_memory = read_user_memory(db, user_id)
 				existing_decisions = existing_memory["decisions"]
 				assert isinstance(existing_decisions, list)

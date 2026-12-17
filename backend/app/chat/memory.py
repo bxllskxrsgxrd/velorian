@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import re
 from collections.abc import Callable
 from contextlib import suppress
@@ -117,6 +118,92 @@ _PREFERENCE_NAME_ALIASES = {
 	"report_style": "response_style",
 }
 
+MAX_MEMORY_NAME_LENGTH = 64
+MAX_MEMORY_STRING_LENGTH = 512
+MAX_MEMORY_DECISION_LENGTH = 512
+MAX_MEMORY_STRUCTURED_LENGTH = 2048
+MAX_MEMORY_VALUE_DEPTH = 3
+MAX_MEMORY_PATCH_FACTS = 20
+
+
+class AmbiguousPreferenceError(ValueError):
+	pass
+
+
+def normalize_preference_name(name: str) -> str:
+	canonical = name.strip().casefold()
+	return _PREFERENCE_NAME_ALIASES.get(canonical, canonical)
+
+
+def _valid_memory_value(value: object, *, depth: int = 0) -> bool:
+	if value is None:
+		return False
+	if isinstance(value, str):
+		return bool(value.strip()) and len(value) <= MAX_MEMORY_STRING_LENGTH
+	if isinstance(value, (bool, int)):
+		return True
+	if isinstance(value, float):
+		return math.isfinite(value)
+	if depth >= MAX_MEMORY_VALUE_DEPTH:
+		return False
+	if isinstance(value, list):
+		return bool(value) and all(_valid_memory_value(item, depth=depth + 1) for item in value)
+	if isinstance(value, dict):
+		return bool(value) and all(
+			isinstance(key, str) and bool(key.strip()) and len(key) <= MAX_MEMORY_NAME_LENGTH
+			and _valid_memory_value(item, depth=depth + 1)
+			for key, item in value.items()
+		)
+	return False
+
+
+def validate_memory_patch(patch: object) -> StructuredMemory:
+	"""Keep independently valid facts from the extractor's untrusted JSON."""
+	if not isinstance(patch, dict) or set(patch) != {"project", "preferences", "decisions"}:
+		raise ValueError("Invalid memory patch structure")
+	project_source = patch["project"] if isinstance(patch["project"], dict) else {}
+	preferences_source = patch["preferences"] if isinstance(patch["preferences"], dict) else {}
+	decisions_source = patch["decisions"] if isinstance(patch["decisions"], list) else []
+	if len(project_source) + len(preferences_source) + len(decisions_source) > MAX_MEMORY_PATCH_FACTS:
+		raise ValueError("Memory patch fact limit exceeded")
+	project: dict[str, object] = {}
+	preferences: dict[str, object] = {}
+	preference_values: dict[str, str] = {}
+	conflicting_preferences: set[str] = set()
+	decisions: list[object] = []
+	for name, value in project_source.items():
+		if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_MEMORY_NAME_LENGTH:
+			continue
+		if not _valid_memory_value(value):
+			continue
+		if len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) > MAX_MEMORY_STRUCTURED_LENGTH:
+			continue
+		project[name.strip()] = value
+	for name, value in preferences_source.items():
+		if not isinstance(name, str):
+			continue
+		canonical = normalize_preference_name(name)
+		if not canonical or len(canonical) > MAX_MEMORY_NAME_LENGTH or not _valid_memory_value(value):
+			continue
+		encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+		if len(encoded) > MAX_MEMORY_STRUCTURED_LENGTH:
+			continue
+		if canonical in conflicting_preferences:
+			continue
+		if canonical in preferences and preference_values[canonical] != encoded:
+			conflicting_preferences.add(canonical)
+			del preferences[canonical]
+			del preference_values[canonical]
+			continue
+		preferences[canonical] = value
+		preference_values[canonical] = encoded
+	for decision in decisions_source:
+		if not _valid_memory_value(decision):
+			continue
+		if isinstance(decision, str) or len(json.dumps(decision, ensure_ascii=False, separators=(",", ":"))) <= MAX_MEMORY_DECISION_LENGTH:
+			decisions.append(decision)
+	return {"project": project, "preferences": preferences, "decisions": decisions}
+
 
 def should_extract_memory(user_message: str) -> bool:
 	text = " ".join(user_message.split())
@@ -161,7 +248,7 @@ def retrieve_relevant_memory(
 			for query_term in query_terms
 			if any(_memory_terms_match(query_term, term) for term in value_terms)
 		)
-		if item.category == "preferences" and item.name in _GLOBAL_PREFERENCE_NAMES:
+		if item.category == "preferences" and item.name is not None and normalize_preference_name(item.name) in _GLOBAL_PREFERENCE_NAMES:
 			score += 0.5
 		if score > 0:
 			scored.append((score, recency_rank, item))
@@ -201,12 +288,20 @@ def _upsert_named_memory(
 	if not normalized_name:
 		raise ValueError("Memory name must not be empty")
 	if category == "preferences":
-		normalized_name = _PREFERENCE_NAME_ALIASES.get(normalized_name.casefold(), normalized_name)
-	item = db.scalar(select(StructuredMemoryItem).where(
-		StructuredMemoryItem.user_id == user_id,
-		StructuredMemoryItem.category == category,
-		StructuredMemoryItem.name == normalized_name,
-	))
+		normalized_name = normalize_preference_name(normalized_name)
+		matches = [entry for entry in db.scalars(select(StructuredMemoryItem).where(
+			StructuredMemoryItem.user_id == user_id,
+			StructuredMemoryItem.category == category,
+		)) if entry.name is not None and normalize_preference_name(entry.name) == normalized_name]
+		if len(matches) > 1:
+			raise AmbiguousPreferenceError("Multiple existing preference names normalize to one key")
+		item = matches[0] if matches else None
+	else:
+		item = db.scalar(select(StructuredMemoryItem).where(
+			StructuredMemoryItem.user_id == user_id,
+			StructuredMemoryItem.category == category,
+			StructuredMemoryItem.name == normalized_name,
+		))
 	if item is None:
 		item = StructuredMemoryItem(
 			user_id=user_id,
