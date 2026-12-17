@@ -189,6 +189,18 @@ _PREFERENCE_NAME_ALIASES = {
 	"report_style": "response_style",
 }
 
+# Only complete, context-bound technology values are interchangeable.
+_MEMORY_VALUE_ALIASES = {
+	("project", "database"): {"postgres": "postgresql", "postgresql": "postgresql"},
+	("project", "frontend"): {"react": "react", "react.js": "react"},
+	("project", "programming_language"): {"js": "javascript", "javascript": "javascript"},
+}
+_CASE_INSENSITIVE_PROJECT_NAMES = {"database", "frontend", "programming_language"}
+_CASE_INSENSITIVE_PREFERENCE_VALUES = {
+	"answer_length", "format", "language", "response_style", "tone", "verbosity",
+}
+_PLAIN_MEMORY_TEXT = re.compile(r"[^\W\d_]{3,}(?:[ \t]+[^\W\d_]{3,})*", re.UNICODE)
+
 MAX_MEMORY_NAME_LENGTH = 64
 MAX_MEMORY_STRING_LENGTH = 512
 MAX_MEMORY_DECISION_LENGTH = 512
@@ -344,6 +356,36 @@ def _memory_terms_match(left: str, right: str) -> bool:
 	return shared >= 5 and left[:shared] == right[:shared]
 
 
+def _memory_fingerprint(item: StructuredMemoryItem) -> tuple[str, str | None, str] | None:
+	"""Conservative, read-only identity; unclear values remain separate."""
+	category = item.category
+	if category == "preferences" and item.name is not None:
+		name = normalize_preference_name(item.name)
+	elif category == "project" and item.name is not None:
+		name = item.name.strip()
+		if name.casefold() in _CASE_INSENSITIVE_PROJECT_NAMES:
+			name = name.casefold()
+	elif category == "decisions":
+		name = None
+	else:
+		return None
+	value = item.value
+	if isinstance(value, str):
+		alias = _MEMORY_VALUE_ALIASES.get((category, name), {}).get(value.strip(" \t").casefold())
+		if alias is not None:
+			value = alias
+		elif _PLAIN_MEMORY_TEXT.fullmatch(value.strip(" \t")):
+			value = " ".join(value.split())
+			if category == "preferences" and name in _CASE_INSENSITIVE_PREFERENCE_VALUES:
+				value = value.casefold()
+	try:
+		encoded = json.dumps(value, ensure_ascii=False, sort_keys=True,
+			separators=(",", ":"), allow_nan=False)
+	except (TypeError, ValueError):
+		return None
+	return category, name, encoded
+
+
 def retrieve_relevant_memory(
 	db: Session,
 	user_id: str,
@@ -380,7 +422,18 @@ def retrieve_relevant_memory(
 		if score > 0:
 			scored.append((score, recency_rank, item))
 	scored.sort(key=lambda match: (-match[0], match[1]))
-	return [item for _, _, item in scored[:limit]]
+	selected: list[StructuredMemoryItem] = []
+	seen: set[tuple[str, str | None, str]] = set()
+	for _, _, item in scored:
+		fingerprint = _memory_fingerprint(item)
+		if fingerprint is not None:
+			if fingerprint in seen:
+				continue
+			seen.add(fingerprint)
+		selected.append(item)
+		if len(selected) >= limit:
+			break
+	return selected
 
 
 def read_user_memory(db: Session, user_id: str) -> StructuredMemory:

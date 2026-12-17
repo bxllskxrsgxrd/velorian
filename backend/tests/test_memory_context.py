@@ -79,6 +79,33 @@ def test_chat_context_includes_only_relevant_user_memory(authenticated_client, c
 	assert tokens["total_tokens"] <= chat_context.settings.chat_context_budget
 
 
+def test_chat_context_uses_deduplicated_memory_within_same_budget(authenticated_client, monkeypatch, caplog):
+	conversation_id = authenticated_client.post(
+		"/api/conversations", json={"title": "Deduplicated memory"},
+	).json()["conversation"]["id"]
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	query = "React frontend database PostgreSQL backend FastAPI"
+	with SessionLocal() as db:
+		database = upsert_project_memory(db, user_id, "database", "PostgreSQL")
+		backend = upsert_project_memory(db, user_id, "backend", "FastAPI")
+		add_memory_decision(db, user_id, "Use React for frontend")
+		decision = add_memory_decision(db, user_id, "Use  React for frontend")
+		memory_content = chat_context._format_structured_memory_context([database, backend, decision])
+		budget = (chat_context.estimate_tokens(chat_context.CHAT_PROMPT)
+			+ chat_context.estimate_tokens(query) + chat_context.estimate_tokens(memory_content))
+		monkeypatch.setattr(chat_context, "settings", replace(chat_context.settings, chat_context_budget=budget))
+		current = Message(conversation_id=conversation_id, role="user", content=query)
+		db.add(current)
+		db.commit()
+		with caplog.at_level("INFO", logger="uvicorn.error"):
+			context, _, _, _ = chat_context.build_chat_context(db, conversation_id, user_id, query, current)
+	assert [message["content"] for message in context if message["content"].startswith(
+		chat_context.STRUCTURED_MEMORY_CONTEXT_PREFIX)] == [memory_content]
+	context_log = next(record.getMessage() for record in reversed(caplog.records)
+		if record.getMessage().startswith("AI context size "))
+	assert _context_token_values(context_log)["total_tokens"] <= budget
+
+
 def test_chat_context_without_relevant_memory_is_unchanged(authenticated_client, caplog):
 	conversation_id = authenticated_client.post(
 		"/api/conversations", json={"title": "No relevant memory"},
