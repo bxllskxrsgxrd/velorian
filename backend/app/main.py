@@ -42,6 +42,7 @@ from app.knowledge.knowledge import (
 from app.core.models import Conversation, Message, User, utc_now
 from app.core.observability import configure_observability_logging, drain_observability_writes, log_technical_event
 from app.auth.profile import router as profile_router
+from app.projects.routes import router as projects_router
 from app.chat.ratings import router as ratings_router
 from app.documents.storage import get_file_storage
 
@@ -149,6 +150,7 @@ app.include_router(ratings_router)
 app.include_router(knowledge_router)
 app.include_router(approaches_router)
 app.include_router(chat_attachments_router)
+app.include_router(projects_router)
 app.add_middleware(
 	CORSMiddleware,
 	allow_origins=list(settings.cors_origins),

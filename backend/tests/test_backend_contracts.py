@@ -13,9 +13,25 @@ BASELINE = Path(__file__).resolve().parents[2] / "docs/backend-architecture/stag
 def test_openapi_matches_stage_1():
 	baseline = json.loads((BASELINE / "openapi.json").read_text(encoding="utf-8"))
 	current = app.openapi()
-	additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity"}
+	admin_additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity"}
+	project_additions = {
+		"/api/projects": {"get", "post"},
+		"/api/projects/{project_id}": {"get", "patch"},
+		"/api/projects/{project_id}/archive": {"post"},
+		"/api/projects/{project_id}/restore": {"post"},
+	}
+	additions = admin_additions | set(project_additions)
 	assert set(current["paths"]) == set(baseline["paths"]) | additions
-	assert {**current, "paths": {path: value for path, value in current["paths"].items() if path not in additions}} == baseline
+	for path, methods in project_additions.items():
+		assert set(current["paths"][path]) == methods
+	assert set(current["components"]["schemas"]) - set(baseline["components"]["schemas"]) == {"ProjectNamePayload"}
+	assert {**current,
+		"paths": {path: value for path, value in current["paths"].items() if path not in additions},
+		"components": {**current["components"], "schemas": {
+			name: schema for name, schema in current["components"]["schemas"].items()
+			if name != "ProjectNamePayload"
+		}},
+	} == baseline
 
 
 def test_http_examples_match_stage_1(client, monkeypatch):
