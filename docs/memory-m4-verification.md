@@ -1,5 +1,60 @@
 # Memory M.4: concurrency and idempotency
 
+## M.4.1a update: fact freshness is protected
+
+Migration `20261217_01_memory_provenance` adds nullable `source_message_id`,
+`source_generation_run_id`, and `source_created_at` to `structured_memory_items`.
+Legacy rows keep their original contents and NULL provenance. These are historical
+references without foreign keys, so deleting a source conversation/message neither
+deletes Memory nor erases its freshness guard. User deletion retains its existing
+cascade behavior. Sources that no longer exist cannot authorize new writes.
+
+The background worker resolves a completed GenerationRun's original user message
+and validates its role, conversation, and user ownership inside its own SQL worker
+session. Only independent scalar metadata reaches the Memory upsert. Neither AI
+output nor prompts/context contain provenance. Retry/edit use the new source user
+messages already created by the existing routes.
+
+SQLite and PostgreSQL use `INSERT ... ON CONFLICT DO UPDATE ... WHERE` for named
+facts. The same statement checks provenance and writes the value: only a strictly
+newer source `Message.created_at` may replace a sourced value. A newer confirmation
+of the same value advances provenance. Reprocessing the same source is a no-op for
+that named fact. A confirmed source may upgrade a legacy row; standalone writes
+without provenance may create/update legacy facts but cannot overwrite sourced
+ones. Stale keys are skipped independently of other keys in an atomic patch.
+New decisions carry provenance and keep existing accumulation/exact deduplication.
+
+Timestamps use UTC with the database's existing microsecond precision. Different
+messages with identical timestamps are ambiguous: keep the already stored sourced
+fact, without sorting random UUIDs. This is deliberately conservative and does not
+claim a total order for simultaneous source statements. Changing message timestamps
+after extraction is not an ordering mechanism.
+
+The reverse-completion regression below now expects the newer value to survive.
+Verification: the final SQLite profile passed **159 tests**, followed by **1**
+additional UTC/microsecond regression. The PostgreSQL-only isolated run passed
+**3 tests**: legacy migration and concurrent upserts for both absent and existing
+keys. All temporary schemas, container, and compose network were removed; S3 was
+not started. The work did not apply migrations to a working user database.
+
+Apply the migration manually from the repository root, using your intended local
+environment configuration:
+
+```sh
+cd backend
+.venv/bin/python -c 'from app.core.database import engine
+from app.core.migrations import run_migrations
+with engine.begin() as connection:
+    run_migrations(connection)'
+```
+
+The command is documented only; it was not run against the local user database.
+Durable MemoryJob dispatch/processing deduplication remains **M.4.1b**. AI Usage is
+not a Memory commit receipt. This stage does not suppress repeated extractor calls
+on internal replay, add a processing ledger, or implement fact-version history.
+
+## Historical M.4 verification
+
 Base: `549df32902e7a9a753aaa39e7cfb899067bc265e`, branch `fix/memory-reliability`.
 Tests use isolated SQLite, independent read sessions, mock AI providers, and explicit
 asyncio events. No production data or external services are used.

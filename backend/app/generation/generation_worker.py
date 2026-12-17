@@ -34,7 +34,7 @@ from app.core.errors import AppError
 from app.generation.generation_runs import InvalidGenerationRunTransition, finalize_generation_run, get_generation_run, start_generation_run
 from app.generation.generation_tasks import GenerationPublisher, _event
 from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
-from app.chat.memory import AmbiguousPreferenceError, run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory, validate_memory_patch
+from app.chat.memory import AmbiguousPreferenceError, run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory, validate_memory_patch, resolve_memory_source
 from app.chat.memory_tasks import MemoryJob, memory_task_manager
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
@@ -194,6 +194,7 @@ async def _extract_and_store_memory(
 	*,
 	conversation_id: str | None = None,
 	correlation_id: str | None = None,
+	source_generation_run_id: str | None = None,
 ) -> None:
 	if not should_extract_memory(user_message):
 		return
@@ -211,6 +212,7 @@ async def _extract_and_store_memory(
 		with SessionLocal() as db:
 			commit_attempted = False
 			try:
+				source = resolve_memory_source(db, user_id, source_generation_run_id) if source_generation_run_id else None
 				project = patch["project"]
 				preferences = patch["preferences"]
 				decisions = patch["decisions"]
@@ -218,10 +220,10 @@ async def _extract_and_store_memory(
 				if not project and not preferences and not decisions:
 					return
 				for name, value in project.items():
-					upsert_project_memory(db, user_id, name, value, commit=False)
+					upsert_project_memory(db, user_id, name, value, commit=False, source=source)
 				for name, value in preferences.items():
 					try:
-						upsert_preference_memory(db, user_id, name, value, commit=False)
+						upsert_preference_memory(db, user_id, name, value, commit=False, source=source)
 					except AmbiguousPreferenceError:
 						logger.warning("Memory preference skipped: reason=ambiguous_existing_entries")
 				existing_memory = read_user_memory(db, user_id)
@@ -229,7 +231,7 @@ async def _extract_and_store_memory(
 				assert isinstance(existing_decisions, list)
 				for decision in decisions:
 					if decision not in existing_decisions:
-						add_memory_decision(db, user_id, decision, commit=False)
+						add_memory_decision(db, user_id, decision, commit=False, source=source)
 						existing_decisions.append(decision)
 				commit_attempted = True
 				db.commit()
@@ -245,7 +247,8 @@ async def _extract_and_store_memory(
 
 async def _process_memory_job(job: MemoryJob) -> None:
 	await _extract_and_store_memory(job.user_id, job.text,
-		conversation_id=job.conversation_id, correlation_id=job.correlation_id)
+		conversation_id=job.conversation_id, correlation_id=job.correlation_id,
+		source_generation_run_id=job.run_id)
 
 
 @dataclass(frozen=True)

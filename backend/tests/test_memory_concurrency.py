@@ -15,10 +15,18 @@ from app.core.models import GenerationRunStatus
 from app.providers import chat_providers
 from test_independent_generations import _seed_generation, _spec
 from test_memory_extraction import FakeGroq, MemoryExtractionCompletions
+from test_memory_provenance import make_source
 
 
 def patch(value):
     return {'project': {}, 'preferences': {'language': value}, 'decisions': ['Use SQLite']}
+
+
+def sourced_job(key, user, conversation, text):
+    with SessionLocal() as db:
+        source = make_source(db, user, datetime.now(timezone.utc), conversation_id=conversation)
+        db.commit()
+    return MemoryJob(source.generation_run_id, user, conversation, key, text)
 
 
 def test_reprocessing_completed_generation_does_not_call_ai_again(authenticated_client, monkeypatch):
@@ -103,6 +111,9 @@ def test_serialized_persistence_deduplicates_decisions_and_isolates_users(authen
         fresh.commit()
         conversation, other_conversation = [item.id for item in conversations]
     old, new, independent = 'Запомни старый язык', 'Запомни новый язык', 'Запомни другой язык'
+    jobs = [sourced_job(key, owner, conv, text) for key, owner, conv, text in (
+        ('old', user_id, conversation, old), ('new', user_id, conversation, new),
+        ('other', other_id, other_conversation, independent))]
     async def scenario():
         entered, release, other_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
         order = []
@@ -117,14 +128,14 @@ def test_serialized_persistence_deduplicates_decisions_and_isolates_users(authen
         manager = MemoryTaskManager()
         async def process(job):
             await worker._process_memory_job(job)
-            order.append(job.run_id)
+            order.append(job.correlation_id)
             if job.user_id == other_id:
                 other_done.set()
         try:
-            assert manager.submit(MemoryJob('old', user_id, conversation, 'old', old), process)
+            assert manager.submit(jobs[0], process)
             await asyncio.wait_for(entered.wait(), 2)
-            assert manager.submit(MemoryJob('new', user_id, conversation, 'new', new), process)
-            assert manager.submit(MemoryJob('other', other_id, other_conversation, 'other', independent), process)
+            assert manager.submit(jobs[1], process)
+            assert manager.submit(jobs[2], process)
             await asyncio.wait_for(other_done.wait(), 2)
             assert order == ['other']
             with SessionLocal() as fresh:
@@ -152,10 +163,11 @@ def test_failed_extraction_does_not_block_next_job(authenticated_client, monkeyp
     provider = MemoryExtractionCompletions({succeeding: patch('new')}, failing_messages={failing})
     monkeypatch.setattr(chat_providers, 'client', FakeGroq(provider))
     conversation = authenticated_client.post('/api/conversations', json={'title': 'Failure'}).json()['conversation']['id']
+    jobs = [sourced_job(key, user_id, conversation, text) for key, text in [('failed', failing), ('success', succeeding)]]
     async def scenario():
         manager = MemoryTaskManager()
-        for key, text in [('failed', failing), ('success', succeeding)]:
-            manager.submit(MemoryJob(key, user_id, conversation, key, text), worker._process_memory_job)
+        for job in jobs:
+            manager.submit(job, worker._process_memory_job)
         await manager.drain()
         assert not manager._active and not manager._pending
         assert len(provider.extraction_calls) == 2
@@ -174,9 +186,9 @@ def test_finished_memory_job_replay_characterizes_missing_durable_dedup(authenti
     text = 'Запомни язык Python'
     provider = MemoryExtractionCompletions({text: patch('Python')})
     monkeypatch.setattr(chat_providers, 'client', FakeGroq(provider))
+    job = sourced_job('same-request', user_id, conversation, text)
     async def scenario():
         manager = MemoryTaskManager()
-        job = MemoryJob('same-run', user_id, conversation, 'same-request', text)
         snapshots = []
         for _ in range(2):
             assert manager.submit(job, worker._process_memory_job)
@@ -196,8 +208,8 @@ def test_finished_memory_job_replay_characterizes_missing_durable_dedup(authenti
     asyncio.run(scenario())
 
 
-def test_reverse_generation_completion_characterizes_missing_fact_provenance(authenticated_client, monkeypatch):
-    """Known M.4.1 limitation: FIFO by completion cannot order source messages."""
+def test_reverse_generation_completion_preserves_newer_source(authenticated_client, monkeypatch):
+    """Source message chronology must win over generation completion order."""
     old_ids, new_ids = _seed_generation(authenticated_client), _seed_generation(authenticated_client)
     old, new = 'Запомни старый язык', 'Запомни новый язык'
     with SessionLocal() as db:
@@ -233,8 +245,7 @@ def test_reverse_generation_completion_characterizes_missing_fact_provenance(aut
             await old_task
             await manager.drain()
         with SessionLocal() as fresh:
-            # Explicit characterization of a defect, not a desired freshness guarantee.
-            assert read_user_memory(fresh, old_ids['user_id']) == patch('old')
+            assert read_user_memory(fresh, old_ids['user_id']) == patch('new')
             assert all(fresh.get(GenerationRun, ids['run_id']).status == GenerationRunStatus.COMPLETED
                 for ids in (old_ids, new_ids))
         assert len(provider.stream_calls) == len(provider.extraction_calls) == 2

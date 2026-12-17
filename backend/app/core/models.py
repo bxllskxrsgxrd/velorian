@@ -265,6 +265,10 @@ class StructuredMemoryItem(Base):
 	category: Mapped[str] = mapped_column(String(16))
 	name: Mapped[str | None] = mapped_column(String(160), nullable=True)
 	value: Mapped[object] = mapped_column(JSON)
+	# Historical references intentionally survive source conversation deletion.
+	source_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	source_generation_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	source_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 	updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 

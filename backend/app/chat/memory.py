@@ -6,15 +6,18 @@ from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Literal, TypeVar
 
 import anyio
 
-from sqlalchemy import select
+from sqlalchemy import select, or_
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.orm import Session
 
 from app.knowledge.knowledge_retrieval import search_terms
-from app.core.models import StructuredMemoryItem, utc_now
+from app.core.models import StructuredMemoryItem, Conversation, Message, GenerationRun, GenerationRunStatus, utc_now
 from app.core.config import settings
 from app.core.database import SessionLocal
 
@@ -44,6 +47,38 @@ class MemoryEntry:
 	category: str
 	name: str | None
 	value: object
+
+
+@dataclass(frozen=True)
+class MemorySource:
+	user_id: str
+	message_id: str
+	generation_run_id: str
+	created_at: datetime
+
+
+def resolve_memory_source(db: Session, user_id: str, run_id: str) -> MemorySource:
+	row = db.execute(select(Message.id, Message.created_at).join(
+		GenerationRun, GenerationRun.branch_anchor_message_id == Message.id
+	).join(Conversation, Conversation.id == Message.conversation_id).where(
+		GenerationRun.id == run_id, GenerationRun.user_id == user_id,
+		GenerationRun.status == GenerationRunStatus.COMPLETED,
+		GenerationRun.conversation_id == Conversation.id,
+		Conversation.user_id == user_id, Message.role == "user",
+	)).one_or_none()
+	if row is None:
+		raise ValueError("Unconfirmed memory source")
+	timestamp = row.created_at
+	timestamp = timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp.astimezone(timezone.utc)
+	return MemorySource(user_id, row.id, run_id, timestamp)
+
+
+def _source_values(user_id: str, source: MemorySource | None) -> dict:
+	if source is not None and source.user_id != user_id:
+		raise ValueError("Invalid memory source owner")
+	return dict(source_message_id=source.message_id if source else None,
+		source_generation_run_id=source.generation_run_id if source else None,
+		source_created_at=source.created_at if source else None)
 
 
 async def retrieve_relevant_memory_async(user_id: str, query: str) -> list[MemoryEntry]:
@@ -375,6 +410,7 @@ def _upsert_named_memory(
 	value: object,
 	*,
 	commit: bool = True,
+	source: MemorySource | None = None,
 ) -> StructuredMemoryItem:
 	normalized_name = name.strip()
 	if not normalized_name:
@@ -394,32 +430,39 @@ def _upsert_named_memory(
 			StructuredMemoryItem.category == category,
 			StructuredMemoryItem.name == normalized_name,
 		))
-	if item is None:
-		item = StructuredMemoryItem(
-			user_id=user_id,
-			category=category,
-			name=normalized_name,
-			value=value,
-		)
-		db.add(item)
-	else:
-		item.value = value
-		item.updated_at = utc_now()
+	# A single conflict-aware SQL statement performs the freshness check while
+	# holding the database write lock, including the concurrent-insert case.
+	name_to_write = item.name if item is not None else normalized_name
+	provenance = _source_values(user_id, source)
+	insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+	statement = insert(StructuredMemoryItem).values(user_id=user_id, category=category,
+		name=name_to_write, value=value, **provenance)
+	condition = StructuredMemoryItem.source_created_at.is_(None)
+	if source is not None:
+		condition = or_(condition, StructuredMemoryItem.source_created_at < source.created_at)
+	db.execute(statement.on_conflict_do_update(
+		index_elements=["user_id", "category", "name"],
+		set_=dict(value=value, updated_at=utc_now(), **provenance), where=condition,
+	))
+	item = db.scalar(select(StructuredMemoryItem).where(
+		StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.category == category,
+		StructuredMemoryItem.name == name_to_write,
+	).execution_options(populate_existing=True))
 	if commit:
 		db.commit()
 	return item
 
 
-def upsert_project_memory(db: Session, user_id: str, name: str, value: object, *, commit: bool = True) -> StructuredMemoryItem:
-	return _upsert_named_memory(db, user_id, "project", name, value, commit=commit)
+def upsert_project_memory(db: Session, user_id: str, name: str, value: object, *, commit: bool = True, source: MemorySource | None = None) -> StructuredMemoryItem:
+	return _upsert_named_memory(db, user_id, "project", name, value, commit=commit, source=source)
 
 
-def upsert_preference_memory(db: Session, user_id: str, name: str, value: object, *, commit: bool = True) -> StructuredMemoryItem:
-	return _upsert_named_memory(db, user_id, "preferences", name, value, commit=commit)
+def upsert_preference_memory(db: Session, user_id: str, name: str, value: object, *, commit: bool = True, source: MemorySource | None = None) -> StructuredMemoryItem:
+	return _upsert_named_memory(db, user_id, "preferences", name, value, commit=commit, source=source)
 
 
-def add_memory_decision(db: Session, user_id: str, value: object, *, commit: bool = True) -> StructuredMemoryItem:
-	item = StructuredMemoryItem(user_id=user_id, category="decisions", name=None, value=value)
+def add_memory_decision(db: Session, user_id: str, value: object, *, commit: bool = True, source: MemorySource | None = None) -> StructuredMemoryItem:
+	item = StructuredMemoryItem(user_id=user_id, category="decisions", name=None, value=value, **_source_values(user_id, source))
 	db.add(item)
 	if commit:
 		db.commit()

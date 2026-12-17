@@ -6,7 +6,21 @@ from app.core.migrations import (
 	_create_generation_runs,
 	_create_observability_events,
 	_create_role_change_audits,
+	_add_memory_provenance,
 )
+
+
+def test_memory_provenance_preserves_legacy_rows_and_is_idempotent(tmp_path):
+	engine = create_engine(f"sqlite:///{tmp_path / 'memory-legacy.db'}")
+	with engine.begin() as connection:
+		connection.execute(text("CREATE TABLE structured_memory_items (id VARCHAR(36) PRIMARY KEY, value JSON)"))
+		connection.execute(text('INSERT INTO structured_memory_items (id, value) VALUES (:id, :value)'),
+			{"id": "legacy", "value": '{"language":"ru"}'})
+		_add_memory_provenance(connection)
+		_add_memory_provenance(connection)
+		assert connection.execute(text("SELECT * FROM structured_memory_items")).one() == (
+			"legacy", '{"language":"ru"}', None, None, None)
+	engine.dispose()
 
 
 def test_add_user_logins_backfills_unique_values_for_existing_accounts(tmp_path):

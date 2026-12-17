@@ -235,6 +235,15 @@ def _create_generation_runs(connection: Connection) -> None:
 	Base.metadata.tables["generation_runs"].create(bind=connection, checkfirst=True)
 
 
+def _add_memory_provenance(connection: Connection) -> None:
+	columns = {column["name"] for column in inspect(connection).get_columns("structured_memory_items")}
+	timestamp = "TIMESTAMP WITH TIME ZONE" if connection.dialect.name == "postgresql" else "DATETIME"
+	for name, kind in (("source_message_id", "VARCHAR(36)"),
+		("source_generation_run_id", "VARCHAR(36)"), ("source_created_at", timestamp)):
+		if name not in columns:
+			connection.execute(text(f"ALTER TABLE structured_memory_items ADD COLUMN {name} {kind}"))
+
+
 MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20260825_01_ratings_and_knowledge", _create_ratings_and_knowledge),
 	("20260825_02_storage_keys", _add_storage_keys),
@@ -255,6 +264,7 @@ MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20261117_02_role_change_audits", _create_role_change_audits),
 	("20261118_01_observability_events", _create_observability_events),
 	("20261118_02_generation_runs", _create_generation_runs),
+	("20261217_01_memory_provenance", _add_memory_provenance),
 )
 
 
