@@ -7,6 +7,7 @@ from app.core.migrations import (
 	_create_observability_events,
 	_create_role_change_audits,
 	_add_memory_provenance,
+	_create_memory_extraction_runs,
 )
 
 
@@ -18,6 +19,12 @@ def test_memory_provenance_preserves_legacy_rows_and_is_idempotent(tmp_path):
 			{"id": "legacy", "value": '{"language":"ru"}'})
 		_add_memory_provenance(connection)
 		_add_memory_provenance(connection)
+		connection.execute(text("CREATE TABLE users (id VARCHAR(36) PRIMARY KEY)"))
+		connection.execute(text("CREATE TABLE generation_runs (id VARCHAR(36) PRIMARY KEY)"))
+		_create_memory_extraction_runs(connection)
+		_create_memory_extraction_runs(connection)
+		assert {c["name"] for c in inspect(connection).get_columns("memory_extraction_runs")} == {
+			"generation_run_id", "user_id", "status", "created_at", "started_at", "finished_at", "error_code"}
 		assert connection.execute(text("SELECT * FROM structured_memory_items")).one() == (
 			"legacy", '{"language":"ru"}', None, None, None)
 	engine.dispose()

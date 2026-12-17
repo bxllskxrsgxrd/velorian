@@ -23,6 +23,9 @@ def isolated_services():
     try:
         assert engine.dialect.name == 'postgresql'
         Base.metadata.create_all(engine)
+        from app.core.migrations import run_migrations
+        with engine.begin() as connection:
+            run_migrations(connection)
         yield
     finally:
         engine.dispose()
@@ -33,7 +36,7 @@ def isolated_services():
 
 def test_pg_legacy_memory_migration():
     from app.core.database import engine
-    from app.core.migrations import _add_memory_provenance
+    from app.core.migrations import _add_memory_provenance, _create_memory_extraction_runs
     schema = 'memory_migration_' + uuid4().hex
     with engine.connect() as connection, connection.begin():
         connection.execute(text(f'CREATE SCHEMA {schema}'))
@@ -44,6 +47,10 @@ def test_pg_legacy_memory_migration():
                 {'id': 'legacy', 'value': '{"language":"ru"}'})
             _add_memory_provenance(connection)
             _add_memory_provenance(connection)
+            connection.execute(text('CREATE TABLE users (id VARCHAR(36) PRIMARY KEY)'))
+            connection.execute(text('CREATE TABLE generation_runs (id VARCHAR(36) PRIMARY KEY)'))
+            _create_memory_extraction_runs(connection)
+            _create_memory_extraction_runs(connection)
             row = connection.execute(text('SELECT * FROM structured_memory_items')).one()
             assert tuple(row) == ('legacy', {'language': 'ru'}, None, None, None)
         finally:
@@ -92,3 +99,37 @@ def test_pg_concurrent_upsert_keeps_newest_source(existing):
         rows = list(db.scalars(select(StructuredMemoryItem).where(StructuredMemoryItem.user_id == user_id)))
         assert len(rows) == 1
         assert rows[0].value == 'new' and rows[0].source_message_id == sources[1].message_id
+
+
+def test_pg_atomic_memory_claim():
+    from app.core.database import SessionLocal
+    from app.core.models import User, Conversation, Message, GenerationRun, GenerationRunStatus, MemoryExtractionRun
+    from app.chat.memory_extractions import claim_memory_extraction
+    with SessionLocal() as db:
+        identity = uuid4().hex
+        user = User(email=identity + '@example.com', login=identity, password_hash='synthetic')
+        db.add(user)
+        db.flush()
+        user_id = user.id
+        conversation = Conversation(user_id=user_id, title='Claim')
+        db.add(conversation)
+        db.flush()
+        message = Message(conversation_id=conversation.id, role='user', content='Synthetic')
+        db.add(message)
+        db.flush()
+        run = GenerationRun(user_id=user_id, conversation_id=conversation.id,
+            branch_anchor_message_id=message.id, status=GenerationRunStatus.COMPLETED,
+            idempotency_key=uuid4().hex, provider='groq', model='mock')
+        db.add(run)
+        db.commit()
+        run_id = run.id
+    barrier = threading.Barrier(2)
+    def claim():
+        with SessionLocal() as db:
+            barrier.wait(timeout=5)
+            return claim_memory_extraction(db, user_id, run_id)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(claim) for _ in range(2)]
+        assert sorted(f.result(timeout=10) for f in futures) == [False, True]
+    with SessionLocal() as db:
+        assert db.get(MemoryExtractionRun, run_id).status == 'processing'

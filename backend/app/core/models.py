@@ -275,6 +275,21 @@ class StructuredMemoryItem(Base):
 	user: Mapped[User] = relationship(back_populates="structured_memory_items")
 
 
+class MemoryExtractionRun(Base):
+	__tablename__ = "memory_extraction_runs"
+	__table_args__ = (CheckConstraint(
+		"status IN ('processing', 'completed', 'skipped', 'failed', 'interrupted')",
+		name="ck_memory_extraction_runs_status"),)
+
+	generation_run_id: Mapped[str] = mapped_column(ForeignKey("generation_runs.id", ondelete="CASCADE"), primary_key=True)
+	user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+	status: Mapped[str] = mapped_column(String(16))
+	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+	started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+	finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+	error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class Attachment(Base):
 	__tablename__ = "attachments"
 

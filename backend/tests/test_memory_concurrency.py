@@ -179,8 +179,8 @@ def test_failed_extraction_does_not_block_next_job(authenticated_client, monkeyp
     asyncio.run(scenario())
 
 
-def test_finished_memory_job_replay_characterizes_missing_durable_dedup(authenticated_client, monkeypatch):
-    """Internal replay is not an HTTP reconnect; no durable Memory processing ledger exists."""
+def test_finished_memory_job_replay_does_not_repeat_extraction(authenticated_client, monkeypatch):
+    """Internal replay remains idempotent after recreating the in-memory manager."""
     user_id = authenticated_client.get('/api/auth/me').json()['user']['id']
     conversation = authenticated_client.post('/api/conversations', json={'title': 'Replay'}).json()['conversation']['id']
     text = 'Запомни язык Python'
@@ -191,19 +191,20 @@ def test_finished_memory_job_replay_characterizes_missing_durable_dedup(authenti
         manager = MemoryTaskManager()
         snapshots = []
         for _ in range(2):
+            manager = MemoryTaskManager()
             assert manager.submit(job, worker._process_memory_job)
             await manager.drain()
             with SessionLocal() as fresh:
                 snapshots.append(sorted((item.id, item.category, item.name, item.value)
                     for item in fresh.scalars(select(StructuredMemoryItem).where(StructuredMemoryItem.user_id == user_id))))
-        # Identical patch preserves row identity/value and decision count, but extraction repeats.
+        # Both durable facts and the actual number of AI attempts are unchanged.
         assert snapshots[0] == snapshots[1]
         assert len(snapshots[1]) == 2
-        assert len(provider.extraction_calls) == 2
+        assert len(provider.extraction_calls) == 1
         await drain_observability_writes()
         with SessionLocal() as fresh:
             events = list(fresh.scalars(select(AIUsageEvent).where(AIUsageEvent.conversation_id == conversation)))
-            assert len(events) == 2
+            assert len(events) == 1
             assert {e.correlation_id for e in events} == {'same-request'}
     asyncio.run(scenario())
 

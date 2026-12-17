@@ -1,5 +1,67 @@
 # Memory M.4: concurrency and idempotency
 
+## M.4.1b update: durable extraction receipts
+
+Migration `20261217_02_memory_extraction_runs` creates `memory_extraction_runs`.
+Its primary key is `generation_run_id`; other fields are `user_id`, `status`,
+`created_at`, nullable `started_at`/`finished_at`, and a safe `error_code`. Both
+GenerationRun and user references cascade on deletion. No message text, patch,
+prompt, or provider response is stored in the receipt.
+
+After the existing preliminary filter, the worker validates the completed run's
+server-side source/ownership and atomically inserts a receipt using conflict-ignore
+SQL. Only the caller receiving the newly inserted processing row can dispatch AI,
+and only after its claim commit is acknowledged. Existing rows in any state prevent
+another dispatch. Connections, SQL sessions and the Memory SQL execution slot are
+released before waiting for the provider. All DB work uses the existing M.2 limiter.
+This remains background work after done and does not change queue limits.
+
+| State | Meaning and policy |
+| --- | --- |
+| processing | Durable dispatch right granted; another caller cannot take over. |
+| completed | Valid patch and receipt committed together, including empty, fully filtered, stale or duplicate-only patches. |
+| skipped | Known pre-dispatch exclusion: legacy history unknown or provider unavailable. No automatic retry. |
+| failed | Provider failure/invalid output or persistence not confirmed. No automatic retry. |
+| interrupted | Cancellation or unfinished processing found at startup. No automatic retry. |
+
+The transition to completed shares the patch's transaction. On a confirmed rollback,
+facts and completed both roll back; a separate best-effort transition records failure.
+On ambiguous claim commit, no AI call is made. On ambiguous final commit, the worker
+does not repeat AI or the patch; a conditional failure transition cannot overwrite
+completed. If the DB remains unavailable, processing may remain until startup.
+
+Startup reconciles processing to interrupted before accepting Memory tasks, without
+an age timeout, invoking AI, or modifying GenerationRun. Graceful shutdown uses the
+existing queue cancellation and M.2 SQL drain; a late successful completion cannot
+be changed to interrupted. If cancellation obscures the claim result, its durable
+processing row is also reconciled at next startup. Queued work discarded before
+claim has no receipt and has not spent AI tokens.
+
+Legacy policy: a run created at or before this migration's recorded `applied_at`
+has no reliable extraction history. If explicitly resubmitted, it gets skipped with
+`LEGACY_HISTORY_UNKNOWN`. The migration does not backfill fictional completed rows,
+enqueue historical work, or touch existing Memory. New retry/edit generations have
+new IDs and remain eligible. The same HTTP request/reconnect cannot create another
+extraction. Standalone Memory helpers without a GenerationRun retain their existing
+behavior; durable extraction idempotency applies to the GenerationRun-backed path.
+
+Verification: **237 SQLite/profile tests passed**, including a new Python process
+reading the same isolated DB, manager recreation, concurrent claims, atomic rollback,
+ambiguous commits, cancellation/shutdown, legacy exclusion and startup reconciliation.
+The M.4 replay regression changed from **2 to 1 extractor calls and usage rows**.
+**4 PostgreSQL tests passed** for cumulative migrations, concurrent claim and source
+freshness. Temporary schemas, container and network were removed; S3 was not used.
+
+Limitations: a DB receipt cannot make an external provider call exactly-once. A
+process crash after claiming may lose an extraction even if no provider call started;
+after dispatch, outcome/usage may be uncertain. This policy avoids automatic repeated
+token spend. Failed/interrupted/skipped receipts are terminal, without automatic
+recovery or a user retry UI. No in-memory set of processed IDs or arbitrary dedup
+window is used. Further recovery policy belongs to a separate stage.
+
+The manual migration command documented below applies both M.4.1a and M.4.1b;
+it was not executed against the working user database.
+
 ## M.4.1a update: fact freshness is protected
 
 Migration `20261217_01_memory_provenance` adds nullable `source_message_id`,

@@ -36,6 +36,7 @@ from app.generation.generation_tasks import GenerationPublisher, _event
 from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
 from app.chat.memory import AmbiguousPreferenceError, run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory, validate_memory_patch, resolve_memory_source
 from app.chat.memory_tasks import MemoryJob, memory_task_manager
+from app.chat.memory_extractions import claim_memory_extraction, finish_memory_extraction
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 
@@ -198,15 +199,43 @@ async def _extract_and_store_memory(
 ) -> None:
 	if not should_extract_memory(user_message):
 		return
-	patch = await _extract_memory_patch(
-		user_message,
-		user_id=user_id,
-		conversation_id=conversation_id,
-		correlation_id=correlation_id,
-	)
-	if patch is None:
+	claimed = False
+	if source_generation_run_id:
+		def claim():
+			with SessionLocal() as db:
+				return claim_memory_extraction(db, user_id, source_generation_run_id,
+					provider_available=chat_providers.client is not None)
+		try:
+			claimed = await run_memory_db(claim)
+		except Exception as error:
+			logger.warning("Memory claim unconfirmed: error_type=%s", type(error).__name__)
+			return
+		if not claimed:
+			return
+	async def finish_failure(status, code):
+		if not claimed:
+			return
+		def finish():
+			with SessionLocal() as db:
+				finish_memory_extraction(db, user_id, source_generation_run_id, status, code)
+				db.commit()
+		try:
+			await run_memory_db(finish)
+		except Exception as error:
+			logger.warning("Memory terminal state unconfirmed: error_type=%s", type(error).__name__)
+	try:
+		patch = await _extract_memory_patch(
+			user_message, user_id=user_id, conversation_id=conversation_id, correlation_id=correlation_id)
+	except asyncio.CancelledError:
+		await finish_failure("interrupted", "CANCELLED")
+		raise
+	except Exception:
+		await finish_failure("failed", "EXTRACTION_FAILED")
 		return
-	if not any(patch.values()):
+	if patch is None:
+		await finish_failure("failed", "EXTRACTION_FAILED_OR_INVALID")
+		return
+	if not any(patch.values()) and not claimed:
 		return
 	def persist():
 		with SessionLocal() as db:
@@ -217,8 +246,6 @@ async def _extract_and_store_memory(
 				preferences = patch["preferences"]
 				decisions = patch["decisions"]
 				assert isinstance(project, dict) and isinstance(preferences, dict) and isinstance(decisions, list)
-				if not project and not preferences and not decisions:
-					return
 				for name, value in project.items():
 					upsert_project_memory(db, user_id, name, value, commit=False, source=source)
 				for name, value in preferences.items():
@@ -233,16 +260,26 @@ async def _extract_and_store_memory(
 					if decision not in existing_decisions:
 						add_memory_decision(db, user_id, decision, commit=False, source=source)
 						existing_decisions.append(decision)
+				if claimed:
+					finish_memory_extraction(db, user_id, source_generation_run_id, "completed")
 				commit_attempted = True
 				db.commit()
+				return True
 			except Exception as error:
 				db.rollback()
 				logger.warning("Memory persistence failed: error_type=%s commit_outcome=%s",
 					type(error).__name__, "unconfirmed" if commit_attempted else "not_committed")
 	try:
-		await run_memory_db(persist)
+		persisted = await run_memory_db(persist)
+	except asyncio.CancelledError:
+		# M.2 drains the actual commit first; a completed receipt cannot be overwritten.
+		await finish_failure("interrupted", "CANCELLED")
+		raise
 	except Exception as error:
 		logger.warning("Memory persistence failed: error_type=%s commit_outcome=unconfirmed", type(error).__name__)
+		persisted = False
+	if not persisted:
+		await finish_failure("failed", "PERSISTENCE_UNCONFIRMED")
 
 
 async def _process_memory_job(job: MemoryJob) -> None:

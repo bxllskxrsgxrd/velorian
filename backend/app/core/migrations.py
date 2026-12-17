@@ -235,6 +235,11 @@ def _create_generation_runs(connection: Connection) -> None:
 	Base.metadata.tables["generation_runs"].create(bind=connection, checkfirst=True)
 
 
+def _create_memory_extraction_runs(connection: Connection) -> None:
+	from app.core.database import Base
+	Base.metadata.tables["memory_extraction_runs"].create(bind=connection, checkfirst=True)
+
+
 def _add_memory_provenance(connection: Connection) -> None:
 	columns = {column["name"] for column in inspect(connection).get_columns("structured_memory_items")}
 	timestamp = "TIMESTAMP WITH TIME ZONE" if connection.dialect.name == "postgresql" else "DATETIME"
@@ -265,6 +270,7 @@ MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20261118_01_observability_events", _create_observability_events),
 	("20261118_02_generation_runs", _create_generation_runs),
 	("20261217_01_memory_provenance", _add_memory_provenance),
+	("20261217_02_memory_extraction_runs", _create_memory_extraction_runs),
 )
 
 

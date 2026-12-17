@@ -33,6 +33,8 @@ from app.generation.generation_runs import interrupt_orphaned_generation_runs
 from app.generation.generation_routes import router as generation_router
 from app.generation.generation_tasks import _log_interrupted_generation_runs, generation_task_manager
 from app.chat.memory_tasks import memory_task_manager
+from app.chat.memory import run_memory_db
+from app.chat.memory_extractions import interrupt_memory_extractions
 from app.knowledge.knowledge import (
 	purge_expired_knowledge_items,
 	router as knowledge_router,
@@ -119,6 +121,10 @@ async def lifespan(_app: FastAPI):
 			len(interrupted_run_ids),
 		)
 	logger.info("Generation task manager is running in single-backend-worker mode")
+	def recover_memory():
+		with SessionLocal() as db:
+			return interrupt_memory_extractions(db)
+	await run_memory_db(recover_memory)
 	memory_task_manager.start()
 	cleanup_task = asyncio.create_task(_trash_cleanup_loop())
 	try:
