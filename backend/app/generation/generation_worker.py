@@ -214,25 +214,31 @@ async def _extract_and_store_memory(
 	)
 	if patch is None:
 		return
+	commit_attempted = False
 	try:
 		project = patch["project"]
 		preferences = patch["preferences"]
 		decisions = patch["decisions"]
 		assert isinstance(project, dict) and isinstance(preferences, dict) and isinstance(decisions, list)
+		if not project and not preferences and not decisions:
+			return
 		for name, value in project.items():
-			upsert_project_memory(db, user_id, name, value)
+			upsert_project_memory(db, user_id, name, value, commit=False)
 		for name, value in preferences.items():
-			upsert_preference_memory(db, user_id, name, value)
+			upsert_preference_memory(db, user_id, name, value, commit=False)
 		existing_memory = read_user_memory(db, user_id)
 		existing_decisions = existing_memory["decisions"]
 		assert isinstance(existing_decisions, list)
 		for decision in decisions:
 			if decision not in existing_decisions:
-				add_memory_decision(db, user_id, decision)
+				add_memory_decision(db, user_id, decision, commit=False)
 				existing_decisions.append(decision)
+		commit_attempted = True
+		db.commit()
 	except Exception as error:
 		db.rollback()
-		logger.warning("Memory persistence failed: error_type=%s", type(error).__name__)
+		logger.warning("Memory persistence failed: error_type=%s commit_outcome=%s",
+			type(error).__name__, "unconfirmed" if commit_attempted else "not_committed")
 
 
 @dataclass(frozen=True)

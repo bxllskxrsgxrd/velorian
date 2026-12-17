@@ -154,6 +154,8 @@ def _upsert_named_memory(
 	category: NamedMemoryCategory,
 	name: str,
 	value: object,
+	*,
+	commit: bool = True,
 ) -> StructuredMemoryItem:
 	normalized_name = name.strip()
 	if not normalized_name:
@@ -176,20 +178,22 @@ def _upsert_named_memory(
 	else:
 		item.value = value
 		item.updated_at = utc_now()
-	db.commit()
+	if commit:
+		db.commit()
 	return item
 
 
-def upsert_project_memory(db: Session, user_id: str, name: str, value: object) -> StructuredMemoryItem:
-	return _upsert_named_memory(db, user_id, "project", name, value)
+def upsert_project_memory(db: Session, user_id: str, name: str, value: object, *, commit: bool = True) -> StructuredMemoryItem:
+	return _upsert_named_memory(db, user_id, "project", name, value, commit=commit)
 
 
-def upsert_preference_memory(db: Session, user_id: str, name: str, value: object) -> StructuredMemoryItem:
-	return _upsert_named_memory(db, user_id, "preferences", name, value)
+def upsert_preference_memory(db: Session, user_id: str, name: str, value: object, *, commit: bool = True) -> StructuredMemoryItem:
+	return _upsert_named_memory(db, user_id, "preferences", name, value, commit=commit)
 
 
-def add_memory_decision(db: Session, user_id: str, value: object) -> StructuredMemoryItem:
+def add_memory_decision(db: Session, user_id: str, value: object, *, commit: bool = True) -> StructuredMemoryItem:
 	item = StructuredMemoryItem(user_id=user_id, category="decisions", name=None, value=value)
 	db.add(item)
-	db.commit()
+	if commit:
+		db.commit()
 	return item

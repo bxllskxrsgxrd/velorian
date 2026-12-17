@@ -1,5 +1,8 @@
+import asyncio
 import json
 from types import SimpleNamespace
+
+from sqlalchemy import select
 
 from app.chat import chat_context
 from app.providers import chat_providers
@@ -7,9 +10,115 @@ from app.generation import generation_worker
 from app.chat.chat_context import CHAT_PROMPT
 from app.core.database import SessionLocal
 from app.chat.memory import read_user_memory
+from app.chat.memory import add_memory_decision, upsert_project_memory
+from app.core.models import GenerationRun, GenerationRunStatus
 
 
 EMPTY_PATCH = {"project": {}, "preferences": {}, "decisions": []}
+
+
+def test_memory_patch_commits_all_categories_once(authenticated_client, monkeypatch):
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	async def patch(*_args, **_kwargs):
+		return {"project": {"database": "SQLite"}, "preferences": {"language": "ru"}, "decisions": ["Use SQLite"]}
+	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
+	with SessionLocal() as db:
+		commits = 0
+		original_commit = db.commit
+		def commit():
+			nonlocal commits
+			commits += 1
+			return original_commit()
+		monkeypatch.setattr(db, "commit", commit)
+		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	assert commits == 1
+	with SessionLocal() as fresh:
+		assert read_user_memory(fresh, user_id) == {"project": {"database": "SQLite"}, "preferences": {"language": "ru"}, "decisions": ["Use SQLite"]}
+
+
+def test_memory_patch_rolls_back_new_and_updated_values(authenticated_client, monkeypatch):
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	with SessionLocal() as setup:
+		upsert_project_memory(setup, user_id, "database", "Original")
+	async def patch(*_args, **_kwargs):
+		return {"project": {"database": "Changed", "new": "New"}, "preferences": {"language": "ru"}, "decisions": ["Decision"]}
+	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
+	def fail(*_args, **_kwargs):
+		raise RuntimeError("synthetic failure")
+	monkeypatch.setattr(generation_worker, "upsert_preference_memory", fail)
+	with SessionLocal() as db:
+		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	with SessionLocal() as fresh:
+		assert read_user_memory(fresh, user_id) == {"project": {"database": "Original"}, "preferences": {}, "decisions": []}
+
+
+def test_memory_patch_rolls_back_all_new_decisions(authenticated_client, monkeypatch):
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	async def patch(*_args, **_kwargs):
+		return {"project": {}, "preferences": {}, "decisions": ["First", "Second"]}
+	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
+	original = generation_worker.add_memory_decision
+	def fail_second(db, owner, value, **kwargs):
+		if value == "Second":
+			raise RuntimeError("synthetic failure")
+		return original(db, owner, value, **kwargs)
+	monkeypatch.setattr(generation_worker, "add_memory_decision", fail_second)
+	with SessionLocal() as db:
+		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	with SessionLocal() as fresh:
+		assert read_user_memory(fresh, user_id) == EMPTY_PATCH
+
+
+def test_empty_memory_patch_does_not_commit(authenticated_client, monkeypatch):
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	async def patch(*_args, **_kwargs):
+		return EMPTY_PATCH
+	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
+	with SessionLocal() as db:
+		def unexpected_commit():
+			raise AssertionError("empty patch must not commit")
+		monkeypatch.setattr(db, "commit", unexpected_commit)
+		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	with SessionLocal() as fresh:
+		assert read_user_memory(fresh, user_id) == EMPTY_PATCH
+
+
+def test_uncertain_memory_commit_is_not_retried(authenticated_client, monkeypatch, caplog):
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	async def patch(*_args, **_kwargs):
+		return {"project": {"database": "SQLite"}, "preferences": {"language": "ru"}, "decisions": []}
+	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
+	with SessionLocal() as db:
+		original_commit = db.commit
+		attempts = 0
+		def ambiguous_commit():
+			nonlocal attempts
+			attempts += 1
+			original_commit()
+			raise RuntimeError("lost acknowledgement")
+		monkeypatch.setattr(db, "commit", ambiguous_commit)
+		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	assert attempts == 1
+	assert any("commit_outcome=unconfirmed" in record.getMessage() for record in caplog.records)
+	with SessionLocal() as fresh:
+		assert read_user_memory(fresh, user_id)["project"] == {"database": "SQLite"}
+		assert read_user_memory(fresh, user_id)["preferences"] == {"language": "ru"}
+
+
+def test_memory_write_failure_keeps_completed_generation(authenticated_client, monkeypatch):
+	message = "Проект теперь использует SQLite"
+	completions = MemoryExtractionCompletions({message: {"project": {"database": "SQLite"}, "preferences": {}, "decisions": []}})
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
+	def fail(*_args, **_kwargs):
+		raise RuntimeError("synthetic memory failure")
+	monkeypatch.setattr(generation_worker, "upsert_project_memory", fail)
+	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Memory failure"}).json()["conversation"]["id"]
+	response = authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": message})
+	assert response.status_code == 200 and '"type": "done"' in response.text
+	assert len(completions.stream_calls) == len(completions.extraction_calls) == 1
+	with SessionLocal() as fresh:
+		assert read_user_memory(fresh, authenticated_client.get("/api/auth/me").json()["user"]["id"]) == EMPTY_PATCH
+		assert fresh.scalar(select(GenerationRun).where(GenerationRun.conversation_id == conversation_id)).status == GenerationRunStatus.COMPLETED
 
 
 class MemoryExtractionCompletions:
