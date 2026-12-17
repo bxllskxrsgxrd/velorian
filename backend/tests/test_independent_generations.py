@@ -215,9 +215,12 @@ def test_explicit_stop_cancels_task_and_preserves_partial_text(authenticated_cli
 
 
 def test_completed_state_wins_stop_race_after_response_commit(authenticated_client, monkeypatch):
-
+	from dataclasses import replace
+	from app.chat.memory_tasks import MemoryTaskManager
 	ids = _seed_generation(authenticated_client, title="Completed stop race")
 	memory_started = asyncio.Event()
+	memory_manager = MemoryTaskManager()
+	monkeypatch.setattr(generation_worker, "memory_task_manager", memory_manager)
 
 	async def completed_stream(*_args, **_kwargs):
 		yield "Committed answer"
@@ -230,15 +233,16 @@ def test_completed_state_wins_stop_race_after_response_commit(authenticated_clie
 	monkeypatch.setattr(generation_worker, "_extract_and_store_memory", blocked_memory)
 
 	async def scenario():
-		spec = _spec(ids)
+		spec = replace(_spec(ids), user_message_content="Запомни решение")
 		queue = generation_tasks.generation_task_manager.start(
 			spec.run_id,
 			lambda publish, cancel_status: generation_worker._execute_chat_generation(spec, publish, cancel_status),
 		)
 		await asyncio.wait_for(memory_started.wait(), timeout=1)
 		assert get_generation_run(user_id=ids["user_id"], run_id=ids["run_id"]).status == GenerationRunStatus.COMPLETED
-		assert await generation_tasks.generation_task_manager.cancel(spec.run_id, GenerationRunStatus.STOPPED)
+		assert not await generation_tasks.generation_task_manager.cancel(spec.run_id, GenerationRunStatus.STOPPED)
 		generation_tasks.generation_task_manager.unsubscribe(spec.run_id, queue)
+		await memory_manager.shutdown(grace_seconds=0)
 
 	asyncio.run(scenario())
 	with SessionLocal() as db:

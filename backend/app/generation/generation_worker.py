@@ -35,6 +35,7 @@ from app.generation.generation_runs import InvalidGenerationRunTransition, final
 from app.generation.generation_tasks import GenerationPublisher, _event
 from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
 from app.chat.memory import run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory
+from app.chat.memory_tasks import MemoryJob, memory_task_manager
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 
@@ -244,6 +245,11 @@ async def _extract_and_store_memory(
 		await run_memory_db(persist)
 	except Exception as error:
 		logger.warning("Memory persistence failed: error_type=%s commit_outcome=unconfirmed", type(error).__name__)
+
+
+async def _process_memory_job(job: MemoryJob) -> None:
+	await _extract_and_store_memory(job.user_id, job.text,
+		conversation_id=job.conversation_id, correlation_id=job.correlation_id)
 
 
 @dataclass(frozen=True)
@@ -613,6 +619,7 @@ async def _execute_chat_generation_impl(
 	last_saved_at = 0.0
 	started = time.perf_counter()
 	completion_committed = False
+	memory_ready: asyncio.Event | None = None
 	error_stage = "start"
 	sequence = 0
 	try:
@@ -739,6 +746,14 @@ async def _execute_chat_generation_impl(
 			await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message="Генерация уже завершена другим действием")
 			return
 		completion_committed = True
+		# Reserve FIFO order before the next await; start AI work only after done.
+		memory_ready = asyncio.Event()
+		async def process_memory_after_done(job: MemoryJob):
+			await memory_ready.wait()
+			await _process_memory_job(job)
+		memory_task_manager.submit(MemoryJob(run_id=spec.run_id, user_id=spec.user_id,
+			conversation_id=spec.conversation_id, correlation_id=spec.request_id,
+			text=spec.user_message_content), process_memory_after_done)
 		error_stage = "post_completion"
 		log_technical_event(
 			"info",
@@ -750,12 +765,6 @@ async def _execute_chat_generation_impl(
 			status=final_run.status.value,
 			latency_ms=round((time.perf_counter() - started) * 1000, 2),
 		)
-		await _extract_and_store_memory(
-			spec.user_id,
-			spec.user_message_content,
-			conversation_id=spec.conversation_id,
-			correlation_id=spec.request_id,
-		)
 		if generated_files:
 			defer_activity_event(
 				user_id=spec.user_id,
@@ -766,6 +775,7 @@ async def _execute_chat_generation_impl(
 			)
 		AI_REQUESTS_TOTAL.labels("success", str(spec.web_search).lower()).inc()
 		await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=answer)
+		memory_ready.set()
 	except asyncio.CancelledError:
 		if completion_committed:
 			final_run = await _run_generation_db(lambda: _get_generation_state(spec.user_id, spec.run_id))
@@ -886,4 +896,6 @@ async def _execute_chat_generation_impl(
 		AI_REQUESTS_TOTAL.labels(_generation_metric_status(final_run), str(spec.web_search).lower()).inc()
 		await _publish_persisted_generation_terminal(spec, final_run, publish, fallback_message=message)
 	finally:
+		if memory_ready is not None:
+			memory_ready.set()
 		AI_DURATION.observe(time.perf_counter() - started)

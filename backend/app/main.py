@@ -32,6 +32,7 @@ from app.core.errors import AppError
 from app.generation.generation_runs import interrupt_orphaned_generation_runs
 from app.generation.generation_routes import router as generation_router
 from app.generation.generation_tasks import _log_interrupted_generation_runs, generation_task_manager
+from app.chat.memory_tasks import memory_task_manager
 from app.knowledge.knowledge import (
 	purge_expired_knowledge_items,
 	router as knowledge_router,
@@ -118,11 +119,13 @@ async def lifespan(_app: FastAPI):
 			len(interrupted_run_ids),
 		)
 	logger.info("Generation task manager is running in single-backend-worker mode")
+	memory_task_manager.start()
 	cleanup_task = asyncio.create_task(_trash_cleanup_loop())
 	try:
 		yield
 	finally:
 		await generation_task_manager.shutdown()
+		await memory_task_manager.shutdown()
 		cleanup_task.cancel()
 		with suppress(asyncio.CancelledError):
 			await cleanup_task

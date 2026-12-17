@@ -9,6 +9,7 @@ from app.providers import chat_providers
 from app.generation import generation_worker
 from app.chat.chat_context import CHAT_PROMPT
 from app.core.database import SessionLocal
+from app.chat.memory_tasks import memory_task_manager
 from app.chat.memory import read_user_memory
 from app.chat.memory import upsert_project_memory
 from app.core.models import GenerationRun, GenerationRunStatus
@@ -124,6 +125,7 @@ def test_memory_write_failure_keeps_completed_generation(authenticated_client, m
 	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Memory failure"}).json()["conversation"]["id"]
 	response = authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": message})
 	assert response.status_code == 200 and '"type": "done"' in response.text
+	authenticated_client.portal.call(memory_task_manager.drain)
 	assert len(completions.stream_calls) == len(completions.extraction_calls) == 1
 	with SessionLocal() as fresh:
 		assert read_user_memory(fresh, authenticated_client.get("/api/auth/me").json()["user"]["id"]) == EMPTY_PATCH
@@ -184,6 +186,7 @@ def test_memory_extraction_persists_project_preference_and_unique_decision(authe
 				f"/api/conversations/{conversation_id}/stream", data={"prompt": message},
 			)
 			assert response.status_code == 200
+			authenticated_client.portal.call(memory_task_manager.drain)
 			assert '"type": "done"' in response.text
 
 	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
@@ -235,6 +238,7 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 				f"/api/conversations/{conversation_id}/stream", data={"prompt": message},
 			)
 			assert response.status_code == 200
+			authenticated_client.portal.call(memory_task_manager.drain)
 
 		assert completions.extraction_calls == []
 		assert not any("purpose=memory_extraction" in record.getMessage() for record in caplog.records)
@@ -244,6 +248,7 @@ def test_memory_extraction_gate_controls_ai_calls_and_uses_only_current_message(
 				f"/api/conversations/{conversation_id}/stream", data={"prompt": message},
 			)
 			assert response.status_code == 200
+			authenticated_client.portal.call(memory_task_manager.drain)
 			assert len(completions.extraction_calls) == expected_call_count
 
 	assert len(completions.extraction_calls) == len(extracted_messages)
@@ -311,6 +316,7 @@ def test_memory_extraction_failure_does_not_break_successful_chat(authenticated_
 		)
 
 	assert response.status_code == 200
+	authenticated_client.portal.call(memory_task_manager.drain)
 	assert '"type": "done"' in response.text
 	conversation = authenticated_client.get(f"/api/conversations/{conversation_id}").json()["conversation"]
 	assert conversation["messages"][-1]["role"] == "assistant"
