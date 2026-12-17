@@ -11,7 +11,7 @@ from app.core.errors import AppError
 from app.knowledge.knowledge import list_knowledge, retrieve_knowledge
 from app.knowledge.knowledge_retrieval import KnowledgeRetrievalResult, log_knowledge_retrieval, resolve_knowledge_query
 from app.documents.markdown_files import markdown_file_name
-from app.chat.memory import retrieve_relevant_memory
+from app.chat.memory import MemoryEntry, retrieve_relevant_memory
 from app.core.models import Attachment, Message, StructuredMemoryItem
 from app.knowledge.rag import estimate_tokens, retrieve_chunks
 
@@ -133,7 +133,7 @@ def _format_knowledge_context(result: KnowledgeRetrievalResult) -> str:
 	)
 
 
-def _format_structured_memory_context(items: list[StructuredMemoryItem]) -> str:
+def _format_structured_memory_context(items: list[StructuredMemoryItem] | list[MemoryEntry]) -> str:
 	memory: dict[str, dict[str, object] | list[object]] = {
 		"project": {},
 		"preferences": {},
@@ -159,6 +159,8 @@ def build_chat_context(
 	current_message: Message,
 	knowledge_search: bool = False,
 	file_generation: bool = False,
+	*,
+	retrieved_memory: list[MemoryEntry] | None = None,
 ) -> tuple[list[dict[str, str]], KnowledgeRetrievalResult | None, bool, list[Message]]:
 	conversation_messages = list(db.scalars(
 		select(Message)
@@ -284,7 +286,7 @@ def build_chat_context(
 	memory_message: dict[str, str] | None = None
 	memory_tokens = 0
 	context_budget_before_memory = system_tokens + summary_tokens + user_tokens + task_specific_tokens + history_tokens
-	for item in retrieve_relevant_memory(db, user_id, prompt):
+	for item in (retrieved_memory if retrieved_memory is not None else retrieve_relevant_memory(db, user_id, prompt)):
 		candidate_items = [*memory_items, item]
 		candidate_content = _format_structured_memory_context(candidate_items)
 		candidate_tokens = estimate_tokens(candidate_content)

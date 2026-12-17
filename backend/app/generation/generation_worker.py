@@ -34,7 +34,7 @@ from app.core.errors import AppError
 from app.generation.generation_runs import InvalidGenerationRunTransition, finalize_generation_run, get_generation_run, start_generation_run
 from app.generation.generation_tasks import GenerationPublisher, _event
 from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
-from app.chat.memory import add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory
+from app.chat.memory import run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 
@@ -197,7 +197,6 @@ async def _extract_memory_patch(
 
 
 async def _extract_and_store_memory(
-	db: Session,
 	user_id: str,
 	user_message: str,
 	*,
@@ -214,31 +213,37 @@ async def _extract_and_store_memory(
 	)
 	if patch is None:
 		return
-	commit_attempted = False
+	def persist():
+		with SessionLocal() as db:
+			commit_attempted = False
+			try:
+				project = patch["project"]
+				preferences = patch["preferences"]
+				decisions = patch["decisions"]
+				assert isinstance(project, dict) and isinstance(preferences, dict) and isinstance(decisions, list)
+				if not project and not preferences and not decisions:
+					return
+				for name, value in project.items():
+					upsert_project_memory(db, user_id, name, value, commit=False)
+				for name, value in preferences.items():
+					upsert_preference_memory(db, user_id, name, value, commit=False)
+				existing_memory = read_user_memory(db, user_id)
+				existing_decisions = existing_memory["decisions"]
+				assert isinstance(existing_decisions, list)
+				for decision in decisions:
+					if decision not in existing_decisions:
+						add_memory_decision(db, user_id, decision, commit=False)
+						existing_decisions.append(decision)
+				commit_attempted = True
+				db.commit()
+			except Exception as error:
+				db.rollback()
+				logger.warning("Memory persistence failed: error_type=%s commit_outcome=%s",
+					type(error).__name__, "unconfirmed" if commit_attempted else "not_committed")
 	try:
-		project = patch["project"]
-		preferences = patch["preferences"]
-		decisions = patch["decisions"]
-		assert isinstance(project, dict) and isinstance(preferences, dict) and isinstance(decisions, list)
-		if not project and not preferences and not decisions:
-			return
-		for name, value in project.items():
-			upsert_project_memory(db, user_id, name, value, commit=False)
-		for name, value in preferences.items():
-			upsert_preference_memory(db, user_id, name, value, commit=False)
-		existing_memory = read_user_memory(db, user_id)
-		existing_decisions = existing_memory["decisions"]
-		assert isinstance(existing_decisions, list)
-		for decision in decisions:
-			if decision not in existing_decisions:
-				add_memory_decision(db, user_id, decision, commit=False)
-				existing_decisions.append(decision)
-		commit_attempted = True
-		db.commit()
+		await run_memory_db(persist)
 	except Exception as error:
-		db.rollback()
-		logger.warning("Memory persistence failed: error_type=%s commit_outcome=%s",
-			type(error).__name__, "unconfirmed" if commit_attempted else "not_committed")
+		logger.warning("Memory persistence failed: error_type=%s commit_outcome=unconfirmed", type(error).__name__)
 
 
 @dataclass(frozen=True)
@@ -745,14 +750,12 @@ async def _execute_chat_generation_impl(
 			status=final_run.status.value,
 			latency_ms=round((time.perf_counter() - started) * 1000, 2),
 		)
-		with SessionLocal() as memory_db:
-			await _extract_and_store_memory(
-				memory_db,
-				spec.user_id,
-				spec.user_message_content,
-				conversation_id=spec.conversation_id,
-				correlation_id=spec.request_id,
-			)
+		await _extract_and_store_memory(
+			spec.user_id,
+			spec.user_message_content,
+			conversation_id=spec.conversation_id,
+			correlation_id=spec.request_id,
+		)
 		if generated_files:
 			defer_activity_event(
 				user_id=spec.user_id,

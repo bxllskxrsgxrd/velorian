@@ -10,7 +10,7 @@ from app.generation import generation_worker
 from app.chat.chat_context import CHAT_PROMPT
 from app.core.database import SessionLocal
 from app.chat.memory import read_user_memory
-from app.chat.memory import add_memory_decision, upsert_project_memory
+from app.chat.memory import upsert_project_memory
 from app.core.models import GenerationRun, GenerationRunStatus
 
 
@@ -22,16 +22,18 @@ def test_memory_patch_commits_all_categories_once(authenticated_client, monkeypa
 	async def patch(*_args, **_kwargs):
 		return {"project": {"database": "SQLite"}, "preferences": {"language": "ru"}, "decisions": ["Use SQLite"]}
 	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
-	with SessionLocal() as db:
-		commits = 0
-		original_commit = db.commit
+	commits = []
+	def factory():
+		db = SessionLocal()
+		original = db.commit
 		def commit():
-			nonlocal commits
-			commits += 1
-			return original_commit()
-		monkeypatch.setattr(db, "commit", commit)
-		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
-	assert commits == 1
+			commits.append(True)
+			return original()
+		db.commit = commit
+		return db
+	monkeypatch.setattr(generation_worker, "SessionLocal", factory)
+	asyncio.run(generation_worker._extract_and_store_memory(user_id, "Запомни решение"))
+	assert len(commits) == 1
 	with SessionLocal() as fresh:
 		assert read_user_memory(fresh, user_id) == {"project": {"database": "SQLite"}, "preferences": {"language": "ru"}, "decisions": ["Use SQLite"]}
 
@@ -46,8 +48,7 @@ def test_memory_patch_rolls_back_new_and_updated_values(authenticated_client, mo
 	def fail(*_args, **_kwargs):
 		raise RuntimeError("synthetic failure")
 	monkeypatch.setattr(generation_worker, "upsert_preference_memory", fail)
-	with SessionLocal() as db:
-		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	asyncio.run(generation_worker._extract_and_store_memory(user_id, "Запомни решение"))
 	with SessionLocal() as fresh:
 		assert read_user_memory(fresh, user_id) == {"project": {"database": "Original"}, "preferences": {}, "decisions": []}
 
@@ -63,8 +64,7 @@ def test_memory_patch_rolls_back_all_new_decisions(authenticated_client, monkeyp
 			raise RuntimeError("synthetic failure")
 		return original(db, owner, value, **kwargs)
 	monkeypatch.setattr(generation_worker, "add_memory_decision", fail_second)
-	with SessionLocal() as db:
-		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	asyncio.run(generation_worker._extract_and_store_memory(user_id, "Запомни решение"))
 	with SessionLocal() as fresh:
 		assert read_user_memory(fresh, user_id) == EMPTY_PATCH
 
@@ -74,11 +74,18 @@ def test_empty_memory_patch_does_not_commit(authenticated_client, monkeypatch):
 	async def patch(*_args, **_kwargs):
 		return EMPTY_PATCH
 	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
-	with SessionLocal() as db:
-		def unexpected_commit():
-			raise AssertionError("empty patch must not commit")
-		monkeypatch.setattr(db, "commit", unexpected_commit)
-		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
+	commits = []
+	def factory():
+		db = SessionLocal()
+		original = db.commit
+		def commit():
+			commits.append(True)
+			return original()
+		db.commit = commit
+		return db
+	monkeypatch.setattr(generation_worker, "SessionLocal", factory)
+	asyncio.run(generation_worker._extract_and_store_memory(user_id, "Запомни решение"))
+	assert commits == []
 	with SessionLocal() as fresh:
 		assert read_user_memory(fresh, user_id) == EMPTY_PATCH
 
@@ -88,17 +95,19 @@ def test_uncertain_memory_commit_is_not_retried(authenticated_client, monkeypatc
 	async def patch(*_args, **_kwargs):
 		return {"project": {"database": "SQLite"}, "preferences": {"language": "ru"}, "decisions": []}
 	monkeypatch.setattr(generation_worker, "_extract_memory_patch", patch)
-	with SessionLocal() as db:
-		original_commit = db.commit
-		attempts = 0
+	attempts = []
+	def factory():
+		db = SessionLocal()
+		original = db.commit
 		def ambiguous_commit():
-			nonlocal attempts
-			attempts += 1
-			original_commit()
+			attempts.append(True)
+			original()
 			raise RuntimeError("lost acknowledgement")
-		monkeypatch.setattr(db, "commit", ambiguous_commit)
-		asyncio.run(generation_worker._extract_and_store_memory(db, user_id, "Запомни решение"))
-	assert attempts == 1
+		db.commit = ambiguous_commit
+		return db
+	monkeypatch.setattr(generation_worker, "SessionLocal", factory)
+	asyncio.run(generation_worker._extract_and_store_memory(user_id, "Запомни решение"))
+	assert len(attempts) == 1
 	assert any("commit_outcome=unconfirmed" in record.getMessage() for record in caplog.records)
 	with SessionLocal() as fresh:
 		assert read_user_memory(fresh, user_id)["project"] == {"database": "SQLite"}

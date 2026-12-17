@@ -21,6 +21,7 @@ from app.chat.branch_summaries import _update_branch_summary
 from app.chat.chat_attachments import FILE_REQUEST_PATTERN, copy_message_attachments, pending_message_attachments, prepare_message_attachments, store_message_attachments
 from app.chat.chat_branches import _active_branch_messages, _message_parent_ids, select_branch_variant
 from app.chat.chat_context import build_chat_context
+from app.chat.memory import retrieve_relevant_memory_async
 from app.providers.chat_providers import _chat_providers, _safe_ai_error
 from app.core.config import settings
 from app.chat.conversations import clean_title as _clean_title, message_payload as _message_payload, owned_conversation as _owned_conversation
@@ -718,6 +719,7 @@ async def _start_chat(
 			user_message,
 			knowledge_search=search_mode == "knowledge",
 			file_generation=file_generation,
+			retrieved_memory=await retrieve_relevant_memory_async(user.id, prompt),
 		)
 		summary_updated = await _update_branch_summary(
 			chat_providers.client,
@@ -737,6 +739,7 @@ async def _start_chat(
 				user_message,
 				knowledge_search=search_mode == "knowledge",
 				file_generation=file_generation,
+				retrieved_memory=await retrieve_relevant_memory_async(user.id, prompt),
 			)
 		if excluded_history:
 			logger.warning(

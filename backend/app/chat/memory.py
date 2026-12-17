@@ -1,16 +1,56 @@
+import asyncio
 import json
 import re
-from typing import Literal
+from collections.abc import Callable
+from contextlib import suppress
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Literal, TypeVar
+
+import anyio
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.knowledge.knowledge_retrieval import search_terms
 from app.core.models import StructuredMemoryItem, utc_now
+from app.core.config import settings
+from app.core.database import SessionLocal
 
 
 NamedMemoryCategory = Literal["project", "preferences"]
 StructuredMemory = dict[str, dict[str, object] | list[object]]
+_MEMORY_DB_LIMITER = anyio.CapacityLimiter(max(1, min(2, settings.database_pool_size - 4)))
+_Result = TypeVar('_Result')
+
+
+async def run_memory_db(operation: Callable[[], _Result]) -> _Result:
+	"""Keep ownership until SQL and Session cleanup finish, even after cancellation."""
+	job = asyncio.create_task(anyio.to_thread.run_sync(operation, limiter=_MEMORY_DB_LIMITER))
+	try:
+		return await asyncio.shield(job)
+	except asyncio.CancelledError:
+		while not job.done():
+			with suppress(asyncio.CancelledError, Exception):
+				await asyncio.shield(job)
+		with suppress(Exception, asyncio.CancelledError):
+			job.result()
+		raise
+
+
+@dataclass(frozen=True)
+class MemoryEntry:
+	category: str
+	name: str | None
+	value: object
+
+
+async def retrieve_relevant_memory_async(user_id: str, query: str) -> list[MemoryEntry]:
+	def read():
+		with SessionLocal() as db:
+			return [MemoryEntry(item.category, item.name, deepcopy(item.value))
+				for item in retrieve_relevant_memory(db, user_id, query)]
+	return await run_memory_db(read)
 
 
 _BRANCH_LOCAL_MEMORY_PATTERN = re.compile(
