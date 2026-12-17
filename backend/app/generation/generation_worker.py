@@ -205,6 +205,8 @@ async def _extract_and_store_memory(
 	)
 	if patch is None:
 		return
+	if not any(patch.values()):
+		return
 	def persist():
 		with SessionLocal() as db:
 			commit_attempted = False

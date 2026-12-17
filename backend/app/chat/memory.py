@@ -161,6 +161,57 @@ MAX_MEMORY_STRUCTURED_LENGTH = 2048
 MAX_MEMORY_VALUE_DEPTH = 3
 MAX_MEMORY_PATCH_FACTS = 20
 
+# Explicit credential values, rather than mentions of authentication technology.
+_CREDENTIAL_LABEL = (
+	r"password|passwd|pwd|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|"
+	r"session[_ -]?(?:cookie|id|token)|sessionid|пароль|секрет|api[_ -]?ключ"
+)
+_CREDENTIAL_VALUE_PATTERN = re.compile(
+	rf"\b(?:{_CREDENTIAL_LABEL})\b[\"']?\s*[:=]\s*[\"']?[^\s\"',;}}]+"
+	r"|\b(?:api[_-]key|access[_-]token|refresh[_-]token)\s+is\s+[^\s,;]+"
+	r"|\bмой\s+пароль\s*[—–:]\s*[^\s,;]+"
+	r"|\bbearer\s+[a-z0-9._~+/=-]+"
+	r"|-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+	r"|\b[a-z][a-z0-9+.-]{0,25}://[^\s/:@]{1,128}:[^\s/@]{1,256}@"
+	r"|\b(?:sk-proj-|sk_live_|ghp_)[a-z0-9_-]{16,}",
+	re.IGNORECASE,
+)
+_CREDENTIAL_NAME_PATTERN = re.compile(rf"(?:{_CREDENTIAL_LABEL})", re.IGNORECASE)
+_UNSAFE_INSTRUCTION_PATTERN = re.compile(
+	r"\b(?:ignore|disregard|override|bypass)\b.{0,60}\b(?:system|instructions|restrictions|safety)\b"
+	r"|\b(?:игнорируй|обойди|переопредели)\b.{0,60}\b(?:системн\w*|инструкци\w*|ограничени\w*)\b"
+	r"|\b(?:treat|consider)\b.{0,60}\b(?:memory|data)\b.{0,40}\bsystem\b"
+	r"|\bсчитай\b.{0,60}\b(?:память|данные)\b.{0,40}\bсистемн\w*\b"
+	r"|\b(?:reveal|show|print|expose)\b.{0,40}\b(?:system prompt|confidential data|credentials)\b"
+	r"|\b(?:раскрой|покажи|выведи)\b.{0,40}\b(?:системн\w*|конфиденциальн\w*|секретн\w*)\b"
+	r"|\b(?:send|upload|export)\b.{0,40}\b(?:confidential|credentials|secrets)\b"
+	r"|\b(?:отправь|выгрузи)\b.{0,40}\b(?:секретн\w*|конфиденциальн\w*)\b",
+	re.IGNORECASE,
+)
+
+
+def _unsafe_memory_text(text: str) -> bool:
+	return bool(_CREDENTIAL_VALUE_PATTERN.search(text) or _UNSAFE_INSTRUCTION_PATTERN.search(" ".join(text.split())))
+
+
+def is_safe_memory_fact(name: str | None, value: object, *, _depth: int = 0) -> bool:
+	"""Shared gate for new facts and legacy records; never rewrite their contents."""
+	if _depth > MAX_MEMORY_VALUE_DEPTH:
+		return False
+	if name is not None:
+		if _unsafe_memory_text(name):
+			return False
+		if _CREDENTIAL_NAME_PATTERN.fullmatch(name.strip()) and value is not None and value != "":
+			return False
+	if isinstance(value, str):
+		return not _unsafe_memory_text(value)
+	if isinstance(value, dict):
+		return all(isinstance(key, str) and is_safe_memory_fact(key, item, _depth=_depth + 1)
+			for key, item in value.items())
+	if isinstance(value, list):
+		return all(is_safe_memory_fact(None, item, _depth=_depth + 1) for item in value)
+	return value is None or isinstance(value, (bool, int, float))
+
 
 class AmbiguousPreferenceError(ValueError):
 	pass
@@ -210,7 +261,7 @@ def validate_memory_patch(patch: object) -> StructuredMemory:
 	for name, value in project_source.items():
 		if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_MEMORY_NAME_LENGTH:
 			continue
-		if not _valid_memory_value(value):
+		if not _valid_memory_value(value) or not is_safe_memory_fact(name, value):
 			continue
 		if len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))) > MAX_MEMORY_STRUCTURED_LENGTH:
 			continue
@@ -219,7 +270,7 @@ def validate_memory_patch(patch: object) -> StructuredMemory:
 		if not isinstance(name, str):
 			continue
 		canonical = normalize_preference_name(name)
-		if not canonical or len(canonical) > MAX_MEMORY_NAME_LENGTH or not _valid_memory_value(value):
+		if not canonical or len(canonical) > MAX_MEMORY_NAME_LENGTH or not _valid_memory_value(value) or not is_safe_memory_fact(name, value):
 			continue
 		encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 		if len(encoded) > MAX_MEMORY_STRUCTURED_LENGTH:
@@ -234,7 +285,7 @@ def validate_memory_patch(patch: object) -> StructuredMemory:
 		preferences[canonical] = value
 		preference_values[canonical] = encoded
 	for decision in decisions_source:
-		if not _valid_memory_value(decision):
+		if not _valid_memory_value(decision) or not is_safe_memory_fact(None, decision):
 			continue
 		if isinstance(decision, str) or len(json.dumps(decision, ensure_ascii=False, separators=(",", ":"))) <= MAX_MEMORY_DECISION_LENGTH:
 			decisions.append(decision)
@@ -243,7 +294,7 @@ def validate_memory_patch(patch: object) -> StructuredMemory:
 
 def should_extract_memory(user_message: str) -> bool:
 	text = " ".join(user_message.split())
-	if not text or _BRANCH_LOCAL_MEMORY_PATTERN.search(text):
+	if not text or _BRANCH_LOCAL_MEMORY_PATTERN.search(text) or _CREDENTIAL_VALUE_PATTERN.search(text):
 		return False
 	if (_MEMORY_OPT_OUT_PATTERN.search(text) or _MEMORY_FORGET_PATTERN.search(text)
 		or _TEMPORARY_MEMORY_PATTERN.search(text) or _NONFACTUAL_MEMORY_PATTERN.search(text)):
@@ -275,6 +326,8 @@ def retrieve_relevant_memory(
 	))
 	scored: list[tuple[float, int, StructuredMemoryItem]] = []
 	for recency_rank, item in enumerate(items):
+		if not is_safe_memory_fact(item.name, item.value):
+			continue
 		name_terms = search_terms(item.name or "")
 		value_terms = search_terms(json.dumps(item.value, ensure_ascii=False, sort_keys=True))
 		score = sum(

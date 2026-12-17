@@ -11,7 +11,7 @@ from app.core.errors import AppError
 from app.knowledge.knowledge import list_knowledge, retrieve_knowledge
 from app.knowledge.knowledge_retrieval import KnowledgeRetrievalResult, log_knowledge_retrieval, resolve_knowledge_query
 from app.documents.markdown_files import markdown_file_name
-from app.chat.memory import MemoryEntry, retrieve_relevant_memory
+from app.chat.memory import MemoryEntry, retrieve_relevant_memory, is_safe_memory_fact
 from app.core.models import Attachment, Message, StructuredMemoryItem
 from app.knowledge.rag import estimate_tokens, retrieve_chunks
 
@@ -287,6 +287,8 @@ def build_chat_context(
 	memory_tokens = 0
 	context_budget_before_memory = system_tokens + summary_tokens + user_tokens + task_specific_tokens + history_tokens
 	for item in (retrieved_memory if retrieved_memory is not None else retrieve_relevant_memory(db, user_id, prompt)):
+		if not is_safe_memory_fact(item.name, item.value):
+			continue
 		candidate_items = [*memory_items, item]
 		candidate_content = _format_structured_memory_context(candidate_items)
 		candidate_tokens = estimate_tokens(candidate_content)
