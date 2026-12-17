@@ -63,6 +63,35 @@ _BRANCH_LOCAL_MEMORY_PATTERN = re.compile(
 	r"|\b(?:codeword|secret|test identifier)\b",
 	re.IGNORECASE,
 )
+_MEMORY_OPT_OUT_PATTERN = re.compile(
+	r"\bне\s+(?:запоминай|записывай\s+в\s+память|нужно\s+запоминать)\b"
+	r"|\bне\s+сохраняй\b.{0,80}\bв\s+память\b"
+	r"|\bне\s+добавляй\b.{0,80}\bв\s+(?:долгосрочную\s+)?память\b"
+	r"|\bне\s+учитывай\b.{0,80}\bв\s+будущих\s+разговорах\b"
+	r"|\b(?:don['’]t|do\s+not)\s+remember\b"
+	r"|\b(?:don['’]t|do\s+not)\s+(?:save|store)\b.{0,80}\b(?:memory|this\s+information)\b",
+	re.IGNORECASE,
+)
+_MEMORY_FORGET_PATTERN = re.compile(
+	r"(?<!не )\bзабудь\b|\bудали\b.{0,40}\bиз\s+памяти\b"
+	r"|(?<!don't )(?<!don’t )(?<!do not )\bforget\b"
+	r"|\b(?:remove|delete)\b.{0,40}\bfrom\s+memory\b",
+	re.IGNORECASE,
+)
+_TEMPORARY_MEMORY_PATTERN = re.compile(
+	r"\b(?:только\s+сегодня|только\s+для\s+(?:этой|текущей)\s+задачи)\b"
+	r"|\b(?:для\s+этой\s+задачи|в\s+этом\s+диалоге|для\s+(?:этого|текущего)\s+ответа)\b"
+	r"|\b(?:for\s+this\s+conversation\s+only|just\s+for\s+this\s+task|for\s+this\s+task\s+only)\b",
+	re.IGNORECASE,
+)
+_NONFACTUAL_MEMORY_PATTERN = re.compile(
+	r"^(?:например|к\s+примеру|допустим|представь(?:\s+себе)?|переведи(?:\s+фразу)?|вообрази|"
+	r"for\s+example|imagine|if\s+i|translate(?:\s+the\s+phrase)?)\b"
+	r"|\b(?:мой|моя)\s+коллега\s+предпочита\w*\b"
+	r"|\bmy\s+(?:colleague|friend)\s+prefers\b"
+	r"|^[«\"“']\s*(?:я\s+предпочитаю|i\s+prefer)\b",
+	re.IGNORECASE,
+)
 _MEMORY_SIGNAL_PATTERNS = (
 	re.compile(
 		r"\b(?:запомни|помни)\b"
@@ -84,6 +113,13 @@ _MEMORY_SIGNAL_PATTERNS = (
 		r"|\bникогда\s+(?:не\s+)?(?:отвечай|используй)\b"
 		r"|\bi\s+prefer\b"
 		r"|\balways\s+respond\b",
+		re.IGNORECASE,
+	),
+	re.compile(
+		r"\bя\s+не\s+люблю\b"
+		r"|\bя\s+больше\s+не\s+использую\b"
+		r"|\bне\s+забывай\b"
+		r"|\bне\s+забудь\s+запомнить\b",
 		re.IGNORECASE,
 	),
 	re.compile(
@@ -208,6 +244,9 @@ def validate_memory_patch(patch: object) -> StructuredMemory:
 def should_extract_memory(user_message: str) -> bool:
 	text = " ".join(user_message.split())
 	if not text or _BRANCH_LOCAL_MEMORY_PATTERN.search(text):
+		return False
+	if (_MEMORY_OPT_OUT_PATTERN.search(text) or _MEMORY_FORGET_PATTERN.search(text)
+		or _TEMPORARY_MEMORY_PATTERN.search(text) or _NONFACTUAL_MEMORY_PATTERN.search(text)):
 		return False
 	return any(pattern.search(text) for pattern in _MEMORY_SIGNAL_PATTERNS)
 

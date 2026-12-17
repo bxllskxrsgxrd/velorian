@@ -164,6 +164,32 @@ class FakeGroq:
 		self.chat = SimpleNamespace(completions=completions)
 
 
+def test_opt_out_still_generates_chat_without_memory_ai_or_write(authenticated_client, monkeypatch):
+	messages = (
+		"Не запоминай, что я предпочитаю Python.",
+		"Remember that I use React. Don't store this information.",
+		"Забудь, что я предпочитаю длинные ответы.",
+	)
+	completions = MemoryExtractionCompletions({message: {
+		"project": {"forbidden": "value"}, "preferences": {}, "decisions": [],
+	} for message in messages})
+	monkeypatch.setattr(chat_providers, "client", FakeGroq(completions))
+	conversation_id = authenticated_client.post("/api/conversations", json={"title": "Opt out"}).json()["conversation"]["id"]
+	for message in messages:
+		response = authenticated_client.post(f"/api/conversations/{conversation_id}/stream", data={"prompt": message})
+		assert response.status_code == 200
+		assert '"type": "done"' in response.text
+	authenticated_client.portal.call(memory_task_manager.drain)
+	assert len(completions.stream_calls) == len(messages)
+	assert completions.extraction_calls == []
+	user_id = authenticated_client.get("/api/auth/me").json()["user"]["id"]
+	with SessionLocal() as db:
+		assert read_user_memory(db, user_id) == EMPTY_PATCH
+		assert all(run.status == GenerationRunStatus.COMPLETED for run in db.scalars(
+			select(GenerationRun).where(GenerationRun.conversation_id == conversation_id),
+		))
+
+
 def test_memory_extraction_persists_project_preference_and_unique_decision(authenticated_client, monkeypatch, caplog):
 
 	project_message = "Проект использует PostgreSQL как основную базу данных"
