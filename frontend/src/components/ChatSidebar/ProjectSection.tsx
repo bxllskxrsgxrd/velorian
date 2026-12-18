@@ -2,15 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../../api/httpClient';
 import {
 	archiveProject, createProject, deleteProject, listProjects, renameProject, restoreProject,
-	type Project, type ProjectsPage,
+	type Project,
 } from '../../api/projectsApi';
 import { ModalDialog } from '../ui/ModalDialog/ModalDialog';
-import { EditIcon, MoreIcon, PlusIcon, TrashIcon, UndoIcon } from '../icons/AppIcons';
+import { ArchiveIcon, ChevronIcon, EditIcon, FolderIcon, MoreIcon, PlusIcon, TrashIcon, UndoIcon } from '../icons/AppIcons';
 import { reportError } from '../../utils/reportError';
 import './_projectSection.scss';
 
 type ProjectAction = { type: 'create' } | { type: 'rename' | 'archive' | 'restore' | 'delete'; project: Project };
-type LoadState = { key: string; data?: ProjectsPage; error?: string };
+type LoadState = { key: string; projects: Project[]; loadedPage: number; totalPages: number; error?: string };
+const COLLAPSED_STORAGE_KEY = 'velorian:projects-collapsed';
+
+function initialCollapsed(): boolean {
+	try { return window.localStorage.getItem(COLLAPSED_STORAGE_KEY) === 'true'; }
+	catch { return false; }
+}
 
 function projectError(error: unknown): string {
 	if (error instanceof ApiError) {
@@ -38,9 +44,10 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 	onChanged: () => void;
 }) {
 	const [archived, setArchived] = useState(false);
+	const [collapsed, setCollapsed] = useState(initialCollapsed);
 	const [page, setPage] = useState(1);
 	const [revision, setRevision] = useState(0);
-	const [load, setLoad] = useState<LoadState>({ key: '' });
+	const [load, setLoad] = useState<LoadState>({ key: '', projects: [], loadedPage: 0, totalPages: 1 });
 	const [menuId, setMenuId] = useState<string | null>(null);
 	const [menuAbove, setMenuAbove] = useState(false);
 	const [action, setAction] = useState<ProjectAction | null>(null);
@@ -50,10 +57,12 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 	const busyRef = useRef(false);
 	const mutationRef = useRef<AbortController | null>(null);
 	const sectionRef = useRef<HTMLElement>(null);
+	const sentinelRef = useRef<HTMLDivElement>(null);
 	const triggerRef = useRef<HTMLElement | null>(null);
-	const key = `${archived}:${page}:${revision}`;
-	const loading = load.key !== key;
-	const data = loading ? undefined : load.data;
+	const key = `${archived}:${revision}`;
+	const currentLoad = load.key === key ? load : undefined;
+	const loading = !currentLoad || (page > currentLoad.loadedPage && !currentLoad.error);
+	const hasMore = Boolean(currentLoad && currentLoad.loadedPage < currentLoad.totalPages);
 	const closeAction = useCallback(() => {
 		setAction(null);
 		requestAnimationFrame(() => {
@@ -67,16 +76,34 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 		listProjects({ archived, page, signal: controller.signal })
 			.then((result) => {
 				if (controller.signal.aborted) return;
-				if (page > 1 && page > result.totalPages) setPage(Math.max(1, result.totalPages));
-				else setLoad({ key, data: result });
+				setLoad((previous) => {
+					if (page === 1) return { key, projects: result.projects, loadedPage: 1, totalPages: result.totalPages };
+					if (previous.key !== key || previous.loadedPage !== page - 1) return previous;
+					const seen = new Set(previous.projects.map((project) => project.id));
+					return { key, projects: [...previous.projects, ...result.projects.filter((project) => !seen.has(project.id))], loadedPage: page, totalPages: result.totalPages };
+				});
 			})
 			.catch((cause: unknown) => {
 				if (controller.signal.aborted) return;
 				reportError('PROJECT_LIST_FAILED', cause);
-				setLoad({ key, error: projectError(cause) });
+				setLoad((previous) => previous.key === key
+					? { ...previous, error: projectError(cause) }
+					: { key, projects: [], loadedPage: 0, totalPages: 1, error: projectError(cause) });
 			});
 		return () => controller.abort();
 	}, [archived, page, revision, key]);
+
+	useEffect(() => {
+		const sentinel = sentinelRef.current;
+		if (collapsed || loading || !hasMore || !sentinel || typeof IntersectionObserver === 'undefined') return;
+		const loadedPage = currentLoad?.loadedPage;
+		let active = true;
+		const observer = new IntersectionObserver(([entry]) => {
+			if (active && entry.isIntersecting) setPage((current) => current === loadedPage ? current + 1 : current);
+		}, { root: sectionRef.current?.closest('.chat-sidebar__conversations') ?? null });
+		observer.observe(sentinel);
+		return () => { active = false; observer.disconnect(); };
+	}, [collapsed, loading, hasMore, currentLoad?.loadedPage]);
 
 	useEffect(() => () => mutationRef.current?.abort(), []);
 
@@ -103,6 +130,21 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 		setName(next.type === 'rename' ? next.project.name : '');
 		setError(null);
 		setAction(next);
+	}
+
+	function toggleCollapsed() {
+		const next = !collapsed;
+		setCollapsed(next);
+		try { window.localStorage.setItem(COLLAPSED_STORAGE_KEY, String(next)); } catch { /* Storage is optional. */ }
+		setMenuId(null);
+	}
+
+	function toggleArchive() {
+		setArchived((current) => !current);
+		setCollapsed(false);
+		setPage(1);
+		setRevision((current) => current + 1);
+		setMenuId(null);
 	}
 
 
@@ -143,15 +185,20 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 	return <>
 		<section className="project-section" ref={sectionRef} aria-label="Проекты">
 			<div className="project-section__heading">
-				<strong>{archived ? 'Архив проектов' : 'Проекты'}</strong>
-				{!archived && <button type="button" aria-label="Создать проект" title="Создать проект" onClick={() => openAction({ type: 'create' })}><PlusIcon /></button>}
+				<button className="project-section__toggle" type="button" aria-expanded={!collapsed} aria-controls="project-section-list" onClick={toggleCollapsed}>
+					<strong>{archived ? 'Архив проектов' : 'Проекты'}</strong><ChevronIcon aria-hidden="true" className={collapsed ? '' : 'project-section__chevron--down'} />
+				</button>
+				<div className="project-section__actions">
+					<button type="button" aria-label={archived ? 'Активные проекты' : 'Архив проектов'} title={archived ? 'Активные проекты' : 'Архив проектов'} onClick={toggleArchive}>{archived ? <UndoIcon /> : <ArchiveIcon />}</button>
+					{!archived && <button type="button" aria-label="Создать проект" title="Создать проект" onClick={() => openAction({ type: 'create' })}><PlusIcon /></button>}
+				</div>
 			</div>
-			<div className="project-section__list" aria-busy={loading}>
+			<div id="project-section-list" className="project-section__list" aria-busy={loading} hidden={collapsed}>
 				{loading && <p className="project-section__note">Загрузка проектов…</p>}
-				{!loading && load.error && <p className="project-section__error" role="alert">{load.error} <button type="button" onClick={() => setRevision((current) => current + 1)}>Повторить</button></p>}
-				{data?.projects.length === 0 && <p className="project-section__note">{archived ? 'В архиве пока нет проектов' : 'Проектов пока нет'}</p>}
-				{data?.projects.map((project) => <div key={project.id} className={`chat-sidebar__item${activeId === project.id ? ' chat-sidebar__item--active' : ''}`}>
-					<button className="chat-sidebar__select" type="button" aria-current={activeId === project.id ? 'page' : undefined} onClick={() => onOpen(project.id)} title={project.name}><span>{project.name}</span></button>
+				{currentLoad?.error && <p className="project-section__error" role="alert">{currentLoad.error} <button type="button" onClick={() => { setPage(1); setRevision((current) => current + 1); }}>Повторить</button></p>}
+				{!loading && !currentLoad?.error && currentLoad?.projects.length === 0 && <p className="project-section__note">{archived ? 'В архиве пока нет проектов' : 'Проектов пока нет'}</p>}
+				{currentLoad?.projects.map((project) => <div key={project.id} className={`chat-sidebar__item${activeId === project.id ? ' chat-sidebar__item--active' : ''}`}>
+					<button className="chat-sidebar__select" type="button" aria-current={activeId === project.id ? 'page' : undefined} onClick={() => onOpen(project.id)} title={project.name}><FolderIcon /><span>{project.name}</span></button>
 					<button className="chat-sidebar__more" type="button" aria-label={`Действия с проектом «${project.name}»`} aria-expanded={menuId === project.id} onClick={(event) => {
 						const viewport = event.currentTarget.closest('.chat-sidebar__conversations')?.getBoundingClientRect();
 						const row = event.currentTarget.getBoundingClientRect();
@@ -169,15 +216,8 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 						<button type="button" className="chat-sidebar__danger" onClick={() => openAction({ type: 'delete', project })}><TrashIcon />Удалить</button>
 					</div>}
 				</div>)}
+				{!loading && hasMore && !currentLoad?.error && <div className="project-section__sentinel" ref={sentinelRef} aria-hidden="true" />}
 			</div>
-			{data && data.totalPages > 1 && <div className="project-section__pagination">
-				<button type="button" disabled={page === 1} onClick={() => setPage(page - 1)}>Назад</button>
-				<span>Страница {page} из {data.totalPages}</span>
-				<button type="button" disabled={page >= data.totalPages} onClick={() => setPage(page + 1)}>Далее</button>
-			</div>}
-			<button className="project-section__archive" type="button" onClick={() => { setArchived((current) => !current); setPage(1); setMenuId(null); }}>
-				{archived ? 'Активные проекты' : 'Архив проектов'}
-			</button>
 		</section>
 		{action && <ModalDialog
 			title={action.type === 'create' ? 'Новый проект' : action.type === 'rename' ? 'Переименовать проект' : action.type === 'archive' ? 'Архивировать проект?' : action.type === 'restore' ? 'Восстановить проект?' : 'Удалить пустой проект?'}

@@ -280,6 +280,19 @@ export function ChevronIcon({ size = 12, ...props }: IconProps) {
 	);
 }
 
+export function FolderIcon({ size = 16, ...props }: IconProps) {
+	return <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" aria-hidden="true" {...props}>
+		<path d="M1.5 3.25h4.25l1.5 1.5h7.25v8.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-10Z" />
+	</svg>;
+}
+
+export function ArchiveIcon({ size = 16, ...props }: IconProps) {
+	return <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" aria-hidden="true" {...props}>
+		<rect x="1.5" y="2" width="13" height="3.5" rx=".5" />
+		<path d="M2.5 5.5v7.75a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V5.5M6 9h4" />
+	</svg>;
+}
+
 export function DownloadIcon({ size = 16, ...props }: IconProps) {
 	return (
 		<svg width={size - 3} height={size} viewBox="0 0 13 16" fill="currentColor" {...props}>

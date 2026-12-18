@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../api/httpClient';
 import type { Project } from '../../api/projectsApi';
 import { ProjectSection } from './ProjectSection';
@@ -13,9 +13,26 @@ vi.mock('../../api/projectsApi', () => api);
 const project: Project = { id: 'p1', name: 'Проект 😀', createdAt: '', updatedAt: '', archivedAt: null };
 const page = (projects = [project], totalPages = 1) => ({ projects, page: 1, pageSize: 20, total: projects.length, totalPages });
 const props = () => ({ activeId: 'p1', onOpen: vi.fn(), onDeleted: vi.fn(), onChanged: vi.fn() });
+const observers: MockIntersectionObserver[] = [];
+
+class MockIntersectionObserver {
+	readonly observe = vi.fn();
+	readonly disconnect = vi.fn();
+	private callback: IntersectionObserverCallback;
+	readonly options?: IntersectionObserverInit;
+	constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+		this.callback = callback;
+		this.options = options;
+		observers.push(this);
+	}
+	trigger() { this.callback([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver); }
+}
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	window.localStorage.clear();
+	observers.length = 0;
+	vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
 	api.listProjects.mockResolvedValue(page());
 	api.createProject.mockResolvedValue(project);
 	api.renameProject.mockResolvedValue(project);
@@ -23,20 +40,46 @@ beforeEach(() => {
 	api.restoreProject.mockResolvedValue(project);
 	api.deleteProject.mockResolvedValue(undefined);
 });
+afterEach(() => vi.unstubAllGlobals());
 
 describe('ProjectSection', () => {
-	it('shows active route, paginates server data, and opens archived projects', async () => {
-		api.listProjects.mockResolvedValueOnce(page([project], 2)).mockResolvedValueOnce({ ...page([], 2), page: 2 }).mockResolvedValueOnce(page([{ ...project, archivedAt: '2026-01-01' }]));
+	it('shows active route, automatically loads another page, and opens archived projects', async () => {
+		const second = { ...project, id: 'p2', name: 'Второй проект' };
+		api.listProjects.mockResolvedValueOnce(page([project], 2)).mockResolvedValueOnce({ ...page([project, second], 2), page: 2 }).mockResolvedValueOnce(page([{ ...project, archivedAt: '2026-01-01' }]));
 		const handlers = props();
 		render(<ProjectSection {...handlers} />);
 		const item = await screen.findByRole('button', { name: 'Проект 😀' });
 		expect(item).toHaveAttribute('aria-current', 'page');
 		fireEvent.click(item);
 		expect(handlers.onOpen).toHaveBeenCalledWith('p1');
-		fireEvent.click(screen.getByRole('button', { name: 'Далее' }));
+		await waitFor(() => expect(observers.length).toBeGreaterThan(0));
+		observers.at(-1)?.trigger();
+		observers.at(-1)?.trigger();
 		await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith(expect.objectContaining({ page: 2 })));
+		expect(await screen.findByRole('button', { name: 'Второй проект' })).toBeInTheDocument();
+		expect(screen.getAllByRole('button', { name: 'Проект 😀' })).toHaveLength(1);
+		expect(api.listProjects).toHaveBeenCalledTimes(2);
 		fireEvent.click(screen.getByRole('button', { name: 'Архив проектов' }));
 		await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith(expect.objectContaining({ archived: true, page: 1 })));
+		expect(screen.queryByRole('button', { name: 'Создать проект' })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Активные проекты' })).toBeInTheDocument();
+	});
+
+	it('persists collapse, keeps heading actions usable, and expands when archive opens', async () => {
+		const view = render(<ProjectSection {...props()} />);
+		await screen.findByRole('button', { name: 'Проект 😀' });
+		const toggle = screen.getByRole('button', { name: 'Проекты' });
+		expect(toggle).toHaveAttribute('aria-expanded', 'true');
+		fireEvent.click(toggle);
+		expect(toggle).toHaveAttribute('aria-expanded', 'false');
+		expect(screen.queryByRole('button', { name: 'Проект 😀' })).not.toBeInTheDocument();
+		expect(window.localStorage.getItem('velorian:projects-collapsed')).toBe('true');
+		view.unmount();
+		render(<ProjectSection {...props()} />);
+		expect(screen.getByRole('button', { name: 'Проекты' })).toHaveAttribute('aria-expanded', 'false');
+		fireEvent.click(screen.getByRole('button', { name: 'Архив проектов' }));
+		expect(screen.getByRole('button', { name: 'Архив проектов' })).toHaveAttribute('aria-expanded', 'true');
+		expect(screen.queryByRole('button', { name: 'Создать проект' })).not.toBeInTheDocument();
 	});
 
 	it('creates with Enter, rejects invalid names, and prevents duplicate submission', async () => {
