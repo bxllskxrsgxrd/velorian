@@ -186,7 +186,7 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 		<section className="project-section" ref={sectionRef} aria-label="Проекты">
 			<div className="project-section__heading">
 				<button className="project-section__toggle" type="button" aria-expanded={!collapsed} aria-controls="project-section-list" onClick={toggleCollapsed}>
-					<strong>{archived ? 'Архив проектов' : 'Проекты'}</strong><ChevronIcon aria-hidden="true" className={collapsed ? '' : 'project-section__chevron--down'} />
+					<strong>{archived ? 'Архив проектов' : 'Проекты'}</strong><ChevronIcon aria-hidden="true" className={collapsed ? 'project-section__chevron--down' : 'project-section__chevron--up'} />
 				</button>
 				<div className="project-section__actions">
 					<button type="button" aria-label={archived ? 'Активные проекты' : 'Архив проектов'} title={archived ? 'Активные проекты' : 'Архив проектов'} onClick={toggleArchive}>{archived ? <UndoIcon /> : <ArchiveIcon />}</button>
@@ -211,7 +211,7 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 							<button type="button" onClick={() => openAction({ type: 'restore', project })}><UndoIcon />Восстановить</button>
 						</> : <>
 							<button type="button" onClick={() => openAction({ type: 'rename', project })}><EditIcon />Переименовать</button>
-							<button type="button" onClick={() => openAction({ type: 'archive', project })}>Архивировать</button>
+							<button type="button" onClick={() => openAction({ type: 'archive', project })}><ArchiveIcon />Архивировать</button>
 						</>}
 						<button type="button" className="chat-sidebar__danger" onClick={() => openAction({ type: 'delete', project })}><TrashIcon />Удалить</button>
 					</div>}

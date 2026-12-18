@@ -3,8 +3,9 @@
 	flex: 0 0 auto;
 	flex-direction: column;
 	gap: 3px;
-	padding-top: 8px;
-	padding-bottom: 8px;
+	padding-top: 16px;
+	padding-bottom: 16px;
+	margin-bottom: 8px;
 	border-top: 1px solid var(--color-border-subtle);
 	border-bottom: 1px solid var(--color-border-subtle);
 
@@ -14,7 +15,6 @@
 		justify-content: space-between;
 		gap: 4px;
 		min-height: 32px;
-		padding-inline: 10px 4px;
 		color: var(--color-text-secondary);
 		font-size: 13px;
 	}
@@ -30,7 +30,9 @@
 	}
 
 	&__heading button:hover,
-	&__heading button:focus-visible { background: var(--color-bg-elevated); }
+	&__heading button:focus-visible {
+		background: var(--color-bg-elevated);
+	}
 
 	&__toggle {
 		display: flex;
@@ -40,27 +42,56 @@
 		flex: 1 1 auto;
 		min-width: 0;
 		width: auto;
-		padding: 0 6px;
+		padding: 8px 10px;
 		color: inherit !important;
 		font: inherit;
 		text-align: left;
+		border-radius: 9px;
 	}
 
-	&__toggle strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-	&__toggle svg { flex: 0 0 auto; }
-	&__chevron--down { transform: rotate(90deg); }
-	&__actions { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; }
+	&__toggle strong {
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+	&__toggle svg {
+		flex: 0 0 auto;
+	}
+	&__chevron--down {
+		transform: rotate(90deg);
+	}
+	&__chevron--up {
+		transform: rotate(270deg);
+	}
+	&__actions {
+		display: flex;
+		flex: 0 0 auto;
+		align-items: center;
+		gap: 2px;
+	}
 
 	&__list {
 		display: flex;
 		flex-direction: column;
 		gap: 3px;
 	}
-	&__list[hidden] { display: none; }
-	&__list .chat-sidebar__select svg { flex: 0 0 auto; color: var(--color-text-secondary); }
-	&__list .chat-sidebar__item--active .chat-sidebar__select svg { color: var(--color-accent); }
-	&__sentinel { height: 1px; }
-	&__menu--above { top: auto; bottom: calc(100% - 2px); }
+	&__list[hidden] {
+		display: none;
+	}
+	&__list .chat-sidebar__select svg {
+		flex: 0 0 auto;
+		color: var(--color-text-secondary);
+	}
+	&__list .chat-sidebar__item--active .chat-sidebar__select svg {
+		color: var(--color-accent);
+	}
+	&__sentinel {
+		height: 1px;
+	}
+	&__menu--above {
+		top: auto;
+		bottom: calc(100% - 2px);
+	}
 
 	&__note,
 	&__error {
@@ -68,9 +99,15 @@
 		font-size: 13px;
 	}
 
-	&__note { color: var(--color-text-secondary); }
-	&__error { color: var(--color-error); }
-	&__error button { text-decoration: underline; }
+	&__note {
+		color: var(--color-text-secondary);
+	}
+	&__error {
+		color: var(--color-error);
+	}
+	&__error button {
+		text-decoration: underline;
+	}
 
 	&__field {
 		display: grid;
@@ -90,11 +127,18 @@
 	}
 
 	&__field input:focus-visible,
-	button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+	button:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
 }
 
-.chat-sidebar--collapsed .project-section { display: none; }
+.chat-sidebar--collapsed .project-section {
+	display: none;
+}
 
 @media (max-width: 760px) {
-	.chat-sidebar--collapsed .project-section { display: flex; }
+	.chat-sidebar--collapsed .project-section {
+		display: flex;
+	}
 }
