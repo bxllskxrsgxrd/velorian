@@ -13,6 +13,7 @@ from app.core.observability import record_activity_event
 from app.projects.service import owned_project
 from app.projects.conversations import assign_empty_conversation
 from app.generation.generation_tasks import generation_task_manager
+from app.projects import locking
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/conversations", tags=["conversations"])
@@ -73,16 +74,19 @@ def list_deleted_conversations(user: User = Depends(get_current_user), db: Sessi
 
 
 @router.post("")
-def create_conversation(request: Request, payload: ConversationCreatePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def create_conversation(request: Request, payload: ConversationCreatePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
 	raw_title = payload.title.strip()
 	if not raw_title:
 		raise AppError(422, "EMPTY_TITLE", "Название диалога не может быть пустым")
 	title = clean_title(raw_title)
-	if payload.project_id is not None:
-		owned_project(db, payload.project_id, user.id, active=True, lock=True)
-	conversation = Conversation(user_id=user.id, title=title, project_id=payload.project_id)
-	db.add(conversation)
-	db.commit()
+	user_id = user.id
+	db.rollback()
+	async with locking.project_transaction(db, user_id, payload.project_id):
+		if payload.project_id is not None:
+			owned_project(db, payload.project_id, user_id, active=True, lock=True)
+		conversation = Conversation(user_id=user_id, title=title, project_id=payload.project_id)
+		db.add(conversation)
+		db.commit()
 	record_activity_event(
 		user_id=user.id,
 		event_type="conversation.created",
@@ -99,7 +103,11 @@ async def assign_conversation_project(conversation_id: str, payload: Conversatio
 	user_id = user.id
 	db.rollback()
 	async with generation_task_manager.serialize_conversation(user_id, conversation_id):
-		conversation = assign_empty_conversation(db, conversation_id, user_id, payload.project_id)
+		source_project_id = db.scalar(select(Conversation.project_id).where(
+			Conversation.id == conversation_id, Conversation.user_id == user_id))
+		db.rollback()
+		async with locking.project_transaction(db, user_id, source_project_id, payload.project_id):
+			conversation = assign_empty_conversation(db, conversation_id, user_id, payload.project_id)
 		return {"conversation": _conversation_payload(conversation)}
 
 

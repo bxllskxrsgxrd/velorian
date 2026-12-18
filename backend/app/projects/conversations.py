@@ -26,6 +26,6 @@ def assign_empty_conversation(db: Session, conversation_id: str, user_id: str, p
 	if conversation.project_id != project_id:
 		conversation.project_id = project_id
 		conversation.updated_at = utc_now()
-		db.commit()
-		db.refresh(conversation)
+	db.commit()  # Idempotent assignment must also release row locks under the gate.
+	db.refresh(conversation)
 	return conversation

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.auth.auth import get_current_user
@@ -7,7 +7,8 @@ from app.core.database import get_db
 from app.core.models import User
 from app.core.observability import record_activity_event
 from app.projects.schemas import ProjectNamePayload, project_payload
-from app.projects.service import create_project, list_owned_projects, owned_project, rename_project, set_project_archived
+from app.projects.service import create_project, delete_empty_project, list_owned_projects, owned_project, rename_project, set_project_archived
+from app.projects import locking
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/projects", tags=["projects"])
@@ -41,27 +42,47 @@ def get_project(project_id: str, user: User = Depends(get_current_user), db: Ses
 
 
 @router.patch("/{project_id}")
-def rename_project_route(request: Request, project_id: str, payload: ProjectNamePayload,
+async def rename_project_route(request: Request, project_id: str, payload: ProjectNamePayload,
 	user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	project, changed = rename_project(db, project_id, user.id, payload.name)
+	user_id = user.id
+	db.rollback()
+	async with locking.project_transaction(db, user_id, project_id):
+		project, changed = rename_project(db, project_id, user_id, payload.name)
 	if changed:
 		_record_change(request, user.id, project.id, "project.renamed")
 	return {"project": project_payload(project)}
 
 
 @router.post("/{project_id}/archive")
-def archive_project(request: Request, project_id: str,
+async def archive_project(request: Request, project_id: str,
 	user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	project, changed = set_project_archived(db, project_id, user.id, archived=True)
+	user_id = user.id
+	db.rollback()
+	async with locking.project_transaction(db, user_id, project_id):
+		project, changed = set_project_archived(db, project_id, user_id, archived=True)
 	if changed:
 		_record_change(request, user.id, project.id, "project.archived")
 	return {"project": project_payload(project)}
 
 
 @router.post("/{project_id}/restore")
-def restore_project(request: Request, project_id: str,
+async def restore_project(request: Request, project_id: str,
 	user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	project, changed = set_project_archived(db, project_id, user.id, archived=False)
+	user_id = user.id
+	db.rollback()
+	async with locking.project_transaction(db, user_id, project_id):
+		project, changed = set_project_archived(db, project_id, user_id, archived=False)
 	if changed:
 		_record_change(request, user.id, project.id, "project.restored")
 	return {"project": project_payload(project)}
+
+
+@router.delete("/{project_id}", status_code=204)
+async def delete_project(request: Request, project_id: str,
+	user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+	user_id = user.id
+	db.rollback()
+	async with locking.project_transaction(db, user_id, project_id):
+		delete_empty_project(db, project_id, user_id)
+	_record_change(request, user_id, project_id, "project.deleted")
+	return Response(status_code=204)

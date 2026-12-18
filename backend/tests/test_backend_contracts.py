@@ -17,7 +17,7 @@ def test_openapi_matches_stage_1():
 	admin_additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity"}
 	project_additions = {
 		"/api/projects": {"get", "post"},
-		"/api/projects/{project_id}": {"get", "patch"},
+		"/api/projects/{project_id}": {"get", "patch", "delete"},
 		"/api/projects/{project_id}/archive": {"post"},
 		"/api/projects/{project_id}/restore": {"post"},
 		"/api/conversations/{conversation_id}/project": {"patch"},
