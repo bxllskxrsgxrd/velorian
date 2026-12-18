@@ -41,6 +41,13 @@ cd backend
 .venv/bin/python -m pytest -q
 ```
 
+Обычные backend-тесты сами отключают загрузку локального `backend/.env`, задают
+тестовые лимиты и используют временные SQLite и каталог файлов. Для отдельного
+сценария переопределяйте `settings` через `monkeypatch` и `dataclasses.replace`:
+изменение автоматически восстанавливается после теста. PostgreSQL/S3-тесты
+находятся в `backend/integration_tests` и используют собственную изолированную
+конфигурацию, описанную в [инструкции интеграционных проверок](backend/integration_tests/README.md).
+
 В Windows используйте `.venv/Scripts/python.exe` вместо `.venv/bin/python`.
 
 Проверки frontend:

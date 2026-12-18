@@ -4,13 +4,30 @@ import tempfile
 
 
 TEST_DIR = tempfile.mkdtemp(prefix="velorian-tests-")
-os.environ["APP_ENV"] = "test"
-os.environ["AUTH_SECRET"] = "test-secret-that-is-long-enough-for-tests"
-os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DIR}/test.db"
-os.environ["UPLOAD_DIR"] = f"{TEST_DIR}/uploads"
-os.environ["GROQ_API_KEY"] = "test-key"
-os.environ["RATE_LIMIT_REQUESTS"] = "1000"
-os.environ["OBSERVABILITY_LOG_PATH"] = f"{TEST_DIR}/observability.jsonl"
+os.environ.update(
+	PYTHON_DOTENV_DISABLED="1",
+	APP_ENV="test",
+	AUTH_SECRET="test-secret-that-is-long-enough-for-tests",
+	DATABASE_URL=f"sqlite:///{TEST_DIR}/test.db",
+	UPLOAD_DIR=f"{TEST_DIR}/uploads",
+	OBSERVABILITY_LOG_PATH=f"{TEST_DIR}/observability.jsonl",
+	GROQ_API_KEY="test-key",
+	GEMINI_API_KEY="",
+	FILE_STORAGE_DRIVER="local",
+	KNOWLEDGE_SEARCH_DRIVER="text",
+	S3_ENDPOINT="",
+	S3_BUCKET="",
+	S3_ACCESS_KEY="",
+	S3_SECRET_KEY="",
+	AI_PRICING_JSON="{}",
+	RATE_LIMIT_REQUESTS="1000",
+	MAX_INPUT_TOKENS="100000",
+	CHAT_CONTEXT_BUDGET="100000",
+	HISTORY_TOKEN_BUDGET="72000",
+	MAX_OUTPUT_TOKENS="4096",
+	BRANCH_SUMMARY_MAX_OUTPUT_TOKENS="1024",
+	BRANCH_SUMMARY_REQUEST_TOKEN_BUDGET="8000",
+)
 
 import pytest
 from fastapi.testclient import TestClient
