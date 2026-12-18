@@ -52,17 +52,18 @@ def test_filtered_list_uses_constant_queries_without_related_data(client):
 	assert not any('FROM messages' in statement or 'FROM structured_memory_items' in statement for statement in statements)
 
 
-def test_project_generation_is_blocked_before_provider_or_persistence(client, monkeypatch):
+def test_archived_project_generation_is_blocked_before_provider_or_persistence(client, monkeypatch):
 	_register(client)
 	project = _create(client)
 	chat = client.post('/api/conversations', json={'projectId': project['id']}).json()['conversation']
+	assert client.post(f"/api/projects/{project['id']}/archive").status_code == 200
 	from app.generation import generation_routes
 	def forbidden(*args, **kwargs):
 		raise AssertionError('Provider must not be resolved')
 	monkeypatch.setattr(generation_routes, '_chat_providers', forbidden)
 	response = client.post(f"/api/conversations/{chat['id']}/stream", data={'prompt': 'Remember this'})
 	assert response.status_code == 409
-	assert response.json()['error']['code'] == 'PROJECT_GENERATION_UNAVAILABLE'
+	assert response.json()['error']['code'] == 'PROJECT_ARCHIVED'
 	with SessionLocal() as db:
 		assert not db.scalar(select(Message).where(Message.conversation_id == chat['id']))
 		assert not db.scalar(select(GenerationRun).where(GenerationRun.conversation_id == chat['id']))
@@ -160,8 +161,8 @@ def test_assignment_serializes_with_first_message(client, monkeypatch, first):
 				await asyncio.wait_for(arrived.get(), 2)
 			return await asyncio.gather(one, two)
 	one, two = asyncio.run(scenario())
-	assert one.status_code == 200 and two.status_code == 409
+	assert one.status_code == 200 and two.status_code == (409 if first == 'message' else 200)
 	with SessionLocal() as db:
 		row = db.get(Conversation, chat['id'])
 		assert row.project_id == (project['id'] if first == 'assignment' else None)
-		assert len(list(db.scalars(select(GenerationRun).where(GenerationRun.conversation_id == chat['id'])))) == (0 if first == 'assignment' else 1)
+		assert len(list(db.scalars(select(GenerationRun).where(GenerationRun.conversation_id == chat['id'])))) == 1

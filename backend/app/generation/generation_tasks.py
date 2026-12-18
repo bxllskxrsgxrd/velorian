@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
@@ -63,6 +63,23 @@ class GenerationTaskManager:
 	def __init__(self) -> None:
 		self._active: dict[str, _ManagedGeneration] = {}
 		self._request_locks: dict[tuple[str, str], _GenerationRequestLock] = {}
+		self._preparing_conversations: set[tuple[str, str]] = set()
+
+	@contextmanager
+	def preparing_conversation(self, user_id: str, conversation_id: str):
+		"""Account for admitted startup before a GenerationRun/task exists."""
+		key = (user_id, conversation_id)
+		self._preparing_conversations.add(key)
+		try:
+			yield
+		finally:
+			self._preparing_conversations.discard(key)
+
+	def is_preparing_conversation(self, user_id: str, conversation_id: str) -> bool:
+		return (user_id, conversation_id) in self._preparing_conversations
+
+	def live_run_ids(self) -> tuple[str, ...]:
+		return tuple(run_id for run_id in self._active if self.has_task(run_id))
 
 	@asynccontextmanager
 	async def serialize_request(self, user_id: str, idempotency_key: str) -> AsyncIterator[None]:

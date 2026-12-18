@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.core.models import Conversation, GenerationRun, GenerationRunStatus, MemoryExtractionRun, Project, StructuredMemoryItem, utc_now
 from app.chat.memory_tasks import memory_task_manager
+from app.generation.generation_tasks import generation_task_manager
 
 
 def owned_project(db: Session, project_id: str, user_id: str, *, active: bool = False, lock: bool = False) -> Project:
@@ -67,8 +68,11 @@ def ensure_project_idle(db: Session, project_id: str, user_id: str) -> None:
 	processing_memory = db.scalar(select(MemoryExtractionRun.generation_run_id).join(
 		GenerationRun, GenerationRun.id == MemoryExtractionRun.generation_run_id).where(
 		GenerationRun.conversation_id.in_(chats), MemoryExtractionRun.status == "processing").limit(1))
-	if active_run is not None or processing_memory is not None or any(
-		memory_task_manager.has_conversation_jobs(user_id, chat_id) for chat_id in db.scalars(chats)):
+	live_run = db.scalar(select(GenerationRun.id).where(GenerationRun.conversation_id.in_(chats),
+		GenerationRun.id.in_(generation_task_manager.live_run_ids())).limit(1))
+	if active_run is not None or processing_memory is not None or live_run is not None or any(
+		memory_task_manager.has_conversation_jobs(user_id, chat_id) or generation_task_manager.is_preparing_conversation(user_id, chat_id)
+		for chat_id in db.scalars(chats)):
 		raise AppError(409, "PROJECT_BUSY", "В проекте выполняется обработка данных")
 
 

@@ -3,6 +3,7 @@ import hashlib
 import logging
 import re
 import time
+from contextlib import ExitStack
 from collections.abc import AsyncIterator
 from typing import Literal
 from uuid import uuid4
@@ -18,7 +19,7 @@ from app.providers import chat_providers
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, ai_usage_logger
 from app.auth.auth import get_current_user
 from app.chat.branch_summaries import _update_branch_summary
-from app.chat.chat_attachments import FILE_REQUEST_PATTERN, copy_message_attachments, pending_message_attachments, prepare_message_attachments, store_message_attachments
+from app.chat.chat_attachments import FILE_REQUEST_PATTERN, copy_message_attachments, pending_message_attachments, prepare_message_attachments, prepare_project_attachments, store_message_attachments
 from app.chat.chat_branches import _active_branch_messages, _message_parent_ids, select_branch_variant
 from app.chat.chat_context import build_chat_context
 from app.chat.memory import retrieve_relevant_memory_async
@@ -41,6 +42,8 @@ from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Me
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 from app.knowledge.rag import estimate_tokens
 from app.core.rate_limit import rate_limiter
+from app.projects import locking
+from app.projects.service import owned_project
 
 
 router = APIRouter(prefix=settings.api_prefix, tags=["chat"])
@@ -496,10 +499,25 @@ async def stream_chat(
 	db.rollback()
 	async with generation_task_manager.serialize_conversation(user_id, conversation_id):
 		async with generation_task_manager.serialize_request(user_id, key):
-			return await _start_chat(
-				request, conversation_id, prompt, web_search, search_mode, model_id,
-				retry_message_id, edit_message_id, files, user, db,
-			)
+			conversation = _owned_conversation(db, conversation_id, user_id)
+			project_id = conversation.project_id
+			with ExitStack() as preparation:
+				async with locking.project_transaction(db, user_id, project_id):
+					existing = get_generation_run_by_idempotency_key(user_id=user_id, idempotency_key=key)
+					if project_id is not None and existing is None:
+						owned_project(db, project_id, user_id, active=True)
+					db.refresh(user)
+					db.expunge_all()
+					db.rollback()
+					preparation.enter_context(generation_task_manager.preparing_conversation(user_id, conversation_id))
+				try:
+					return await _start_chat(
+						request, conversation_id, prompt, web_search, search_mode, model_id,
+						retry_message_id, edit_message_id, files, user, db,
+					)
+				finally:
+					# Roll back an interrupted startup before clearing its admission.
+					db.rollback()
 
 
 async def _start_chat(
@@ -517,8 +535,6 @@ async def _start_chat(
 ):
 	rate_limiter.check(f"chat:{user.id}")
 	conversation = _owned_conversation(db, conversation_id, user.id)
-	if conversation.project_id is not None:
-		raise AppError(409, "PROJECT_GENERATION_UNAVAILABLE", "Генерация в проектных диалогах пока недоступна")
 	chat_model = _chat_providers().resolve_model(model_id)
 	request_id = _request_id(request)
 	idempotency_key = _generation_idempotency_key(request_id)
@@ -586,6 +602,22 @@ async def _start_chat(
 		(message.id for message in reversed(active_branch) if message.role == "assistant"),
 		None,
 	)
+	prepared_attachments = None
+	prepared_title = None
+	if conversation.project_id is not None:
+		db.expunge_all()
+		db.rollback()
+		if not retry_message_id and not edit_message_id:
+			if not prompt and not files and automatic_paste is None:
+				raise AppError(422, "EMPTY_MESSAGE", "Введите сообщение или прикрепите файл")
+			if estimate_tokens(prompt) > settings.max_input_tokens // 2:
+				raise AppError(413, "MESSAGE_TOO_LARGE", "Сообщение слишком большое")
+			prepared_attachments = await prepare_project_attachments(user.id, conversation.id, files, automatic_paste,
+				client=chat_providers.client, request_id=request_id)
+			if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
+				prepared_title = await _generate_chat_title(title_source, title_source or prompt or files[0].filename or "Новый чат",
+					user_id=user.id, conversation_id=conversation.id, correlation_id=request_id)
+		db.add(conversation)
 	async with pending_message_attachments(db) as pending_files:
 		if edit_message_id:
 			if not prompt and automatic_paste is None:
@@ -662,11 +694,12 @@ async def _start_chat(
 
 			await store_message_attachments(
 				db, user.id, user_message, files, automatic_paste, client=chat_providers.client, request_id=request_id, pending_files=pending_files,
+				**({"prepared_attachments": prepared_attachments} if prepared_attachments is not None else {}),
 			)
 
 			if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
 				fallback_source = title_source or prompt or files[0].filename or "Новый чат"
-				conversation.title = await _generate_chat_title(
+				conversation.title = prepared_title if prepared_title is not None else await _generate_chat_title(
 					title_source,
 					fallback_source,
 					user_id=user.id,
@@ -712,6 +745,7 @@ async def _start_chat(
 		.where(Message.id == user_message.id)
 	)
 	try:
+		user_payload = _message_payload(user_message)
 		file_generation = bool(FILE_REQUEST_PATTERN.search(prompt))
 		ai_messages, knowledge_result, uses_knowledge_context, excluded_history = build_chat_context(
 			db,
@@ -731,6 +765,7 @@ async def _start_chat(
 			excluded_history,
 			correlation_id=request_id,
 			user_id=user.id,
+			**({"release_transaction": True} if conversation.project_id is not None else {}),
 		)
 		if summary_updated:
 			ai_messages, knowledge_result, uses_knowledge_context, excluded_history = build_chat_context(
@@ -773,7 +808,6 @@ async def _start_chat(
 		else:
 			task_type = "chat"
 			prompt_version = "chat:v1"
-		user_payload = _message_payload(user_message)
 	except asyncio.CancelledError:
 		db.rollback()
 		failed_assistant = db.get(Message, assistant_id)
@@ -824,6 +858,9 @@ async def _start_chat(
 		task_type=task_type,
 		prompt_version=prompt_version,
 	)
+	if conversation.project_id is not None:
+		db.expunge_all()
+		db.rollback()
 	queue = generation_task_manager.start(
 		generation_run.id,
 		lambda publish, cancel_status: _execute_chat_generation(spec, publish, cancel_status),

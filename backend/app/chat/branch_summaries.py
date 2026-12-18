@@ -1023,6 +1023,7 @@ async def _update_branch_summary(
 	*,
 	correlation_id: str | None = None,
 	user_id: str | None = None,
+	release_transaction: bool = False,
 ) -> bool:
 	if not excluded_history:
 		return False
@@ -1055,6 +1056,12 @@ async def _update_branch_summary(
 			if not _branch_summary_request_fits(existing_summary, candidate):
 				break
 			batch = candidate
+		if release_transaction:
+			# All pending message changes were committed before summarization.
+			# Detach loaded snapshots so rollback cannot trigger lazy refreshes
+			# while the provider consumes their scalar fields.
+			db.expunge_all()
+			db.rollback()
 		if batch:
 			summary_text = await _generate_branch_summary(
 				client,

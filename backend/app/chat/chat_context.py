@@ -12,7 +12,8 @@ from app.knowledge.knowledge import list_knowledge, retrieve_knowledge
 from app.knowledge.knowledge_retrieval import KnowledgeRetrievalResult, log_knowledge_retrieval, resolve_knowledge_query
 from app.documents.markdown_files import markdown_file_name
 from app.chat.memory import MemoryEntry, retrieve_relevant_memory, is_safe_memory_fact
-from app.core.models import Attachment, Message, StructuredMemoryItem
+from app.core.models import Attachment, Conversation, Message, StructuredMemoryItem
+from app.projects.service import owned_project
 from app.knowledge.rag import estimate_tokens, retrieve_chunks
 
 
@@ -164,6 +165,12 @@ def build_chat_context(
 	*,
 	retrieved_memory: list[MemoryEntry] | None = None,
 ) -> tuple[list[dict[str, str]], KnowledgeRetrievalResult | None, bool, list[Message]]:
+	conversation = db.scalar(select(Conversation).where(Conversation.id == conversation_id,
+		Conversation.user_id == user_id, Conversation.deleted_at.is_(None)))
+	if conversation is None:
+		raise AppError(404, "CONVERSATION_NOT_FOUND", "Диалог не найден")
+	if conversation.project_id is not None:
+		owned_project(db, conversation.project_id, user_id, active=True)
 	conversation_messages = list(db.scalars(
 		select(Message)
 		.where(Message.conversation_id == conversation_id)
@@ -199,8 +206,11 @@ def build_chat_context(
 		else None
 	)
 	summary_tokens = estimate_tokens(summary_message["content"]) if summary_message is not None else 0
-	knowledge_query = resolve_knowledge_query(db, user_id, prompt, explicit_search=knowledge_search)
-	use_knowledge = knowledge_search or knowledge_query.intent == "list" or knowledge_query.options.requested_approach is not None or bool(knowledge_query.options.metadata_filters)
+	knowledge_query = None
+	use_knowledge = False
+	if conversation.project_id is None:
+		knowledge_query = resolve_knowledge_query(db, user_id, prompt, explicit_search=knowledge_search)
+		use_knowledge = knowledge_search or knowledge_query.intent == "list" or knowledge_query.options.requested_approach is not None or bool(knowledge_query.options.metadata_filters)
 	system_prompt = FILE_GENERATION_PROMPT if file_generation else KNOWLEDGE_PROMPT if use_knowledge else CHAT_PROMPT
 	messages: list[dict[str, str]] = [{
 		"role": "system",

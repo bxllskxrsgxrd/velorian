@@ -262,6 +262,37 @@ async def _store_extracted_attachment(
 		))
 
 
+async def prepare_project_attachments(user_id: str, conversation_id: str, files: list[UploadFile],
+	automatic_paste: tuple[str, bytes] | None, *, client: AsyncGroq | None, request_id: str) -> list[tuple]:
+	"""Perform OCR/Vision before opening the project message transaction."""
+	prepared = []
+	total_size = 0
+	for upload in files:
+		file_name = validate_file_name(upload.filename or "")
+		try:
+			content, total_size = await _read_upload(upload, total_size)
+			content_type = upload.content_type or "application/octet-stream"
+			extracted = await _extract_file(file_name, content_type, content, client=client,
+				user_id=user_id, conversation_id=conversation_id, correlation_id=request_id)
+		except Exception as error:
+			if isinstance(error, AppError):
+				raise
+			raise AppError(422, "FILE_PROCESSING_FAILED", f"Не удалось обработать файл {file_name}") from error
+		finally:
+			await upload.close()
+		prepared.append((file_name, content_type, content, extracted))
+	if automatic_paste is not None:
+		file_name, content = automatic_paste
+		total_size += len(content)
+		if total_size > settings.max_total_file_size:
+			raise AppError(413, "ATTACHMENTS_TOTAL_SIZE_LIMIT_EXCEEDED", "Общий размер файлов превышает лимит", {
+				"actualTotalSize": total_size, "maximumTotalSize": settings.max_total_file_size})
+		extracted = await _extract_file(file_name, "text/plain", content, client=client,
+			user_id=user_id, conversation_id=conversation_id, correlation_id=request_id)
+		prepared.append((file_name, "text/plain", content, extracted))
+	return prepared
+
+
 async def store_message_attachments(
 	db: Session,
 	user_id: str,
@@ -272,7 +303,12 @@ async def store_message_attachments(
 	client: AsyncGroq | None,
 	request_id: str,
 	pending_files: PendingAttachmentFiles,
+	prepared_attachments: list[tuple] | None = None,
 ) -> None:
+	if prepared_attachments is not None:
+		for file_name, content_type, content, extracted in prepared_attachments:
+			await _store_extracted_attachment(db, user_id, message, file_name, content_type, content, extracted, pending_files)
+		return
 	total_size = 0
 	for upload in files:
 		file_name = validate_file_name(upload.filename or "")
