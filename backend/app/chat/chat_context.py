@@ -147,7 +147,9 @@ def _format_structured_memory_context(items: list[StructuredMemoryItem] | list[M
 		elif item.category in {"project", "preferences"} and item.name is not None:
 			category = memory[item.category]
 			assert isinstance(category, dict)
-			category[item.name] = item.value
+			matches = [entry for entry in items if entry.category == item.category and entry.name == item.name]
+			category[item.name] = (item.value if len(matches) == 1 else [
+				{"scope": entry.scope, "value": entry.value} for entry in matches])
 	return STRUCTURED_MEMORY_CONTEXT_PREFIX + json.dumps(memory, ensure_ascii=False, sort_keys=True)
 
 
@@ -286,7 +288,7 @@ def build_chat_context(
 	memory_message: dict[str, str] | None = None
 	memory_tokens = 0
 	context_budget_before_memory = system_tokens + summary_tokens + user_tokens + task_specific_tokens + history_tokens
-	for item in (retrieved_memory if retrieved_memory is not None else retrieve_relevant_memory(db, user_id, prompt)):
+	for item in (retrieved_memory if retrieved_memory is not None else retrieve_relevant_memory(db, user_id, prompt, conversation_id=conversation_id)):
 		if not is_safe_memory_fact(item.name, item.value):
 			continue
 		candidate_items = [*memory_items, item]

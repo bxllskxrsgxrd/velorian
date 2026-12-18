@@ -721,7 +721,7 @@ async def _start_chat(
 			user_message,
 			knowledge_search=search_mode == "knowledge",
 			file_generation=file_generation,
-			retrieved_memory=await retrieve_relevant_memory_async(user.id, prompt),
+			retrieved_memory=await retrieve_relevant_memory_async(user.id, prompt, conversation_id=conversation.id),
 		)
 		summary_updated = await _update_branch_summary(
 			chat_providers.client,
@@ -741,7 +741,7 @@ async def _start_chat(
 				user_message,
 				knowledge_search=search_mode == "knowledge",
 				file_generation=file_generation,
-				retrieved_memory=await retrieve_relevant_memory_async(user.id, prompt),
+				retrieved_memory=await retrieve_relevant_memory_async(user.id, prompt, conversation_id=conversation.id),
 			)
 		if excluded_history:
 			logger.warning(

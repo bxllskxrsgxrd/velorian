@@ -11,7 +11,7 @@ from typing import Literal, TypeVar
 
 import anyio
 
-from sqlalchemy import select, or_, text
+from sqlalchemy import and_, select, or_, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.orm import Session
@@ -47,6 +47,7 @@ class MemoryEntry:
 	category: str
 	name: str | None
 	value: object
+	scope: str = "unassigned"
 
 
 @dataclass(frozen=True)
@@ -111,11 +112,11 @@ def _source_values(user_id: str, source: MemorySource | None) -> dict:
 		source_created_at=source.created_at if source else None)
 
 
-async def retrieve_relevant_memory_async(user_id: str, query: str) -> list[MemoryEntry]:
+async def retrieve_relevant_memory_async(user_id: str, query: str, *, conversation_id: str | None = None) -> list[MemoryEntry]:
 	def read():
 		with SessionLocal() as db:
-			return [MemoryEntry(item.category, item.name, deepcopy(item.value))
-				for item in retrieve_relevant_memory(db, user_id, query)]
+			return [MemoryEntry(item.category, item.name, deepcopy(item.value), item.scope)
+				for item in retrieve_relevant_memory(db, user_id, query, conversation_id=conversation_id)]
 	return await run_memory_db(read)
 
 
@@ -416,25 +417,55 @@ def _memory_fingerprint(item: StructuredMemoryItem) -> tuple[str, str | None, st
 	return category, name, encoded
 
 
+def _memory_read_filter(user_id: str, conversation_id: str | None):
+	global_scope = and_(StructuredMemoryItem.scope == "global", StructuredMemoryItem.project_id.is_(None))
+	unassigned_scope = and_(StructuredMemoryItem.scope == "unassigned", StructuredMemoryItem.project_id.is_(None))
+	if conversation_id is None:
+		# Preserve standalone legacy calls. Chat context always supplies an id;
+		# no unconfirmed call gains access to project or global scope.
+		return (StructuredMemoryItem.user_id == user_id, unassigned_scope)
+	owned_project = select(Project.id).where(Project.id == Conversation.project_id, Project.user_id == user_id).exists()
+	conversation = select(Conversation.project_id).where(
+		Conversation.id == conversation_id, Conversation.user_id == user_id,
+		Conversation.deleted_at.is_(None), or_(Conversation.project_id.is_(None), owned_project))
+	project_id = conversation.scalar_subquery()
+	return (StructuredMemoryItem.user_id == user_id, conversation.exists(), or_(
+		global_scope, and_(unassigned_scope, project_id.is_(None)),
+		and_(StructuredMemoryItem.scope == "project", StructuredMemoryItem.project_id == project_id)))
+
+
+def _override_global_preferences(items: list[StructuredMemoryItem]) -> list[StructuredMemoryItem]:
+	groups: dict[tuple[str, str], list[StructuredMemoryItem]] = {}
+	for item in items:
+		if item.category == "preferences" and item.name is not None and item.scope in {"global", "project"}:
+			groups.setdefault((item.scope, normalize_preference_name(item.name)), []).append(item)
+	# Multiple aliases in either scope are ambiguous; leave their independent
+	# values to the existing ranking and conservative deduplication.
+	overridden = {key for scope, key in groups if scope == "project" and len(groups[(scope, key)]) == 1
+		and len(groups.get(("global", key), [])) == 1}
+	return [item for item in items if not (item.scope == "global" and item.category == "preferences"
+		and item.name is not None and normalize_preference_name(item.name) in overridden)]
+
+
 def retrieve_relevant_memory(
 	db: Session,
 	user_id: str,
 	query: str,
 	*,
 	limit: int = 5,
+	conversation_id: str | None = None,
 ) -> list[StructuredMemoryItem]:
 	query_terms = search_terms(query)
 	if not query_terms or limit <= 0:
 		return []
 	items = list(db.scalars(
 		select(StructuredMemoryItem)
-		.where(StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.scope == "unassigned")
+		.where(*_memory_read_filter(user_id, conversation_id))
 		.order_by(StructuredMemoryItem.updated_at.desc(), StructuredMemoryItem.id),
 	))
+	items = _override_global_preferences([item for item in items if is_safe_memory_fact(item.name, item.value)])
 	scored: list[tuple[float, int, StructuredMemoryItem]] = []
 	for recency_rank, item in enumerate(items):
-		if not is_safe_memory_fact(item.name, item.value):
-			continue
 		name_terms = search_terms(item.name or "")
 		value_terms = search_terms(json.dumps(item.value, ensure_ascii=False, sort_keys=True))
 		score = sum(
@@ -453,10 +484,11 @@ def retrieve_relevant_memory(
 			scored.append((score, recency_rank, item))
 	scored.sort(key=lambda match: (-match[0], match[1]))
 	selected: list[StructuredMemoryItem] = []
-	seen: set[tuple[str, str | None, str]] = set()
+	seen: set[tuple[object, ...]] = set()
 	for _, _, item in scored:
 		fingerprint = _memory_fingerprint(item)
 		if fingerprint is not None:
+			fingerprint = (item.scope, item.project_id, *fingerprint)
 			if fingerprint in seen:
 				continue
 			seen.add(fingerprint)
