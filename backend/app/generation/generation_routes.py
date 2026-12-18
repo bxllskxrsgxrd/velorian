@@ -516,8 +516,10 @@ async def _start_chat(
 	db: Session,
 ):
 	rate_limiter.check(f"chat:{user.id}")
-	chat_model = _chat_providers().resolve_model(model_id)
 	conversation = _owned_conversation(db, conversation_id, user.id)
+	if conversation.project_id is not None:
+		raise AppError(409, "PROJECT_GENERATION_UNAVAILABLE", "Генерация в проектных диалогах пока недоступна")
+	chat_model = _chat_providers().resolve_model(model_id)
 	request_id = _request_id(request)
 	idempotency_key = _generation_idempotency_key(request_id)
 	existing_run = get_generation_run_by_idempotency_key(

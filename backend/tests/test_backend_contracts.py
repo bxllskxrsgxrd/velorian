@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,17 +20,27 @@ def test_openapi_matches_stage_1():
 		"/api/projects/{project_id}": {"get", "patch"},
 		"/api/projects/{project_id}/archive": {"post"},
 		"/api/projects/{project_id}/restore": {"post"},
+		"/api/conversations/{conversation_id}/project": {"patch"},
 	}
 	additions = admin_additions | set(project_additions)
 	assert set(current["paths"]) == set(baseline["paths"]) | additions
 	for path, methods in project_additions.items():
 		assert set(current["paths"][path]) == methods
-	assert set(current["components"]["schemas"]) - set(baseline["components"]["schemas"]) == {"ProjectNamePayload"}
+	new_schemas = {"ProjectNamePayload", "ConversationCreatePayload", "ConversationProjectPayload"}
+	assert set(current["components"]["schemas"]) - set(baseline["components"]["schemas"]) == new_schemas
+	current = deepcopy(current)
+	create_schema = current["components"]["schemas"]["ConversationCreatePayload"]
+	assert set(create_schema["properties"]) == {"title", "projectId"}
+	assert create_schema["properties"]["title"] == baseline["components"]["schemas"]["ConversationPayload"]["properties"]["title"]
+	parameters = current["paths"]["/api/conversations"]["get"]["parameters"]
+	assert {parameter["name"] for parameter in parameters} - {parameter["name"] for parameter in baseline["paths"]["/api/conversations"]["get"]["parameters"]} == {"projectId", "unassigned"}
+	current["paths"]["/api/conversations"]["get"]["parameters"] = [parameter for parameter in parameters if parameter["name"] not in {"projectId", "unassigned"}]
+	current["paths"]["/api/conversations"]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"] = "#/components/schemas/ConversationPayload"
 	assert {**current,
 		"paths": {path: value for path, value in current["paths"].items() if path not in additions},
 		"components": {**current["components"], "schemas": {
 			name: schema for name, schema in current["components"]["schemas"].items()
-			if name != "ProjectNamePayload"
+			if name not in new_schemas
 		}},
 	} == baseline
 
@@ -75,6 +86,9 @@ def test_http_examples_match_stage_1(client, monkeypatch):
 
 	def normalize(value):
 		if isinstance(value, dict):
+			if "projectId" in value and "title" in value:
+				assert value["projectId"] is None
+				value = {key: item for key, item in value.items() if key != "projectId"}
 			return {
 				key: "<timestamp>" if key in {"createdAt", "updatedAt", "deletedAt"} and item is not None else normalize(item)
 				for key, item in value.items()

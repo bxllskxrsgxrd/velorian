@@ -41,6 +41,10 @@ class MemoryTaskManager:
             raise RuntimeError('Memory jobs are still active')
         self._closed = False
 
+    def has_conversation_jobs(self, user_id: str, conversation_id: str) -> bool:
+        return any(job.user_id == user_id and job.conversation_id == conversation_id
+            for job, _ in [*self._pending, *self._active.values()])
+
     def submit(self, job: MemoryJob, process: MemoryProcessor) -> bool:
         if not should_extract_memory(job.text):
             return False

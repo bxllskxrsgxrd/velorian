@@ -1,5 +1,5 @@
-from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Query, Request, Response
+from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,9 @@ from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.models import Conversation, User, utc_now
 from app.core.observability import record_activity_event
+from app.projects.service import owned_project
+from app.projects.conversations import assign_empty_conversation
+from app.generation.generation_tasks import generation_task_manager
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/conversations", tags=["conversations"])
@@ -19,9 +22,19 @@ class ConversationPayload(BaseModel):
 	title: str = Field(default="Новый чат", min_length=1, max_length=160)
 
 
+class ConversationCreatePayload(ConversationPayload):
+	project_id: str | None = Field(default=None, alias="projectId")
+
+
+class ConversationProjectPayload(BaseModel):
+	model_config = ConfigDict(extra="forbid")
+	project_id: str | None = Field(alias="projectId")
+
+
 def _conversation_payload(conversation: Conversation, include_messages: bool = False) -> dict:
 	payload = {
 		"id": conversation.id,
+		"projectId": conversation.project_id,
 		"title": conversation.title,
 		"createdAt": conversation.created_at.isoformat(),
 		"updatedAt": conversation.updated_at.isoformat(),
@@ -33,11 +46,20 @@ def _conversation_payload(conversation: Conversation, include_messages: bool = F
 
 
 @router.get("")
-def list_conversations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-	items = db.scalars(select(Conversation).where(
+def list_conversations(project_id: str | None = Query(default=None, alias="projectId"), unassigned: bool = False,
+	user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+	if project_id is not None and unassigned:
+		raise AppError(422, "INVALID_PROJECT_FILTER", "Выберите один фильтр принадлежности")
+	query = select(Conversation).where(
 		Conversation.user_id == user.id,
 		Conversation.deleted_at.is_(None),
-	).order_by(desc(Conversation.updated_at))).all()
+	)
+	if project_id is not None:
+		owned_project(db, project_id, user.id)
+		query = query.where(Conversation.project_id == project_id)
+	elif unassigned:
+		query = query.where(Conversation.project_id.is_(None))
+	items = db.scalars(query.order_by(desc(Conversation.updated_at))).all()
 	return {"conversations": [_conversation_payload(item) for item in items]}
 
 
@@ -51,12 +73,14 @@ def list_deleted_conversations(user: User = Depends(get_current_user), db: Sessi
 
 
 @router.post("")
-def create_conversation(request: Request, payload: ConversationPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_conversation(request: Request, payload: ConversationCreatePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
 	raw_title = payload.title.strip()
 	if not raw_title:
 		raise AppError(422, "EMPTY_TITLE", "Название диалога не может быть пустым")
 	title = clean_title(raw_title)
-	conversation = Conversation(user_id=user.id, title=title)
+	if payload.project_id is not None:
+		owned_project(db, payload.project_id, user.id, active=True, lock=True)
+	conversation = Conversation(user_id=user.id, title=title, project_id=payload.project_id)
 	db.add(conversation)
 	db.commit()
 	record_activity_event(
@@ -67,6 +91,16 @@ def create_conversation(request: Request, payload: ConversationPayload, user: Us
 		correlation_id=request.state.request_id,
 	)
 	return {"conversation": _conversation_payload(conversation)}
+
+
+@router.patch("/{conversation_id}/project")
+async def assign_conversation_project(conversation_id: str, payload: ConversationProjectPayload,
+	user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+	user_id = user.id
+	db.rollback()
+	async with generation_task_manager.serialize_conversation(user_id, conversation_id):
+		conversation = assign_empty_conversation(db, conversation_id, user_id, payload.project_id)
+		return {"conversation": _conversation_payload(conversation)}
 
 
 @router.post("/trash/{conversation_id}/restore")
