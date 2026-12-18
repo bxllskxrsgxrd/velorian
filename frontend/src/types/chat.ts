@@ -118,6 +118,7 @@ export type PreviewFile = {
 export type ConversationSummary = {
 	id: string;
 	title: string;
+	projectId?: string | null;
 	createdAt: string;
 	updatedAt: string;
 	deletedAt?: string | null;

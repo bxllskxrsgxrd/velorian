@@ -19,6 +19,7 @@ import { ProfileSecurityPage } from './pages/ProfileSecurityPage';
 import { AdminUsagePage, AdminActivityPage } from './pages/AdminAnalyticsPages';
 
 const KnowledgePage = lazy(() => import('./pages/KnowledgePage'));
+const ProjectPage = lazy(() => import('./pages/ProjectPage').then((module) => ({ default: module.ProjectPage })));
 const KnowledgeEditorPage = lazy(() => import('./pages/KnowledgeEditorPage').then((module) => ({ default: module.KnowledgeEditorPage })));
 const ApproachesPage = lazy(() => import('./pages/ApproachesPage').then((module) => ({ default: module.ApproachesPage })));
 const ApproachEditorPage = lazy(() => import('./pages/ApproachEditorPage').then((module) => ({ default: module.ApproachEditorPage })));
@@ -65,6 +66,7 @@ function App() {
 		<Route element={<AppLayout user={user} onLogout={handleLogout} />}>
 			<Route path="/chat/new" element={<ChatPage />} />
 			<Route path="/chat/:chatId" element={<ChatPage />} />
+			<Route path="/projects/:projectId" element={<ProjectPage />} />
 			<Route path="/chats/:conversationId" element={<Navigate to={`/chat/${location.pathname.split('/').pop() ?? 'new'}`} replace />} />
 			<Route path="/knowledge" element={<KnowledgePage user={user} />} />
 			<Route path="/knowledge/new" element={<KnowledgeEditorPage />} />

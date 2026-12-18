@@ -40,6 +40,7 @@ import { reportError } from '../../utils/reportError';
 import { useToast } from '../../hooks/useToast';
 import { IconButton } from '../ui/IconButton/IconButton';
 import { Button } from '../ui/Button/Button';
+import { ProjectSection } from './ProjectSection';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -101,6 +102,10 @@ type ChatSidebarProps = {
 	onOpenProfile: () => void;
 	onOpenSettings: () => void;
 	onOpenAdmin: () => void;
+	activeProjectId?: string | null;
+	onOpenProject?: (id: string) => void;
+	onProjectDeleted?: (id: string) => void;
+	onProjectChanged?: () => void;
 	activeSection?: 'chat' | 'knowledge';
 };
 
@@ -145,9 +150,10 @@ export function ChatSidebar(props: ChatSidebarProps) {
 	const debouncedSearch = useDebounce(search, 250);
 	const conversations = useMemo(() => {
 		const query = debouncedSearch.trim().toLocaleLowerCase('ru');
+		const ordinary = allConversations.filter((item) => !item.projectId);
 		return query
-			? allConversations.filter((item) => item.title.toLocaleLowerCase('ru').includes(query))
-			: allConversations;
+			? ordinary.filter((item) => item.title.toLocaleLowerCase('ru').includes(query))
+			: ordinary;
 	}, [allConversations, debouncedSearch]);
 	const administrativeAccess = props.user.role === 'admin' || props.user.role === 'owner';
 	const roleBadge = props.user.role === 'owner' || props.user.role === 'admin' ? props.user.role : null;
@@ -239,7 +245,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
 				results.forEach((result, index) => {
 					if (result.status !== 'fulfilled') return;
 					removeDeletedConversation(ids[index]);
-					upsertConversation(result.value);
+					if (!result.value.projectId) upsertConversation(result.value);
 					restoredIds.push(ids[index]);
 				});
 				removeSelectedTrashIds(restoredIds);
@@ -337,7 +343,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
 
 	return (
 		<>
-			<aside ref={sidebarRef} className={sidebarClass} aria-label="Навигация по чатам">
+			<aside ref={sidebarRef} className={sidebarClass} aria-label="Навигация">
 				<div className="chat-sidebar__header">
 					<div className="chat-sidebar__brand">
 						<button
@@ -385,6 +391,12 @@ export function ChatSidebar(props: ChatSidebarProps) {
 				>
 					База знаний
 				</SidebarButton>
+				{props.onOpenProject && props.onProjectDeleted && props.onProjectChanged && <ProjectSection
+					activeId={props.activeProjectId ?? null}
+					onOpen={props.onOpenProject}
+					onDeleted={props.onProjectDeleted}
+					onChanged={props.onProjectChanged}
+				/>}
 				{isCollapsed && (
 					<SidebarButton
 						icon={<SearchIcon />}

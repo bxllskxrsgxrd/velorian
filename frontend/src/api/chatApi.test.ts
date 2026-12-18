@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createConversation, loadAttachmentFile, resumeGeneration, stopGeneration, streamChat } from './chatApi';
+import { createConversation, listConversations, loadAttachmentFile, resumeGeneration, stopGeneration, streamChat } from './chatApi';
 import { setCsrfToken } from './httpClient';
 
 afterEach(() => vi.restoreAllMocks());
+
+it('requests only ordinary conversations for the sidebar', async () => {
+	const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ conversations: [] }), { status: 200 }));
+	await listConversations({ unassigned: true });
+	expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations?unassigned=true');
+});
 
 describe('streamChat', () => {
 	it('parses NDJSON events split across network chunks', async () => {

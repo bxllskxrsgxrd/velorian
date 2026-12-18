@@ -101,8 +101,11 @@ export async function logout(): Promise<void> {
 	setCsrfToken(null);
 }
 
-export async function listConversations(): Promise<ConversationSummary[]> {
-	return (await requestJson<{ conversations: ConversationSummary[] }>('/conversations')).conversations;
+export async function listConversations(options: { unassigned?: boolean; projectId?: string } = {}): Promise<ConversationSummary[]> {
+	const query = new URLSearchParams();
+	if (options.unassigned) query.set('unassigned', 'true');
+	if (options.projectId) query.set('projectId', options.projectId);
+	return (await requestJson<{ conversations: ConversationSummary[] }>(`/conversations${query.size ? `?${query}` : ''}`)).conversations;
 }
 
 export async function listDeletedConversations(): Promise<ConversationSummary[]> {

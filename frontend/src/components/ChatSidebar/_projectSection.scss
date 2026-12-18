@@ -1,0 +1,98 @@
+.project-section {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	min-height: 0;
+	max-height: min(38dvh, 330px);
+	padding-top: 8px;
+	border-top: 1px solid var(--color-border-subtle);
+
+	&__heading {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		min-height: 32px;
+		padding-inline: 10px 4px;
+		color: var(--color-text-secondary);
+		font-size: 13px;
+	}
+
+	&__heading button {
+		display: grid;
+		place-items: center;
+		width: 32px;
+		height: 32px;
+		border: 0;
+		border-radius: var(--radius-medium);
+		background: transparent;
+	}
+
+	&__heading button:hover,
+	&__heading button:focus-visible { background: var(--color-bg-elevated); }
+
+	&__list {
+		min-height: 0;
+		overflow: visible;
+		@include app-scrollbar;
+	}
+	&__list--scroll { overflow-y: auto; }
+	&__menu--above { top: auto; bottom: calc(100% - 2px); }
+
+	&__note,
+	&__error {
+		margin: 6px 10px;
+		font-size: 13px;
+	}
+
+	&__note { color: var(--color-text-secondary); }
+	&__error { color: var(--color-error); }
+	&__error button { text-decoration: underline; }
+
+	&__pagination {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 3px;
+		font-size: 11px;
+		color: var(--color-text-secondary);
+	}
+
+	&__pagination button,
+	&__archive {
+		border: 0;
+		background: transparent;
+		color: var(--color-text-secondary);
+		font: inherit;
+		cursor: pointer;
+	}
+
+	&__pagination button:disabled { opacity: .5; cursor: default; }
+	&__archive { align-self: flex-start; padding: 6px 10px; font-size: 12px; }
+	&__archive:hover { color: var(--color-text-primary); }
+
+	&__field {
+		display: grid;
+		gap: 8px;
+		font-size: 14px;
+	}
+
+	&__field input {
+		width: 100%;
+		min-height: 42px;
+		padding: 8px 12px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-medium);
+		background: var(--color-bg-elevated);
+		color: var(--color-text-primary);
+		font: inherit;
+	}
+
+	&__field input:focus-visible,
+	button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+}
+
+.chat-sidebar--collapsed .project-section { display: none; }
+
+@media (max-width: 760px) {
+	.chat-sidebar--collapsed .project-section { display: flex; }
+}

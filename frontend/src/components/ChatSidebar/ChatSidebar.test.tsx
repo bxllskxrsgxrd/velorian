@@ -109,6 +109,13 @@ describe('ChatSidebar menus', () => {
 		expect(onRename).toHaveBeenCalledWith(conversation, 'Новое название');
 	});
 
+	it('keeps project conversations out of the ordinary chat history', () => {
+		useConversationsStore.getState().setConversations([conversation, { ...conversation, id: 'project-chat', title: 'Диалог проекта', projectId: 'project-1' }]);
+		renderSidebar();
+		expect(screen.getByRole('button', { name: 'Короткий чат' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Диалог проекта' })).not.toBeInTheDocument();
+	});
+
 	it('opens profile and settings from the user account menu without admin access', () => {
 		const { onOpenProfile, onOpenSettings, onLogout } = renderSidebar();
 

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { deleteConversation, listConversations, renameConversation } from '../../api/chatApi';
 import { useChatStore } from '../../stores/chatStore';
@@ -33,14 +33,17 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 	const resetPrompt = usePromptStore((state) => state.reset);
 	const sidebarOpen = useUiStore((state) => state.isSidebarOpen);
 	const setSidebarOpen = useUiStore((state) => state.setSidebarOpen);
+	const [projectRevision, setProjectRevision] = useState(0);
 	const chatMatch = location.pathname.match(/^\/chat\/([^/]+)$/);
 	const activeConversationId = chatMatch && chatMatch[1] !== 'new' ? decodeURIComponent(chatMatch[1]) : null;
+	const projectMatch = location.pathname.match(/^\/projects\/([^/]+)$/);
+	const activeProjectId = projectMatch ? decodeURIComponent(projectMatch[1]) : null;
 	const activeSection = location.pathname.startsWith('/knowledge') ? 'knowledge' : 'chat';
 	const { showToast } = useToast();
 
 	useEffect(() => {
 		let cancelled = false;
-		listConversations()
+		listConversations({ unassigned: true })
 			.then((items) => {
 				if (!cancelled) setConversations(items);
 			})
@@ -120,6 +123,10 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 			<ChatSidebar
 				user={user}
 				activeConversationId={activeConversationId}
+				activeProjectId={activeProjectId}
+				onOpenProject={(id) => { navigate(`/projects/${encodeURIComponent(id)}`); setSidebarOpen(false); }}
+				onProjectDeleted={() => { navigate('/chat/new', { replace: true }); setSidebarOpen(false); }}
+				onProjectChanged={() => setProjectRevision((current) => current + 1)}
 				activeSection={activeSection}
 				onSelect={(id) => {
 					navigate(`/chat/${encodeURIComponent(id)}`);
@@ -147,7 +154,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 				onOpenSettings={() => openStandaloneSection('/settings')}
 				onOpenAdmin={() => openStandaloneSection('/admin')}
 			/>
-			<Outlet context={{ onExport: handleExport }} />
+			<Outlet context={{ onExport: handleExport, projectRevision }} />
 			{sidebarOpen && (
 				<button
 					className="chat-shell__backdrop"
