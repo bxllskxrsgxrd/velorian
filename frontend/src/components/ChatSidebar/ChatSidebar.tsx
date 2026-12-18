@@ -415,13 +415,13 @@ export function ChatSidebar(props: ChatSidebarProps) {
 				>
 					База знаний
 				</SidebarButton>
-				{props.onOpenProject && props.onProjectDeleted && props.onProjectChanged && <ProjectSection
-					activeId={props.activeProjectId ?? null}
-					onOpen={props.onOpenProject}
-					onDeleted={props.onProjectDeleted}
-					onChanged={props.onProjectChanged}
-				/>}
-				<nav className="chat-sidebar__conversations" aria-label="История диалогов">
+				<nav className="chat-sidebar__conversations" aria-label="Проекты и диалоги">
+					{props.onOpenProject && props.onProjectDeleted && props.onProjectChanged && <ProjectSection
+						activeId={props.activeProjectId ?? null}
+						onOpen={props.onOpenProject}
+						onDeleted={props.onProjectDeleted}
+						onChanged={props.onProjectChanged}
+					/>}
 					{conversations.length === 0 && <p className="chat-sidebar__empty">Диалогов пока нет</p>}
 					{conversations.map((conversation) => (
 						<div

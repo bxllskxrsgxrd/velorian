@@ -146,15 +146,16 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 				<strong>{archived ? 'Архив проектов' : 'Проекты'}</strong>
 				{!archived && <button type="button" aria-label="Создать проект" title="Создать проект" onClick={() => openAction({ type: 'create' })}><PlusIcon /></button>}
 			</div>
-			<div className={`project-section__list${(data?.projects.length ?? 0) > 6 ? ' project-section__list--scroll' : ''}`} aria-busy={loading}>
+			<div className="project-section__list" aria-busy={loading}>
 				{loading && <p className="project-section__note">Загрузка проектов…</p>}
 				{!loading && load.error && <p className="project-section__error" role="alert">{load.error} <button type="button" onClick={() => setRevision((current) => current + 1)}>Повторить</button></p>}
 				{data?.projects.length === 0 && <p className="project-section__note">{archived ? 'В архиве пока нет проектов' : 'Проектов пока нет'}</p>}
 				{data?.projects.map((project) => <div key={project.id} className={`chat-sidebar__item${activeId === project.id ? ' chat-sidebar__item--active' : ''}`}>
 					<button className="chat-sidebar__select" type="button" aria-current={activeId === project.id ? 'page' : undefined} onClick={() => onOpen(project.id)} title={project.name}><span>{project.name}</span></button>
 					<button className="chat-sidebar__more" type="button" aria-label={`Действия с проектом «${project.name}»`} aria-expanded={menuId === project.id} onClick={(event) => {
-						const listBottom = event.currentTarget.closest('.project-section__list')?.getBoundingClientRect().bottom ?? window.innerHeight;
-						setMenuAbove((data?.projects.length ?? 0) > 6 && listBottom - event.currentTarget.getBoundingClientRect().bottom < 145);
+						const viewport = event.currentTarget.closest('.chat-sidebar__conversations')?.getBoundingClientRect();
+						const row = event.currentTarget.getBoundingClientRect();
+						setMenuAbove(Boolean(viewport && viewport.bottom - row.bottom < 145 && row.top - viewport.top > viewport.bottom - row.bottom));
 						setMenuId((current) => current === project.id ? null : project.id);
 					}}><MoreIcon /></button>
 					{menuId === project.id && <div className={`chat-sidebar__context-menu${menuAbove ? ' project-section__menu--above' : ''}`}>

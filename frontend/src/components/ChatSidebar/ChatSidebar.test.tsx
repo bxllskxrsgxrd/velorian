@@ -23,6 +23,12 @@ const api = vi.hoisted(() => ({
 
 vi.mock('../../api/chatApi', () => api);
 
+const projectsApi = vi.hoisted(() => ({
+	listProjects: vi.fn(), createProject: vi.fn(), renameProject: vi.fn(),
+	archiveProject: vi.fn(), restoreProject: vi.fn(), deleteProject: vi.fn(),
+}));
+vi.mock('../../api/projectsApi', () => projectsApi);
+
 const conversation = {
 	id: 'chat-1',
 	title: 'Короткий чат',
@@ -30,7 +36,7 @@ const conversation = {
 	updatedAt: '',
 };
 
-function renderSidebar(isCollapsed = false, role: 'user' | 'admin' | 'owner' = 'user') {
+function renderSidebar(isCollapsed = false, role: 'user' | 'admin' | 'owner' = 'user', withProjects = false) {
 	const onSelect = vi.fn();
 	const onRename = vi.fn();
 	const onDelete = vi.fn();
@@ -47,6 +53,9 @@ function renderSidebar(isCollapsed = false, role: 'user' | 'admin' | 'owner' = '
 		<ChatSidebar
 			user={{ id: 'user', email: 'user@example.com', login: 'user', role }}
 			activeConversationId="chat-1"
+			onOpenProject={withProjects ? vi.fn() : undefined}
+			onProjectDeleted={withProjects ? vi.fn() : undefined}
+			onProjectChanged={withProjects ? vi.fn() : undefined}
 			onSelect={onSelect}
 			onNew={vi.fn()}
 			onDelete={onDelete}
@@ -69,6 +78,7 @@ describe('ChatSidebar menus', () => {
 		api.listDeletedConversations.mockResolvedValue([]);
 		api.listDeletedKnowledgeItems.mockResolvedValue([]);
 		api.listConversations.mockResolvedValue([conversation]);
+		projectsApi.listProjects.mockResolvedValue({ projects: [], page: 1, pageSize: 20, total: 0, totalPages: 0 });
 
 		useConversationsStore.getState().setConversations([conversation]);
 		useConversationsStore.getState().setDeletedConversations([]);
@@ -118,6 +128,27 @@ describe('ChatSidebar menus', () => {
 		renderSidebar();
 		expect(screen.getByRole('button', { name: 'Короткий чат' })).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Диалог проекта' })).not.toBeInTheDocument();
+	});
+
+	it('keeps many projects and chats in one scrolling region below fixed controls', async () => {
+		const projects = Array.from({ length: 20 }, (_, index) => ({
+			id: `project-${index}`, name: `Проект ${index}`, archivedAt: null, createdAt: '', updatedAt: '',
+		}));
+		projectsApi.listProjects.mockResolvedValue({ projects, page: 1, pageSize: 20, total: 20, totalPages: 1 });
+		useConversationsStore.getState().setConversations(Array.from({ length: 40 }, (_, index) => ({
+			id: `chat-${index}`, title: `Чат ${index}`, createdAt: '', updatedAt: '', projectId: null,
+		})));
+		renderSidebar(false, 'user', true);
+		const scrollRegion = screen.getByRole('navigation', { name: 'Проекты и диалоги' });
+		await screen.findByRole('button', { name: 'Проект 19' });
+		expect(scrollRegion.firstElementChild).toHaveClass('project-section');
+		expect(scrollRegion).toContainElement(screen.getByRole('button', { name: 'Чат 39' }));
+		expect(scrollRegion.querySelectorAll('.chat-sidebar__item')).toHaveLength(60);
+		expect(scrollRegion.querySelector('.project-section__list--scroll')).toBeNull();
+		expect(scrollRegion).not.toContainElement(screen.getByRole('button', { name: 'Поиск диалогов' }));
+		expect(scrollRegion).not.toContainElement(screen.getByRole('button', { name: 'user' }));
+		fireEvent.click(screen.getByRole('button', { name: 'Действия с проектом «Проект 19»' }));
+		expect(screen.getByRole('button', { name: 'Переименовать' })).toBeInTheDocument();
 	});
 
 	it('opens profile and settings from the user account menu without admin access', () => {
