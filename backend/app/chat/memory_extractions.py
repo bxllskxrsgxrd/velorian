@@ -17,8 +17,10 @@ def _utc(value):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def claim_memory_extraction(db, user_id: str, run_id: str, *, provider_available: bool = True) -> bool:
-    resolve_memory_source(db, user_id, run_id)
+def claim_memory_extraction(db, user_id: str, run_id: str, *, provider_available: bool = True, expected_source=None) -> bool:
+    source = resolve_memory_source(db, user_id, run_id, lock=True)
+    if expected_source is not None and source != expected_source:
+        raise ValueError("Memory source changed")
     cutoff = db.scalar(select(SCHEMA_MIGRATIONS.c.applied_at).where(SCHEMA_MIGRATIONS.c.version == MIGRATION_VERSION))
     if cutoff is None:
         raise ValueError("Memory extraction migration is not confirmed")

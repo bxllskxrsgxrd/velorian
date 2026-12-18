@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
-from app.chat.memory import should_extract_memory
+from app.chat.memory import MemorySource, should_extract_memory
 from app.core.observability import log_technical_event
 
 
@@ -15,6 +15,7 @@ class MemoryJob:
     conversation_id: str
     correlation_id: str
     text: str
+    source: MemorySource | None = None
 
 
 MemoryProcessor = Callable[[MemoryJob], Awaitable[None]]

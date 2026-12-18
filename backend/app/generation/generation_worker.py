@@ -4,8 +4,8 @@ import logging
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, replace
 from typing import TypeVar
 from uuid import uuid4
 
@@ -32,12 +32,13 @@ from app.chat.conversations import message_payload as _message_payload
 from app.core.database import SessionLocal
 from app.core.errors import AppError
 from app.generation.generation_runs import InvalidGenerationRunTransition, finalize_generation_run, get_generation_run, start_generation_run
-from app.generation.generation_tasks import GenerationPublisher, _event
+from app.generation.generation_tasks import GenerationPublisher, _event, generation_task_manager
 from app.providers.groq_diagnostics import log_compact_fallback_started, log_groq_api_error
-from app.chat.memory import AmbiguousPreferenceError, run_memory_db, add_memory_decision, read_user_memory, should_extract_memory, upsert_preference_memory, upsert_project_memory, validate_memory_patch, resolve_memory_source
+from app.chat.memory import AmbiguousPreferenceError, MemorySource, memory_scope_filter, run_memory_db, add_memory_decision, should_extract_memory, upsert_preference_memory, upsert_project_memory, validate_memory_patch, resolve_memory_source
+from app.projects import locking
 from app.chat.memory_tasks import MemoryJob, memory_task_manager
 from app.chat.memory_extractions import claim_memory_extraction, finish_memory_extraction
-from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, utc_now
+from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, StructuredMemoryItem, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 
 
@@ -189,6 +190,23 @@ async def _extract_memory_patch(
 		return None
 
 
+@asynccontextmanager
+async def _memory_scope_guard(source: MemorySource | None):
+	if source is None:
+		yield
+		return
+	async with generation_task_manager.serialize_conversation(source.user_id, source.conversation_id):
+		async with locking.serialize_projects(source.user_id, source.project_id):
+			yield
+
+
+def _begin_memory_write(db: Session) -> None:
+	# Fresh, worker-owned sessions only. SQLite SELECT does not begin a write
+	# transaction in the driver's legacy mode; protect source checks as well.
+	if db.get_bind().dialect.name == "sqlite":
+		db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+
+
 async def _extract_and_store_memory(
 	user_id: str,
 	user_message: str,
@@ -196,17 +214,31 @@ async def _extract_and_store_memory(
 	conversation_id: str | None = None,
 	correlation_id: str | None = None,
 	source_generation_run_id: str | None = None,
+	expected_source: MemorySource | None = None,
 ) -> None:
 	if not should_extract_memory(user_message):
 		return
+	if source_generation_run_id is None and (conversation_id is not None or expected_source is not None):
+		logger.warning("Memory source unconfirmed: reason=missing_generation")
+		return
 	claimed = False
+	source = None
 	if source_generation_run_id:
+		def load_source():
+			with SessionLocal() as db:
+				confirmed = resolve_memory_source(db, user_id, source_generation_run_id)
+				if conversation_id != confirmed.conversation_id or (expected_source is not None and expected_source != confirmed):
+					raise ValueError("Memory source changed")
+				return confirmed
 		def claim():
 			with SessionLocal() as db:
+				_begin_memory_write(db)
 				return claim_memory_extraction(db, user_id, source_generation_run_id,
-					provider_available=chat_providers.client is not None)
+					provider_available=chat_providers.client is not None, expected_source=source)
 		try:
-			claimed = await run_memory_db(claim)
+			source = await run_memory_db(load_source)
+			async with _memory_scope_guard(source):
+				claimed = await run_memory_db(claim)
 		except Exception as error:
 			logger.warning("Memory claim unconfirmed: error_type=%s", type(error).__name__)
 			return
@@ -241,7 +273,11 @@ async def _extract_and_store_memory(
 		with SessionLocal() as db:
 			commit_attempted = False
 			try:
-				source = resolve_memory_source(db, user_id, source_generation_run_id) if source_generation_run_id else None
+				if source_generation_run_id:
+					_begin_memory_write(db)
+					confirmed = resolve_memory_source(db, user_id, source_generation_run_id, lock=True)
+					if confirmed != source:
+						raise ValueError("Memory source changed")
 				project = patch["project"]
 				preferences = patch["preferences"]
 				decisions = patch["decisions"]
@@ -253,8 +289,8 @@ async def _extract_and_store_memory(
 						upsert_preference_memory(db, user_id, name, value, commit=False, source=source)
 					except AmbiguousPreferenceError:
 						logger.warning("Memory preference skipped: reason=ambiguous_existing_entries")
-				existing_memory = read_user_memory(db, user_id)
-				existing_decisions = existing_memory["decisions"]
+				existing_decisions = list(db.scalars(select(StructuredMemoryItem.value).where(
+					*memory_scope_filter(user_id, source), StructuredMemoryItem.category == "decisions")))
 				assert isinstance(existing_decisions, list)
 				for decision in decisions:
 					if decision not in existing_decisions:
@@ -270,7 +306,8 @@ async def _extract_and_store_memory(
 				logger.warning("Memory persistence failed: error_type=%s commit_outcome=%s",
 					type(error).__name__, "unconfirmed" if commit_attempted else "not_committed")
 	try:
-		persisted = await run_memory_db(persist)
+		async with _memory_scope_guard(source):
+			persisted = await run_memory_db(persist)
 	except asyncio.CancelledError:
 		# M.2 drains the actual commit first; a completed receipt cannot be overwritten.
 		await finish_failure("interrupted", "CANCELLED")
@@ -285,7 +322,7 @@ async def _extract_and_store_memory(
 async def _process_memory_job(job: MemoryJob) -> None:
 	await _extract_and_store_memory(job.user_id, job.text,
 		conversation_id=job.conversation_id, correlation_id=job.correlation_id,
-		source_generation_run_id=job.run_id)
+		source_generation_run_id=job.run_id, expected_source=job.source)
 
 
 @dataclass(frozen=True)
@@ -309,6 +346,7 @@ class ChatGenerationSpec:
 class _GenerationState:
 	status: GenerationRunStatus
 	error_code: str | None
+	memory_source: MemorySource | None = None
 
 
 def _state_result(result: tuple[GenerationRun, bool]) -> tuple[_GenerationState, bool]:
@@ -511,10 +549,16 @@ async def _complete_generation(spec: ChatGenerationSpec, answer: str, generated_
 					keys.extend(asyncio.run(store_generated_files(db, spec.user_id,
 						spec.conversation_id, message, generated_files)))
 				conversation.updated_at = utc_now()
-				return _state_result(_finalize_generation_safely(
+				state, changed = _state_result(_finalize_generation_safely(
 					user_id=spec.user_id, run_id=spec.run_id,
 					status=GenerationRunStatus.COMPLETED, assistant_content=answer,
 					request_id=spec.request_id, db=db, save_attempt=attempt, sequence=sequence))
+				if state.status == GenerationRunStatus.COMPLETED:
+					try:
+						state = replace(state, memory_source=resolve_memory_source(db, spec.user_id, spec.run_id))
+					except Exception as error:
+						logger.warning("Memory source unavailable after completion: error_type=%s", type(error).__name__)
+				return state, changed
 		try:
 			run, changed = await _run_generation_db(transaction)
 			await _cleanup_unreferenced_generated_files(keys)
@@ -787,9 +831,10 @@ async def _execute_chat_generation_impl(
 		async def process_memory_after_done(job: MemoryJob):
 			await memory_ready.wait()
 			await _process_memory_job(job)
-		memory_task_manager.submit(MemoryJob(run_id=spec.run_id, user_id=spec.user_id,
-			conversation_id=spec.conversation_id, correlation_id=spec.request_id,
-			text=spec.user_message_content), process_memory_after_done)
+		if final_run.memory_source is not None:
+			memory_task_manager.submit(MemoryJob(run_id=spec.run_id, user_id=spec.user_id,
+				conversation_id=spec.conversation_id, correlation_id=spec.request_id,
+				text=spec.user_message_content, source=final_run.memory_source), process_memory_after_done)
 		error_stage = "post_completion"
 		log_technical_event(
 			"info",

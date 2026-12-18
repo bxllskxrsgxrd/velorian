@@ -47,7 +47,9 @@ def test_create_get_and_list_allow_duplicate_names_and_plain_conversations(clien
 	assert conversation.status_code == 200
 	with SessionLocal() as db:
 		assert db.get(Conversation, conversation.json()["conversation"]["id"]).project_id is None
-		assert all(project.user_id == user_id for project in db.scalars(select(Project)))
+		assert [(project.id, project.user_id) for project in db.scalars(select(Project).where(
+			Project.id.in_([first['id'], second['id']])).order_by(Project.id))] == sorted([
+			(first['id'], user_id), (second['id'], user_id)])
 
 
 @pytest.mark.parametrize("name,expected", [

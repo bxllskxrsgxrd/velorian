@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.orm import Session
 
 from app.knowledge.knowledge_retrieval import search_terms
-from app.core.models import StructuredMemoryItem, Conversation, Message, GenerationRun, GenerationRunStatus, utc_now
+from app.core.models import StructuredMemoryItem, Conversation, Message, GenerationRun, GenerationRunStatus, Project, utc_now
 from app.core.config import settings
 from app.core.database import SessionLocal
 
@@ -55,22 +55,52 @@ class MemorySource:
 	message_id: str
 	generation_run_id: str
 	created_at: datetime
+	conversation_id: str | None = None
+	scope: str = "unassigned"
+	project_id: str | None = None
 
 
-def resolve_memory_source(db: Session, user_id: str, run_id: str) -> MemorySource:
-	row = db.execute(select(Message.id, Message.created_at).join(
+def resolve_memory_source(db: Session, user_id: str, run_id: str, *, lock: bool = False) -> MemorySource:
+	query = select(Message.id, Message.created_at, Conversation.id.label("conversation_id"), Conversation.project_id).join(
 		GenerationRun, GenerationRun.branch_anchor_message_id == Message.id
 	).join(Conversation, Conversation.id == Message.conversation_id).where(
 		GenerationRun.id == run_id, GenerationRun.user_id == user_id,
 		GenerationRun.status == GenerationRunStatus.COMPLETED,
 		GenerationRun.conversation_id == Conversation.id,
-		Conversation.user_id == user_id, Message.role == "user",
-	)).one_or_none()
+		Conversation.user_id == user_id, Conversation.deleted_at.is_(None), Message.role == "user",
+	)
+	if lock:
+		query = query.with_for_update(of=Conversation)
+	row = db.execute(query).one_or_none()
 	if row is None:
 		raise ValueError("Unconfirmed memory source")
+	if row.project_id is not None:
+		project_query = select(Project.id).where(Project.id == row.project_id,
+			Project.user_id == user_id, Project.archived_at.is_(None))
+		if lock:
+			project_query = project_query.with_for_update()
+		if db.scalar(project_query) is None:
+			raise ValueError("Unavailable memory project")
 	timestamp = row.created_at
 	timestamp = timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp.astimezone(timezone.utc)
-	return MemorySource(user_id, row.id, run_id, timestamp)
+	return MemorySource(user_id, row.id, run_id, timestamp, row.conversation_id,
+		"project" if row.project_id is not None else "unassigned", row.project_id)
+
+
+def memory_scope_values(user_id: str, source: MemorySource | None) -> dict:
+	if source is None:
+		return {"scope": "unassigned", "project_id": None}
+	if source.user_id != user_id or source.scope not in {"unassigned", "project"} or (
+		(source.scope == "project") != (source.project_id is not None)):
+		raise ValueError("Invalid memory scope")
+	return {"scope": source.scope, "project_id": source.project_id}
+
+
+def memory_scope_filter(user_id: str, source: MemorySource | None):
+	values = memory_scope_values(user_id, source)
+	return (StructuredMemoryItem.user_id == user_id,
+		StructuredMemoryItem.scope == values["scope"],
+		StructuredMemoryItem.project_id == values["project_id"])
 
 
 def _source_values(user_id: str, source: MemorySource | None) -> dict:
@@ -465,14 +495,15 @@ def _upsert_named_memory(
 	commit: bool = True,
 	source: MemorySource | None = None,
 ) -> StructuredMemoryItem:
+	scope_values = memory_scope_values(user_id, source)
+	scope_filter = memory_scope_filter(user_id, source)
 	normalized_name = name.strip()
 	if not normalized_name:
 		raise ValueError("Memory name must not be empty")
 	if category == "preferences":
 		normalized_name = normalize_preference_name(normalized_name)
 		matches = [entry for entry in db.scalars(select(StructuredMemoryItem).where(
-			StructuredMemoryItem.user_id == user_id,
-			StructuredMemoryItem.scope == "unassigned",
+			*scope_filter,
 			StructuredMemoryItem.category == category,
 		)) if entry.name is not None and normalize_preference_name(entry.name) == normalized_name]
 		if len(matches) > 1:
@@ -480,8 +511,7 @@ def _upsert_named_memory(
 		item = matches[0] if matches else None
 	else:
 		item = db.scalar(select(StructuredMemoryItem).where(
-			StructuredMemoryItem.user_id == user_id,
-			StructuredMemoryItem.scope == "unassigned",
+			*scope_filter,
 			StructuredMemoryItem.category == category,
 			StructuredMemoryItem.name == normalized_name,
 		))
@@ -490,18 +520,18 @@ def _upsert_named_memory(
 	name_to_write = item.name if item is not None else normalized_name
 	provenance = _source_values(user_id, source)
 	insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-	statement = insert(StructuredMemoryItem).values(user_id=user_id, scope="unassigned", category=category,
+	statement = insert(StructuredMemoryItem).values(user_id=user_id, **scope_values, category=category,
 		name=name_to_write, value=value, **provenance)
 	condition = StructuredMemoryItem.source_created_at.is_(None)
 	if source is not None:
 		condition = or_(condition, StructuredMemoryItem.source_created_at < source.created_at)
 	db.execute(statement.on_conflict_do_update(
-		index_elements=["user_id", "category", "name"],
-		index_where=text("scope = 'unassigned' AND name IS NOT NULL"),
+		index_elements=(["user_id", "project_id", "category", "name"] if scope_values["scope"] == "project" else ["user_id", "category", "name"]),
+		index_where=(text("scope = 'project' AND name IS NOT NULL") if scope_values["scope"] == "project" else text("scope = 'unassigned' AND name IS NOT NULL")),
 		set_=dict(value=value, updated_at=utc_now(), **provenance), where=condition,
 	))
 	item = db.scalar(select(StructuredMemoryItem).where(
-		StructuredMemoryItem.user_id == user_id, StructuredMemoryItem.scope == "unassigned", StructuredMemoryItem.category == category,
+		*scope_filter, StructuredMemoryItem.category == category,
 		StructuredMemoryItem.name == name_to_write,
 	).execution_options(populate_existing=True))
 	if commit:
@@ -518,7 +548,7 @@ def upsert_preference_memory(db: Session, user_id: str, name: str, value: object
 
 
 def add_memory_decision(db: Session, user_id: str, value: object, *, commit: bool = True, source: MemorySource | None = None) -> StructuredMemoryItem:
-	item = StructuredMemoryItem(user_id=user_id, category="decisions", name=None, value=value, **_source_values(user_id, source))
+	item = StructuredMemoryItem(user_id=user_id, **memory_scope_values(user_id, source), category="decisions", name=None, value=value, **_source_values(user_id, source))
 	db.add(item)
 	if commit:
 		db.commit()
