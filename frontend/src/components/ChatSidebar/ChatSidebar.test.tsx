@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
 	emptyKnowledgeTrash: vi.fn(),
 	listDeletedConversations: vi.fn(),
 	listDeletedKnowledgeItems: vi.fn(),
+	listConversations: vi.fn(),
 	permanentlyDeleteConversation: vi.fn(),
 	permanentlyDeleteKnowledgeItem: vi.fn(),
 	restoreConversation: vi.fn(),
@@ -30,6 +31,7 @@ const conversation = {
 };
 
 function renderSidebar(isCollapsed = false, role: 'user' | 'admin' | 'owner' = 'user') {
+	const onSelect = vi.fn();
 	const onRename = vi.fn();
 	const onDelete = vi.fn();
 	const onOpenProfile = vi.fn();
@@ -45,7 +47,7 @@ function renderSidebar(isCollapsed = false, role: 'user' | 'admin' | 'owner' = '
 		<ChatSidebar
 			user={{ id: 'user', email: 'user@example.com', login: 'user', role }}
 			activeConversationId="chat-1"
-			onSelect={vi.fn()}
+			onSelect={onSelect}
 			onNew={vi.fn()}
 			onDelete={onDelete}
 			onRename={onRename}
@@ -57,7 +59,7 @@ function renderSidebar(isCollapsed = false, role: 'user' | 'admin' | 'owner' = '
 		/>,
 	);
 
-	return { onRename, onDelete, onOpenProfile, onOpenSettings, onOpenAdmin, onLogout };
+	return { onSelect, onRename, onDelete, onOpenProfile, onOpenSettings, onOpenAdmin, onLogout };
 }
 
 describe('ChatSidebar menus', () => {
@@ -66,10 +68,12 @@ describe('ChatSidebar menus', () => {
 
 		api.listDeletedConversations.mockResolvedValue([]);
 		api.listDeletedKnowledgeItems.mockResolvedValue([]);
+		api.listConversations.mockResolvedValue([conversation]);
 
 		useConversationsStore.getState().setConversations([conversation]);
 		useConversationsStore.getState().setDeletedConversations([]);
 		useConversationsStore.getState().setSearch('');
+		useUiStore.getState().setSidebarOpen(false);
 
 		useKnowledgeStore.getState().setDeletedItems([]);
 		useChatStore.getState().resetConversation();
@@ -277,15 +281,44 @@ describe('ChatSidebar menus', () => {
 		}));
 	});
 
-	it('expands the collapsed sidebar from the search button', () => {
+	it('opens search from the header and restores focus after closing', async () => {
+		renderSidebar();
+		const trigger = screen.getByRole('button', { name: 'Поиск диалогов' });
+		fireEvent.click(trigger);
+		expect(await screen.findByRole('dialog', { name: 'Поиск диалогов' })).toBeInTheDocument();
+		const input = screen.getByRole('combobox', { name: 'Поиск по диалогам' });
+		expect(input).toHaveFocus();
+		fireEvent.change(input, { target: { value: 'запрос' } });
+		fireEvent.click(screen.getByRole('button', { name: 'Закрыть поиск (Esc)' }));
+		expect(screen.queryByRole('dialog', { name: 'Поиск диалогов' })).not.toBeInTheDocument();
+		await waitFor(() => expect(trigger).toHaveFocus());
+		fireEvent.click(trigger);
+		expect(screen.getByRole('combobox', { name: 'Поиск по диалогам' })).toHaveValue('');
+		expect(api.listConversations).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(['ctrlKey', 'metaKey'] as const)('opens search with %s while the sidebar remains collapsed', async (modifier) => {
 		renderSidebar(true);
+		expect(screen.queryByRole('button', { name: 'Поиск диалогов' })).not.toBeInTheDocument();
+		fireEvent.keyDown(document, { key: 'k', [modifier]: true });
+		expect(await screen.findByRole('dialog', { name: 'Поиск диалогов' })).toBeInTheDocument();
+		expect(useUiStore.getState().isSidebarCollapsed).toBe(true);
+	});
 
-		fireEvent.click(
-			screen.getByRole('button', {
-				name: 'Развернуть панель и найти чат',
-			}),
-		);
+	it('keeps focus in search when reopened before the prior focus restoration frame', async () => {
+		renderSidebar();
+		const trigger = screen.getByRole('button', { name: 'Поиск диалогов' });
+		fireEvent.click(trigger);
+		fireEvent.click(screen.getByRole('button', { name: 'Закрыть поиск (Esc)' }));
+		fireEvent.click(trigger);
+		await waitFor(() => expect(screen.getByRole('combobox', { name: 'Поиск по диалогам' })).toHaveFocus());
+	});
 
-		expect(useUiStore.getState().isSidebarCollapsed).toBe(false);
+	it('does not steal Cmd+K from another open dialog', () => {
+		renderSidebar();
+		fireEvent.click(screen.getByRole('button', { name: /Действия с чатом/i }));
+		fireEvent.click(screen.getByRole('button', { name: 'Переименовать' }));
+		fireEvent.keyDown(document, { key: 'k', metaKey: true });
+		expect(screen.queryByRole('dialog', { name: 'Поиск диалогов' })).not.toBeInTheDocument();
 	});
 });

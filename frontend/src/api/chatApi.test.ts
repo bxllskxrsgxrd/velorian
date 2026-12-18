@@ -5,9 +5,13 @@ import { setCsrfToken } from './httpClient';
 afterEach(() => vi.restoreAllMocks());
 
 it('requests only ordinary conversations for the sidebar', async () => {
-	const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ conversations: [] }), { status: 200 }));
+	const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ conversations: [] }), { status: 200 }));
 	await listConversations({ unassigned: true });
 	expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations?unassigned=true');
+	const controller = new AbortController();
+	await listConversations({ signal: controller.signal });
+	expect(fetchMock.mock.calls[1][0]).toBe('/api/conversations');
+	expect(fetchMock.mock.calls[1][1]?.signal).toBe(controller.signal);
 });
 
 describe('streamChat', () => {

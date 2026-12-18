@@ -94,6 +94,13 @@ export function NewChatIcon({ size = 16, ...props }: IconProps) {
 	);
 }
 
+export function MessageIcon({ size = 18, ...props }: IconProps) {
+	return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" {...props}>
+		<path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6.5A7.5 7.5 0 0 1 10.5 7H12a8 8 0 0 1 8 4.5Z" />
+		<path d="M7 10h10M7 14h7" />
+	</svg>;
+}
+
 export function CheckIcon({ size = 16, ...props }: IconProps) {
 	return (
 		<svg width={size} height={size} viewBox="0 0 16 12" fill="currentColor" {...props}>

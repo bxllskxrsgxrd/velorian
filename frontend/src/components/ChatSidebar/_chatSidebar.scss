@@ -44,6 +44,8 @@
 		min-height: 38px;
 	}
 
+	&__header-actions { display: flex; align-items: center; gap: 4px; }
+
 	&__brand {
 		display: flex;
 		align-items: center;
@@ -95,6 +97,7 @@
 		opacity: 0;
 	}
 
+	&__header-search,
 	&__collapse,
 	&__mobile-close {
 		display: grid;
@@ -112,77 +115,24 @@
 		background: transparent !important;
 	}
 
+	&__header-search,
 	&__collapse {
 		@include ui-transition;
 	}
 
+	&__header-search:hover,
+	&__header-search:focus-visible,
 	&__collapse:hover {
 		background: var(--color-bg-elevated) !important;
 
 		cursor: e-resize !important;
 	}
 
+	&__header-search:hover { cursor: pointer !important; }
+	&__header-search:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
 	&__mobile-close {
 		display: none;
-	}
-
-	&__search,
-	&__search-trigger {
-		align-items: center;
-		gap: 8px;
-
-		border-radius: var(--radius-medium);
-	}
-
-	&__search {
-		display: flex;
-
-		padding: 0 10px;
-
-		border: 1px solid var(--color-border);
-
-		background: color-mix(in srgb, var(--color-bg-surface) 96%, transparent);
-
-		font-size: 14px;
-		@include ui-transition;
-
-		&:hover {
-			border-color: var(--color-text-secondary);
-		}
-	}
-
-	&__search-trigger {
-		display: none;
-		place-items: center;
-
-		width: 46px;
-
-		padding: 0;
-		background: var(--color-bg-elevated);
-	}
-
-	&__search > svg {
-		flex: 0 0 auto;
-
-		color: var(--color-text-secondary);
-	}
-
-	&__search input {
-		width: 100%;
-		min-width: 0;
-
-		padding: 8px 0;
-
-		border: 0;
-		outline: none;
-
-		background: transparent;
-	}
-
-	&__search:focus-within {
-		// border-color: var(--color-accent);
-		// box-shadow: var(--focus-ring);
-		background: var(--color-bg-elevated);
 	}
 
 	&__conversations {
@@ -1531,7 +1481,7 @@
 
 	&--collapsed &__brand strong,
 	&--collapsed .sidebar-button__label,
-	&--collapsed &__search,
+	&--collapsed &__header-actions,
 	&--collapsed &__account-copy,
 	&--collapsed &__account > svg,
 	&--collapsed &__collapse {
@@ -1571,10 +1521,6 @@
 		justify-content: center;
 
 		padding: 6px;
-	}
-
-	&--collapsed &__search-trigger {
-		display: grid;
 	}
 
 	&--collapsed &__conversations {
@@ -1617,20 +1563,14 @@
 			display: inline;
 		}
 
+		&--collapsed &__header-actions { display: flex; }
+
 		&--collapsed .sidebar-button {
 			width: 100%;
 
 			justify-content: flex-start;
 
 			padding: 9px 11px;
-		}
-
-		&--collapsed &__search {
-			display: flex;
-		}
-
-		&--collapsed &__search-trigger {
-			display: none;
 		}
 
 		&--collapsed &__conversations {
@@ -1668,7 +1608,6 @@
 	padding-block: 9px;
 }
 
-:root[data-compact='true'] .chat-sidebar__search input,
 :root[data-compact='true'] .chat-sidebar__select {
 	padding-block: 6px;
 }

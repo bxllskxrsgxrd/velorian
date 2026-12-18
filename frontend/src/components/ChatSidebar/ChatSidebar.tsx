@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
 	listDeletedConversations,
 	listDeletedKnowledgeItems,
@@ -33,7 +33,6 @@ import { SidebarButton } from '../ui/SidebarButton/SidebarButton';
 import { useSidebarStore } from '../../stores/sidebarStore';
 import { useConversationsStore } from '../../stores/conversationsStore';
 import { useUiStore } from '../../stores/uiStore';
-import { useDebounce } from '../../hooks/useDebounce';
 import { useKnowledgeStore } from '../../stores/knowledgeStore';
 import { useChatStore } from '../../stores/chatStore';
 import { reportError } from '../../utils/reportError';
@@ -41,6 +40,7 @@ import { useToast } from '../../hooks/useToast';
 import { IconButton } from '../ui/IconButton/IconButton';
 import { Button } from '../ui/Button/Button';
 import { ProjectSection } from './ProjectSection';
+import { ConversationSearchDialog } from './ConversationSearchDialog';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -122,8 +122,6 @@ export function ChatSidebar(props: ChatSidebarProps) {
 	const removeDeletedKnowledgeItem = useKnowledgeStore((state) => state.removeDeletedItem);
 	const syncKnowledgeLink = useChatStore((state) => state.syncKnowledgeLink);
 	const removeKnowledgeLink = useChatStore((state) => state.removeKnowledgeLink);
-	const search = useConversationsStore((state) => state.search);
-	const setSearch = useConversationsStore((state) => state.setSearch);
 	const isOpen = useUiStore((state) => state.isSidebarOpen);
 	const setSidebarOpen = useUiStore((state) => state.setSidebarOpen);
 	const isCollapsed = useUiStore((state) => state.isSidebarCollapsed);
@@ -139,7 +137,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
 	const openSidebarDialog = useSidebarStore((state) => state.openDialog);
 	const closeMenus = useSidebarStore((state) => state.closeMenus);
 	const sidebarRef = useRef<HTMLElement>(null);
-	const searchInputRef = useRef<HTMLInputElement>(null);
+	const searchReturnFocusRef = useRef<HTMLElement | null>(null);
+	const searchFocusFrameRef = useRef<number | null>(null);
+	const [searchOpen, setSearchOpen] = useState(false);
 	const [trashOpen, setTrashOpen] = useState(false);
 	const [trashTab, setTrashTab] = useState<'chats' | 'knowledge'>('chats');
 	const [trashLoading, setTrashLoading] = useState(false);
@@ -147,14 +147,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
 	const [trashError, setTrashError] = useState<string | null>(null);
 	const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(() => new Set());
 	const [trashConfirmation, setTrashConfirmation] = useState<TrashConfirmation>(null);
-	const debouncedSearch = useDebounce(search, 250);
-	const conversations = useMemo(() => {
-		const query = debouncedSearch.trim().toLocaleLowerCase('ru');
-		const ordinary = allConversations.filter((item) => !item.projectId);
-		return query
-			? ordinary.filter((item) => item.title.toLocaleLowerCase('ru').includes(query))
-			: ordinary;
-	}, [allConversations, debouncedSearch]);
+	const conversations = useMemo(() => allConversations.filter((item) => !item.projectId), [allConversations]);
 	const administrativeAccess = props.user.role === 'admin' || props.user.role === 'owner';
 	const roleBadge = props.user.role === 'owner' || props.user.role === 'admin' ? props.user.role : null;
 
@@ -196,10 +189,38 @@ export function ChatSidebar(props: ChatSidebarProps) {
 		};
 	}, [currentChat?.title]);
 
-	function openCollapsedSearch() {
-		toggleCollapsed();
-		requestAnimationFrame(() => searchInputRef.current?.focus());
-	}
+	const openSearch = useCallback((returnFocus?: HTMLElement) => {
+		if (searchFocusFrameRef.current !== null) cancelAnimationFrame(searchFocusFrameRef.current);
+		searchFocusFrameRef.current = null;
+		searchReturnFocusRef.current = returnFocus ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+		closeMenus();
+		setSearchOpen(true);
+	}, [closeMenus]);
+
+	const closeSearch = useCallback(() => {
+		setSearchOpen(false);
+		if (searchFocusFrameRef.current !== null) cancelAnimationFrame(searchFocusFrameRef.current);
+		searchFocusFrameRef.current = requestAnimationFrame(() => {
+			if (searchReturnFocusRef.current?.isConnected) searchReturnFocusRef.current.focus();
+			searchFocusFrameRef.current = null;
+		});
+	}, []);
+
+	useEffect(() => {
+		function onShortcut(event: KeyboardEvent) {
+			if (event.defaultPrevented || event.key.toLocaleLowerCase() !== 'k' || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+			if (!searchOpen && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+			event.preventDefault();
+			if (searchOpen) document.querySelector<HTMLInputElement>('.conversation-search input')?.focus();
+			else openSearch();
+		}
+		document.addEventListener('keydown', onShortcut);
+		return () => document.removeEventListener('keydown', onShortcut);
+	}, [searchOpen, openSearch]);
+
+	useEffect(() => () => {
+		if (searchFocusFrameRef.current !== null) cancelAnimationFrame(searchFocusFrameRef.current);
+	}, []);
 
 	async function openTrash() {
 		setAccountOpen(false);
@@ -362,14 +383,17 @@ export function ChatSidebar(props: ChatSidebarProps) {
 						</button>
 						<strong>Velorian</strong>
 					</div>
-					<button
-						className="chat-sidebar__collapse"
-						type="button"
-						onClick={toggleCollapsed}
-						aria-label={isCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
-					>
-						<SidebarIcon />
-					</button>
+					<div className="chat-sidebar__header-actions">
+						{(!isCollapsed || isOpen) && <button className="chat-sidebar__header-search" type="button" onClick={(event) => openSearch(event.currentTarget)} aria-label="Поиск диалогов" title="Поиск диалогов"><SearchIcon /></button>}
+						<button
+							className="chat-sidebar__collapse"
+							type="button"
+							onClick={toggleCollapsed}
+							aria-label={isCollapsed ? 'Развернуть боковую панель' : 'Свернуть боковую панель'}
+						>
+							<SidebarIcon />
+						</button>
+					</div>
 					<button
 						className="chat-sidebar__mobile-close"
 						type="button"
@@ -397,25 +421,6 @@ export function ChatSidebar(props: ChatSidebarProps) {
 					onDeleted={props.onProjectDeleted}
 					onChanged={props.onProjectChanged}
 				/>}
-				{isCollapsed && (
-					<SidebarButton
-						icon={<SearchIcon />}
-						onClick={openCollapsedSearch}
-						aria-label="Развернуть панель и найти чат"
-						title="Поиск диалогов"
-					/>
-				)}
-
-				<label className="chat-sidebar__search">
-					<span className="chat-sidebar__visually-hidden">Поиск диалогов</span>
-					<SearchIcon />
-					<input
-						ref={searchInputRef}
-						value={search}
-						onChange={(event) => setSearch(event.target.value)}
-						placeholder="Поиск диалогов"
-					/>
-				</label>
 				<nav className="chat-sidebar__conversations" aria-label="История диалогов">
 					{conversations.length === 0 && <p className="chat-sidebar__empty">Диалогов пока нет</p>}
 					{conversations.map((conversation) => (
@@ -539,6 +544,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
 					</button>
 				</div>
 			</aside>
+			{searchOpen && <ConversationSearchDialog onClose={closeSearch} onSelect={props.onSelect} />}
 
 			{dialog?.type === 'rename' && (
 				<ModalDialog
