@@ -20,6 +20,8 @@ type PromptBarProps = {
 	onStop: () => void;
 	onOpenFile: (file: File) => void;
 	isGenerating?: boolean;
+	disabled?: boolean;
+	projectMode?: boolean;
 	submissionKey?: string;
 };
 
@@ -29,6 +31,8 @@ export function PromptBar({
 	onStop,
 	onOpenFile,
 	isGenerating = false,
+	disabled = false,
+	projectMode = false,
 	submissionKey = 'default',
 }: PromptBarProps) {
 	const files = useFilesStore((state) => state.files);
@@ -46,7 +50,7 @@ export function PromptBar({
 	const restorePrompt = usePromptStore((state) => state.restore);
 	const submissionsRef = useRef(new Set<string>());
 	const promptValue = stripPromptMarker(value, searchMode);
-	const isSendDisabled = isGenerating || (!promptValue.trim() && files.length === 0);
+	const isSendDisabled = disabled || isGenerating || (!promptValue.trim() && files.length === 0);
 	const promptBarClassName = ['prompt-bar', isMultiline && 'prompt-bar--multiline'].filter(Boolean).join(' ');
 
 	function handleChange(event: React.ChangeEvent<HTMLTextAreaElement>) {
@@ -67,7 +71,7 @@ export function PromptBar({
 	}
 
 	function handleEnterDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-		if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || isGenerating) return;
+		if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || isGenerating || disabled) return;
 		event.preventDefault();
 		event.currentTarget.form?.requestSubmit();
 	}
@@ -143,10 +147,13 @@ export function PromptBar({
 						onFilesSelect={onFilesSelect}
 						onExport={onExport}
 						searchMode={searchMode}
+					projectMode={projectMode}
+					disabled={disabled}
 						onSearchModeChange={handleSearchModeChange}
 					/>
 				</div>
 				<AutoResizeTextarea
+					disabled={disabled}
 					value={value}
 					onChange={handleChange}
 					onMultilineChange={setIsMultiline}
@@ -154,7 +161,7 @@ export function PromptBar({
 					onPaste={handlePaste}
 				/>
 				<div className="prompt-bar__send">
-					<ModelSelector disabled={isGenerating} />
+					<ModelSelector disabled={isGenerating || disabled} />
 					{isGenerating ? (
 						<IconButton onClick={onStop} aria-label="Остановить генерацию">
 							<span className="prompt-bar__stop" />

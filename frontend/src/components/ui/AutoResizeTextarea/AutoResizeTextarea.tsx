@@ -11,6 +11,7 @@ type AutoResizeTextareaProps = {
 	onMultilineChange?: (isMultiline: boolean) => void;
 	onKeyDown?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
 	onPaste?: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
+	disabled?: boolean;
 };
 
 export function AutoResizeTextarea({
@@ -21,6 +22,7 @@ export function AutoResizeTextarea({
 	onMultilineChange,
 	onKeyDown,
 	onPaste,
+	disabled,
 }: AutoResizeTextareaProps) {
 	// Создаю объект, в который передаю ссылки
 	const { textareaRef, isMultiline } = useTextareaMultiline({
@@ -33,6 +35,7 @@ export function AutoResizeTextarea({
 
 	return (
 		<textarea
+			disabled={disabled}
 			aria-label="Введите запрос"
 			ref={textareaRef}
 			rows={1}

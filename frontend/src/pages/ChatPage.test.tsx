@@ -12,6 +12,7 @@ import { useConversationsStore } from '../stores/conversationsStore';
 import { useMessageUiStore } from '../stores/messageUiStore';
 import { AppLayout } from '../components/AppLayout/AppLayout';
 import type { KnowledgeCreateSource } from '../types/chat';
+import { getProject } from '../api/projectsApi';
 
 const api = vi.hoisted(() => ({
 	createConversation: vi.fn(),
@@ -43,6 +44,10 @@ const api = vi.hoisted(() => ({
 }));
 
 vi.mock('../api/chatApi', () => api);
+vi.mock('../api/projectsApi', () => ({
+	listProjects: vi.fn().mockResolvedValue({ projects: [], page: 1, pageSize: 20, total: 0, totalPages: 1 }),
+	getProject: vi.fn(),
+}));
 
 const conversation = {
 	id: 'conversation-1',
@@ -73,6 +78,7 @@ function renderChatPage(initialEntry = `/chat/${conversation.id}`) {
 }
 
 beforeEach(() => {
+	vi.mocked(getProject).mockReset();
 	useChatStore.getState().resetConversation();
 	usePromptStore.getState().reset();
 	useFilesStore.getState().reset();
@@ -81,6 +87,24 @@ beforeEach(() => {
 	api.getConversationGeneration.mockResolvedValue(null);
 	api.resumeGeneration.mockResolvedValue(undefined);
 	api.stopGeneration.mockResolvedValue('stopped');
+});
+
+it('resolves a direct project chat from the server and links back to its project', async () => {
+	api.listConversations.mockResolvedValue([]);
+	api.getConversation.mockResolvedValue({ ...conversation, projectId: 'one', messages: [] });
+	vi.mocked(getProject).mockResolvedValue({ id: 'one', name: 'Проект один', archivedAt: null, createdAt: '', updatedAt: '' });
+	renderChatPage();
+	await waitFor(() => expect(document.querySelector('.chat-page__project-link')).toHaveTextContent('Проект один'));
+	expect(getProject).toHaveBeenCalledWith('one');
+});
+
+it('disables generation in a direct chat whose project is archived', async () => {
+	api.listConversations.mockResolvedValue([]);
+	api.getConversation.mockResolvedValue({ ...conversation, projectId: 'one', messages: [] });
+	vi.mocked(getProject).mockResolvedValue({ id: 'one', name: 'Архив', archivedAt: '2026-01-03', createdAt: '', updatedAt: '' });
+	renderChatPage();
+	expect(await screen.findByText('Проект в архиве. Новые сообщения недоступны.')).toBeInTheDocument();
+	expect(screen.getByRole('textbox', { name: 'Введите запрос' })).toBeDisabled();
 });
 
 describe('ChatPage retry', () => {

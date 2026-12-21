@@ -13,6 +13,8 @@ type PromptActionsMenuProps = {
 	onFilesSelect: (files: File[]) => void;
 	onExport: (format: 'markdown' | 'json') => void;
 	searchMode: SearchMode;
+	projectMode?: boolean;
+	disabled?: boolean;
 	onSearchModeChange: (mode: SearchMode) => void;
 };
 
@@ -23,7 +25,7 @@ function createPromptActionsUiStore() {
 	}));
 }
 
-export function PromptActionsMenu({ onFilesSelect, onExport, searchMode, onSearchModeChange }: PromptActionsMenuProps) {
+export function PromptActionsMenu({ onFilesSelect, onExport, searchMode, onSearchModeChange, projectMode = false, disabled = false }: PromptActionsMenuProps) {
 	const store = useMemo(() => createPromptActionsUiStore(), []);
 	const open = useStore(store, (state) => state.open);
 	const setOpen = useStore(store, (state) => state.setOpen);
@@ -75,6 +77,7 @@ export function PromptActionsMenu({ onFilesSelect, onExport, searchMode, onSearc
 	return (
 		<div ref={rootRef} className="prompt-actions">
 			<IconButton
+				disabled={disabled}
 				ref={buttonRef}
 				onClick={() => setOpen((v) => !v)}
 				aria-label="Открыть меню действий"
@@ -87,7 +90,7 @@ export function PromptActionsMenu({ onFilesSelect, onExport, searchMode, onSearc
 			{open && (
 				<div className="prompt-actions__menu" role="menu">
 					<AttachFilesAction onFilesSelect={handleFilesSelect} />
-					{(Object.keys(PROMPT_TOOLS) as Array<Exclude<SearchMode, 'none'>>).map((mode) => {
+					{(Object.keys(PROMPT_TOOLS) as Array<Exclude<SearchMode, 'none'>>).filter((mode) => !projectMode || mode !== 'knowledge').map((mode) => {
 						const tool = PROMPT_TOOLS[mode];
 						const active = searchMode === mode;
 						return <PromptActionButton key={mode} role="menuitemradio" aria-checked={active} className={active ? 'prompt-action-btn--active' : ''} onClick={() => handleSearchModeClick(mode)}>{active ? tool.activeLabel : tool.label}</PromptActionButton>;

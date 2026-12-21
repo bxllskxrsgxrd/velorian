@@ -112,11 +112,11 @@ export async function listDeletedConversations(): Promise<ConversationSummary[]>
 	return (await requestJson<{ conversations: ConversationSummary[] }>('/conversations/trash')).conversations;
 }
 
-export async function createConversation(title = 'Новый чат'): Promise<ConversationSummary> {
+export async function createConversation(title = 'Новый чат', projectId?: string): Promise<ConversationSummary> {
 	return (
 		await requestJson<{ conversation: ConversationSummary }>('/conversations', {
 			method: 'POST',
-			body: JSON.stringify({ title }),
+			body: JSON.stringify({ title, ...(projectId ? { projectId } : {}) }),
 		})
 	).conversation;
 }

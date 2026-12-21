@@ -47,6 +47,11 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 	const [collapsed, setCollapsed] = useState(initialCollapsed);
 	const [page, setPage] = useState(1);
 	const [revision, setRevision] = useState(0);
+	useEffect(() => {
+		const refresh = () => setRevision((value) => value + 1);
+		window.addEventListener('velorian:project-changed', refresh);
+		return () => window.removeEventListener('velorian:project-changed', refresh);
+	}, []);
 	const [load, setLoad] = useState<LoadState>({ key: '', projects: [], loadedPage: 0, totalPages: 1 });
 	const [menuId, setMenuId] = useState<string | null>(null);
 	const [menuAbove, setMenuAbove] = useState(false);

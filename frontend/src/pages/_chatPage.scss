@@ -261,3 +261,6 @@
 :root[data-compact='true'] .chat-page--chat .chat-page__prompt {
 	padding-block: 18px;
 }
+
+.chat-page__project-link { display: flex !important; align-items: center; gap: 8px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (min-width: 761px) { .chat-page__topbar:has(.chat-page__project-link) { display: flex; left: 24px; } .chat-page__topbar:has(.chat-page__project-link) > button:first-child { display: none; } }

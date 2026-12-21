@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
 	activateMessageBranch,
@@ -18,6 +18,7 @@ import {
 } from '../api/chatApi';
 import type { GenerationSnapshot, StreamEvent } from '../api/chatApi';
 import { ApiError } from '../api/httpClient';
+import { getProject, type Project } from '../api/projectsApi';
 import { MessageList } from '../components/MessageList/MessageList';
 import { PromptBar } from '../components/PromptBar/PromptBar';
 import { RequestMap } from '../components/RequestMap/RequestMap';
@@ -47,6 +48,7 @@ import { useConversationsStore } from '../stores/conversationsStore';
 import { useFilesStore } from '../stores/filesStore';
 import { useModelStore } from '../stores/modelStore';
 import { useUiStore } from '../stores/uiStore';
+import { FolderIcon } from '../components/icons/AppIcons';
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const RECONNECT_DELAYS_MS = [0, 750, 2_000, 4_000];
@@ -60,7 +62,7 @@ function terminalGenerationError(status: GenerationSnapshot['status'], errorCode
 	return getUserFacingError(code, 0, requestId ?? undefined);
 }
 
-export function ChatPage() {
+export function ChatPage({ workspace }: { workspace?: { project: Project; history: ReactNode } } = {}) {
 	const { showToast } = useToast();
 	const navigate = useNavigate();
 	const { onExport } = useOutletContext<{ onExport: (format: 'markdown' | 'json') => void }>();
@@ -68,6 +70,7 @@ export function ChatPage() {
 	const isNewConversationRoute = routeConversationId === 'new';
 	const conversations = useConversationsStore((state) => state.conversations);
 	const setConversations = useConversationsStore((state) => state.setConversations);
+	const upsertConversation = useConversationsStore((state) => state.upsertConversation);
 	const touchConversation = useConversationsStore((state) => state.touchConversation);
 	const activeConversationId = isNewConversationRoute ? null : (routeConversationId ?? null);
 	const messages = useChatStore((state) =>
@@ -105,6 +108,10 @@ export function ChatPage() {
 	const reconnectSequenceRef = useRef(new Map<string, number>());
 	const isMountedRef = useRef(true);
 	const [knowledgeRestore, setKnowledgeRestore] = useState<{ messageId: string; itemId: string } | null>(null);
+	const [serverProject, setServerProject] = useState<{ conversationId: string; project?: Project; projectId?: string | null } | null>(null);
+	const project = workspace?.project ?? (serverProject?.conversationId === activeConversationId ? serverProject.project : undefined);
+	const projectId = workspace?.project.id ?? (serverProject?.conversationId === activeConversationId ? serverProject.projectId : null);
+	const projectArchived = Boolean(project?.archivedAt);
 	const { addFiles } = useDragAndDrop(activeConversationId);
 
 	const hasMessages = messages.length > 0;
@@ -346,8 +353,20 @@ export function ChatPage() {
 		setIsLoadingConversation(true);
 		getConversation(activeConversationId)
 			.then(async (conversation) => {
-				if (sequence === loadSequenceRef.current && canApplyLoadedConversation()) {
-					setConversationMessages(activeConversationId, conversation.messages);
+				if (sequence === loadSequenceRef.current) {
+					if (conversation.projectId) upsertConversation(conversation);
+					setServerProject({ conversationId: activeConversationId, projectId: conversation.projectId });
+					if (conversation.projectId) {
+						try {
+							const loadedProject = await getProject(conversation.projectId);
+							if (sequence === loadSequenceRef.current) setServerProject({ conversationId: activeConversationId, projectId: conversation.projectId, project: loadedProject });
+						} catch (error) {
+							if (sequence === loadSequenceRef.current) setPageError(error instanceof Error ? error.message : 'Проект недоступен');
+						}
+					}
+				}
+				if (sequence === loadSequenceRef.current) {
+					if (canApplyLoadedConversation()) setConversationMessages(activeConversationId, conversation.messages);
 					try {
 						const snapshot = await getConversationGeneration(activeConversationId);
 						const currentGeneration = useChatStore.getState().generationByConversation[activeConversationId];
@@ -444,12 +463,12 @@ export function ChatPage() {
 		if (activeConversationId) return activeConversationId;
 		if (!conversationCreationRef.current) {
 			setIsCreatingConversation(true);
-			conversationCreationRef.current = createConversation().then((created) => {
+			conversationCreationRef.current = createConversation('Новый чат', workspace?.project.id).then((created) => {
 				loadSequenceRef.current += 1;
 				locallyCreatedConversationIdsRef.current.add(created.id);
 				setConversations((current) => [created, ...current.filter((item) => item.id !== created.id)]);
 				setConversationMessages(created.id, []);
-				navigate(`/chat/${created.id}`, { replace: true });
+				if (!workspace) navigate(`/chat/${created.id}`, { replace: true });
 				return created;
 			});
 		}
@@ -469,6 +488,7 @@ export function ChatPage() {
 		searchMode: SearchMode = 'none',
 		editMessageId?: string,
 		modelId?: string,
+		onStarted?: () => void,
 	) {
 		if (requestControllersRef.current.has(conversationId)) return;
 		setPageError('');
@@ -594,6 +614,7 @@ export function ChatPage() {
 							}),
 						);
 						updateConversationSummary(event.conversationId, event.conversationTitle);
+						onStarted?.();
 					} else if (event.type === 'snapshot') {
 						if (deltaFrame !== null) cancelAnimationFrame(deltaFrame);
 						flushDelta();
@@ -644,7 +665,10 @@ export function ChatPage() {
 			if (deltaFrame !== null) cancelAnimationFrame(deltaFrame);
 			flushDelta();
 			const wasDisconnected = controller.signal.aborted;
-			if (wasDisconnected) return;
+			if (wasDisconnected) {
+				shouldReconnect = receivedMeta && Boolean(currentRunId);
+				return;
+			}
 			if (receivedMeta && currentRunId && !terminalReceived) {
 				shouldReconnect = true;
 				const current = useChatStore.getState().generationByConversation[conversationId];
@@ -712,17 +736,19 @@ export function ChatPage() {
 			}
 			if (shouldReconnect && currentRunId && previousConversationIdRef.current === conversationId)
 				void reconnectGeneration(conversationId);
-			listConversations()
-				.then(setConversations)
+			listConversations({ unassigned: true })
+				.then((items) => setConversations((current) => [...current.filter((item) => item.projectId), ...items]))
 				.catch((error: unknown) => reportError('Не удалось обновить историю диалогов', error));
 		}
 	}
 
 	async function handleSendMessage(prompt: string, currentFiles: File[], searchMode: SearchMode) {
 		try {
+			if (projectArchived || (activeConversationId && projectId && (serverProject?.conversationId !== activeConversationId || !project))) return;
 			const conversationId = await ensureConversation();
 			const pendingOperation = sendOperationsRef.current.get(conversationId);
 			if (pendingOperation) return pendingOperation;
+			let opened = false;
 			const operation = runStream(
 				conversationId,
 				prompt,
@@ -731,10 +757,12 @@ export function ChatPage() {
 				searchMode,
 				undefined,
 				useModelStore.getState().selectedModelId,
+				workspace ? () => { opened = true; navigate(`/chat/${encodeURIComponent(conversationId)}`, { replace: true }); } : undefined,
 			);
 			sendOperationsRef.current.set(conversationId, operation);
 			try {
 				await operation;
+				if (workspace && !opened && isMountedRef.current) navigate(`/chat/${encodeURIComponent(conversationId)}`, { replace: true });
 			} finally {
 				if (sendOperationsRef.current.get(conversationId) === operation) {
 					sendOperationsRef.current.delete(conversationId);
@@ -789,7 +817,7 @@ export function ChatPage() {
 	}
 
 	function handleRetry(userMessageId: string) {
-		if (!activeConversationId) return;
+		if (!activeConversationId || projectArchived) return;
 		const localPayload = localRetryPayloadsRef.current.get(userMessageId);
 		if (localPayload) {
 			void runStream(
@@ -807,7 +835,7 @@ export function ChatPage() {
 	}
 
 	function handleEditMessage(message: ChatMessage, content: string) {
-		if (activeConversationId) void runStream(activeConversationId, content, [], undefined, 'none', message.id);
+		if (activeConversationId && !projectArchived) void runStream(activeConversationId, content, [], undefined, 'none', message.id);
 	}
 
 	async function handleActivateBranch(messageId: string) {
@@ -992,17 +1020,17 @@ export function ChatPage() {
 
 	return (
 		<div className="chat-shell">
-			<DropZone onFilesDrop={addFiles}>
+			<DropZone onFilesDrop={projectArchived ? () => undefined : addFiles}>
 				<div
 					ref={chatPageRef}
 					onScroll={handleScroll}
-					className={hasMessages ? 'chat-page chat-page--chat' : 'chat-page chat-page--start'}
+					className={workspace ? 'chat-page chat-page--workspace' : hasMessages ? 'chat-page chat-page--chat' : 'chat-page chat-page--start'}
 				>
 					<header className="chat-page__topbar">
 						<button type="button" onClick={() => setIsSidebarOpen(true)} aria-label="Открыть историю">
 							<BurgerIcon />
 						</button>
-						<span>{conversations.find((item) => item.id === activeConversationId)?.title ?? 'Новый чат'}</span>
+						{project ? <button type="button" className="chat-page__project-link" onClick={() => navigate(`/projects/${encodeURIComponent(project.id)}`)}><FolderIcon />{project.name}</button> : <span>{conversations.find((item) => item.id === activeConversationId)?.title ?? 'Новый чат'}</span>}
 					</header>
 					<main className="chat-page__body">
 						{pageError && (
@@ -1021,7 +1049,9 @@ export function ChatPage() {
 								onOpenAttachment={openMessageAttachment}
 								onRetry={handleRetry}
 								onEdit={handleEditMessage}
-								canEdit={!isGenerating}
+								canEdit={!isGenerating && !projectArchived}
+								projectMode={Boolean(projectId)}
+								allowRetry={!projectArchived}
 								onActivateBranch={(messageId) =>
 									void handleActivateBranch(messageId).catch((error: unknown) =>
 										reportActionError(error, 'Не удалось переключить версию'),
@@ -1035,7 +1065,7 @@ export function ChatPage() {
 							/>
 						) : (
 							<div className="chat-page__start">
-								<h1 className="chat-page__heading">Введи запрос</h1>
+								{workspace ? <h1 className="chat-page__heading"><FolderIcon />{workspace.project.name}</h1> : <h1 className="chat-page__heading">Введи запрос</h1>}
 							</div>
 						)}
 					</main>
@@ -1053,14 +1083,18 @@ export function ChatPage() {
 								<ArrowDownIcon />
 							</button>
 						)}
+						{projectArchived && <p className="chat-page__archive-notice" role="status">Проект в архиве. Новые сообщения недоступны.</p>}
 						<PromptBar
 							onSendMessage={handleSendMessage}
 							onExport={onExport}
 							onStop={() => void handleStopGeneration()}
 							onOpenFile={openPromptFile}
 							isGenerating={isGenerating || isCreatingConversation}
-							submissionKey={activeConversationId ?? 'new'}
+							disabled={projectArchived || (activeConversationId !== null && Boolean(projectId) && (serverProject?.conversationId !== activeConversationId || !project))}
+							projectMode={Boolean(projectId)}
+							submissionKey={activeConversationId ?? `project:${workspace?.project.id ?? 'new'}`}
 						/>
+						{workspace?.history}
 					</div>
 				</div>
 			</DropZone>
