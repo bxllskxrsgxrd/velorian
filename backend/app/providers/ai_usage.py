@@ -78,6 +78,9 @@ def _log_ai_usage(
 	correlation_id: str | None = None,
 	defer_persistence: bool = False,
 ) -> None:
+	from app.providers.paid_calls import consume_denied_event
+	if consume_denied_event(event_id):
+		return
 	usage = _normalize_ai_usage(value)
 	reasoning_effort_value = reasoning_effort or "none"
 	if usage is None:

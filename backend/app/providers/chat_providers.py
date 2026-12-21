@@ -14,6 +14,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
 
+from app.providers import paid_calls
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage, _normalize_ai_usage, _safe_usage_log, ai_usage_logger
 from app.chat.branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX
 from app.chat.chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX
@@ -31,9 +32,10 @@ logger = logging.getLogger("velorian")
 client = AsyncGroq(
 	api_key=settings.groq_api_key,
 	timeout=90.0,
-	max_retries=settings.ai_provider_max_retries,
+	max_retries=0,  # Every retry must acquire its own durable reservation.
 ) if settings.groq_api_key else None
-gemini_client = genai.Client(api_key=settings.gemini_api_key).aio if settings.gemini_api_key else None
+gemini_client = genai.Client(api_key=settings.gemini_api_key, http_options=genai_types.HttpOptions(
+	retry_options=genai_types.HttpRetryOptions(attempts=1))).aio if settings.gemini_api_key else None
 
 
 @dataclass(frozen=True)
@@ -360,6 +362,8 @@ async def _stream_groq_deltas(
 	finish_raw = None
 	finish_normalized = "unknown"
 	error_type = None
+	permit = await paid_calls.begin(options=kwargs, user_id=user_id, correlation_id=correlation_id,
+		purpose=task_type, event_id=usage_event_id, attempt=attempt)
 	try:
 		_log_final_ai_context(
 			messages,
@@ -371,6 +375,8 @@ async def _stream_groq_deltas(
 			output_limit=kwargs["max_completion_tokens"],
 		)
 		stream = await providers.groq.chat.completions.create(**kwargs)
+		if permit is not None:
+			await paid_calls.budget_db(lambda: permit.ledger.mark_sent(permit.key))
 		stream_provider_request_id = provider_request_id(stream)
 		async for chunk in stream:
 			chunk_usage = _normalize_ai_usage(chunk)
@@ -424,36 +430,39 @@ async def _stream_groq_deltas(
 			)
 		raise
 	finally:
-		latency_ms = (time.perf_counter() - started) * 1000
-		_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
-			attempt=attempt, task_type=task_type, status=status, usage=usage,
-			output_limit=kwargs["max_completion_tokens"], finish_raw=finish_raw,
-			finish_reason=finish_normalized, usage_event_id=usage_event_id,
-			latency_ms=latency_ms, error_type=error_type, usage_state=usage_state)
-		_log_ai_usage(
-			usage,
-			purpose="chat",
-			task_type=task_type,
-			provider=model.provider,
-			model=model.provider_model,
-			prompt_version=prompt_version,
-			reasoning_effort=None,
-			status=status,
-			latency_ms=latency_ms,
-			event_id=usage_event_id,
-			user_id=user_id,
-			conversation_id=conversation_id,
-			correlation_id=correlation_id,
-			defer_persistence=True,
-		)
-		if status == "success" and attempt == "compact" and correlation_id is not None:
-			log_compact_fallback_result(
-				logger,
-				correlation_id=correlation_id,
-				result="success",
+		try:
+			await paid_calls.finish(permit, usage if status == "success" else None)
+		finally:
+			latency_ms = (time.perf_counter() - started) * 1000
+			_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
+				attempt=attempt, task_type=task_type, status=status, usage=usage,
+				output_limit=kwargs["max_completion_tokens"], finish_raw=finish_raw,
+				finish_reason=finish_normalized, usage_event_id=usage_event_id,
+				latency_ms=latency_ms, error_type=error_type, usage_state=usage_state)
+			_log_ai_usage(
+				usage,
+				purpose="chat",
+				task_type=task_type,
+				provider=model.provider,
+				model=model.provider_model,
+				prompt_version=prompt_version,
+				reasoning_effort=None,
+				status=status,
 				latency_ms=latency_ms,
-				provider_request_id_value=stream_provider_request_id,
+				event_id=usage_event_id,
+				user_id=user_id,
+				conversation_id=conversation_id,
+				correlation_id=correlation_id,
+				defer_persistence=True,
 			)
+			if status == "success" and attempt == "compact" and correlation_id is not None:
+				log_compact_fallback_result(
+					logger,
+					correlation_id=correlation_id,
+					result="success",
+					latency_ms=latency_ms,
+					provider_request_id_value=stream_provider_request_id,
+				)
 
 
 def _gemini_request_parts(
@@ -512,22 +521,33 @@ async def _stream_gemini_deltas(
 	started = time.perf_counter()
 	usage_event_id = str(uuid4())
 	usage = None
+	budget_usage = None
 	status: AIInteractionStatus = "error"
 	finish_raw = None
 	finish_normalized = "unknown"
 	prompt_block_raw = None
 	prompt_block_normalized = None
 	error_type = None
+	permit = await paid_calls.begin(options={"model": model.provider_model, "messages": messages,
+		"max_output_tokens": settings.max_output_tokens, "tools": web_search}, provider="gemini",
+		user_id=user_id, correlation_id=correlation_id, purpose=task_type,
+		event_id=usage_event_id, attempt=attempt)
 	try:
 		stream = await providers.gemini.models.generate_content_stream(
 			model=model.provider_model,
 			contents=contents,
 			config=config,
 		)
+		if permit is not None:
+			await paid_calls.budget_db(lambda: permit.ledger.mark_sent(permit.key))
 		async for chunk in stream:
 			chunk_usage = _gemini_usage(chunk)
 			if chunk_usage is not None:
 				usage = chunk_usage
+				budget_usage = dict(chunk_usage)
+				thoughts = getattr(getattr(chunk, "usage_metadata", None), "thoughts_token_count", None)
+				if isinstance(thoughts, int) and thoughts >= 0 and budget_usage["output_tokens"] is not None:
+					budget_usage["output_tokens"] += thoughts
 			candidates = getattr(chunk, "candidates", None)
 			if candidates:
 				raw, normalized = _finish_reason(getattr(candidates[0], "finish_reason", None), "gemini")
@@ -549,29 +569,32 @@ async def _stream_gemini_deltas(
 		error_type = type(error).__name__
 		raise
 	finally:
-		latency_ms = (time.perf_counter() - started) * 1000
-		_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
-			attempt=attempt, task_type=task_type, status=status, usage=usage,
-			output_limit=config.max_output_tokens, finish_raw=finish_raw,
-			finish_reason=finish_normalized, usage_event_id=usage_event_id,
-			latency_ms=latency_ms, error_type=error_type, usage_state=usage_state,
-			prompt_block_raw=prompt_block_raw, prompt_block_reason=prompt_block_normalized)
-		_log_ai_usage(
-			usage,
-			purpose="chat",
-			task_type=task_type,
-			provider=model.provider,
-			model=model.provider_model,
-			prompt_version=prompt_version,
-			reasoning_effort=None,
-			status=status,
-			latency_ms=latency_ms,
-			event_id=usage_event_id,
-			user_id=user_id,
-			conversation_id=conversation_id,
-			correlation_id=correlation_id,
-			defer_persistence=True,
-		)
+		try:
+			await paid_calls.finish(permit, budget_usage if status == "success" else None)
+		finally:
+			latency_ms = (time.perf_counter() - started) * 1000
+			_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
+				attempt=attempt, task_type=task_type, status=status, usage=usage,
+				output_limit=config.max_output_tokens, finish_raw=finish_raw,
+				finish_reason=finish_normalized, usage_event_id=usage_event_id,
+				latency_ms=latency_ms, error_type=error_type, usage_state=usage_state,
+				prompt_block_raw=prompt_block_raw, prompt_block_reason=prompt_block_normalized)
+			_log_ai_usage(
+				usage,
+				purpose="chat",
+				task_type=task_type,
+				provider=model.provider,
+				model=model.provider_model,
+				prompt_version=prompt_version,
+				reasoning_effort=None,
+				status=status,
+				latency_ms=latency_ms,
+				event_id=usage_event_id,
+				user_id=user_id,
+				conversation_id=conversation_id,
+				correlation_id=correlation_id,
+				defer_persistence=True,
+			)
 
 
 async def _stream_ai_deltas(

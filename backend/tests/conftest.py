@@ -7,6 +7,9 @@ TEST_DIR = tempfile.mkdtemp(prefix="velorian-tests-")
 os.environ.update(
 	PYTHON_DOTENV_DISABLED="1",
 	APP_ENV="test",
+	AI_PAID_CALLS_ENABLED="true",
+	MAX_ACTIVE_GENERATIONS_PER_USER="100",
+	MAX_ACTIVE_GENERATIONS="100",
 	AUTH_SECRET="test-secret-that-is-long-enough-for-tests",
 	DATABASE_URL=f"sqlite:///{TEST_DIR}/test.db",
 	UPLOAD_DIR=f"{TEST_DIR}/uploads",
@@ -28,6 +31,10 @@ os.environ.update(
 	BRANCH_SUMMARY_MAX_OUTPUT_TOKENS="1024",
 	BRANCH_SUMMARY_REQUEST_TOKEN_BUDGET="8000",
 )
+
+# Never inherit deployment money limits into the isolated unit suite.
+os.environ.pop("AI_USER_DAILY_BUDGET_USD", None)
+os.environ.pop("AI_APP_DAILY_BUDGET_USD", None)
 
 import pytest
 from fastapi.testclient import TestClient

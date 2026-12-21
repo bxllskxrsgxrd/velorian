@@ -38,6 +38,11 @@ class Settings:
 	groq_vision_model: str = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 	groq_debug_errors: bool = _as_bool(os.getenv("GROQ_DEBUG_ERRORS"), False)
 	summary_debug_metrics: bool = _as_bool(os.getenv("SUMMARY_DEBUG_METRICS"), False)
+	ai_paid_calls_enabled: bool = _as_bool(os.getenv("AI_PAID_CALLS_ENABLED"), os.getenv("APP_ENV") != "production")
+	ai_user_daily_budget_usd: str | None = os.getenv("AI_USER_DAILY_BUDGET_USD")
+	ai_app_daily_budget_usd: str | None = os.getenv("AI_APP_DAILY_BUDGET_USD")
+	max_active_generations_per_user: int = int(os.getenv("MAX_ACTIVE_GENERATIONS_PER_USER", "1"))
+	max_active_generations: int = int(os.getenv("MAX_ACTIVE_GENERATIONS", "2"))
 	ai_pricing_json: str = os.getenv("AI_PRICING_JSON", "{}")
 	observability_log_path: Path = Path(os.getenv(
 		"OBSERVABILITY_LOG_PATH",
@@ -86,6 +91,22 @@ class Settings:
 	@property
 	def is_production(self) -> bool:
 		return self.app_env == "production"
+
+	def validate_ai_controls(self) -> None:
+		from decimal import Decimal, InvalidOperation
+		if self.max_active_generations_per_user < 1 or self.max_active_generations < 1:
+			raise RuntimeError("Generation concurrency limits must be positive")
+		values = (self.ai_user_daily_budget_usd, self.ai_app_daily_budget_usd)
+		if not self.is_production and all(value is None for value in values):
+			return
+		for value in values:
+			try:
+				amount = Decimal(str(value))
+				valid = amount.is_finite() and amount > 0 and amount <= Decimal("90000000000") and amount * 100000000 == (amount * 100000000).to_integral_value()
+			except (InvalidOperation, ValueError):
+				valid = False
+			if not valid:
+				raise RuntimeError("Explicit positive AI_USER_DAILY_BUDGET_USD and AI_APP_DAILY_BUDGET_USD are required (at most 8 decimal places)")
 
 	def validate_generation_timeouts(self) -> None:
 		values = {

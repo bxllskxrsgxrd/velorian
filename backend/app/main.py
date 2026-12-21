@@ -97,6 +97,7 @@ async def _trash_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+	settings.validate_ai_controls()
 	settings.validate_generation_timeouts()
 	settings.validate_production()
 	try:

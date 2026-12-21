@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
 from app.auth.auth import get_current_user
 from app.core.config import settings
@@ -169,7 +170,8 @@ async def _extract_file(
 		completion = None
 		status: AIInteractionStatus = "error"
 		try:
-			completion = await client.chat.completions.create(**completion_options)
+			completion = await paid_completion(client.chat.completions.create, completion_options,
+				user_id=user_id, correlation_id=correlation_id, purpose="vision", event_id=usage_event_id)
 			status = "success"
 		except asyncio.CancelledError:
 			status = "cancelled"

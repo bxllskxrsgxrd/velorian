@@ -3,7 +3,7 @@ from decimal import Decimal
 from enum import Enum
 from uuid import uuid4
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum as SQLAlchemyEnum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Enum as SQLAlchemyEnum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -446,3 +446,35 @@ class KnowledgeItem(Base):
 	approach: Mapped[KnowledgeApproach | None] = relationship(back_populates="knowledge_items", lazy="joined")
 	source_message: Mapped[Message | None] = relationship(back_populates="knowledge_items")
 	source_file: Mapped[Attachment | None] = relationship(back_populates="knowledge_items")
+
+
+class AIBudgetDay(Base):
+	__tablename__ = "ai_budget_days"
+	__table_args__ = (CheckConstraint("spent_units >= 0 AND reserved_units >= 0", name="ck_ai_budget_day_amounts"),)
+	day: Mapped[str] = mapped_column(String(10), primary_key=True)
+	subject: Mapped[str] = mapped_column(String(64), primary_key=True)
+	spent_units: Mapped[int] = mapped_column(BigInteger, default=0)
+	reserved_units: Mapped[int] = mapped_column(BigInteger, default=0)
+	blocked_unknown: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AIBudgetReservation(Base):
+	__tablename__ = "ai_budget_reservations"
+	__table_args__ = (
+		CheckConstraint("state IN ('reserved', 'dispatching', 'sent', 'settled', 'unknown', 'released')", name="ck_ai_budget_reservation_state"),
+		CheckConstraint("reserved_units >= 0 AND (actual_units IS NULL OR actual_units >= 0)", name="ck_ai_budget_reservation_amounts"),
+	)
+	key: Mapped[str] = mapped_column(String(128), primary_key=True)
+	day: Mapped[str] = mapped_column(String(10), index=True)
+	user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	provider: Mapped[str] = mapped_column(String(32))
+	model: Mapped[str] = mapped_column(String(160))
+	purpose: Mapped[str] = mapped_column(String(64), default="unknown")
+	attempt: Mapped[str] = mapped_column(String(32), default="full")
+	usage_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True, unique=True)
+	sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+	reserved_units: Mapped[int] = mapped_column(BigInteger)
+	actual_units: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+	state: Mapped[str] = mapped_column(String(16))
+	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+	updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 
 from sqlalchemy import select
 
+from app.core.config import settings
+from app.core.errors import AppError
 from app.core.database import SessionLocal
 from app.core.models import GenerationRun, GenerationRunStatus
 from app.core.observability import log_technical_event
@@ -57,13 +59,34 @@ class _ManagedGeneration:
 	overflow_reported: bool = False
 
 
+@dataclass(eq=False)
+class _GenerationAdmission:
+	user_id: str
+	transferred: bool = False
+
+
 class GenerationTaskManager:
 	"""In-process task ownership for the supported single-backend-worker mode."""
 
 	def __init__(self) -> None:
 		self._active: dict[str, _ManagedGeneration] = {}
+		self._admissions: set[_GenerationAdmission] = set()
 		self._request_locks: dict[tuple[str, str], _GenerationRequestLock] = {}
 		self._preparing_conversations: set[tuple[str, str]] = set()
+
+	@contextmanager
+	def admit(self, user_id: str):
+		if len(self._admissions) >= settings.max_active_generations:
+			raise AppError(429, "AI_GENERATION_LIMIT", "Все слоты генерации заняты; повторите позже")
+		if sum(slot.user_id == user_id for slot in self._admissions) >= settings.max_active_generations_per_user:
+			raise AppError(429, "AI_USER_GENERATION_LIMIT", "У вас уже выполняется генерация")
+		slot = _GenerationAdmission(user_id)
+		self._admissions.add(slot)
+		try:
+			yield slot
+		finally:
+			if not slot.transferred:
+				self._admissions.discard(slot)
 
 	@contextmanager
 	def preparing_conversation(self, user_id: str, conversation_id: str):
@@ -200,6 +223,7 @@ class GenerationTaskManager:
 		*,
 		assistant_message_id: str | None = None,
 		request_id: str | None = None,
+		admission: _GenerationAdmission | None = None,
 	) -> asyncio.Queue[GenerationEvent]:
 		managed = self._active.get(run_id)
 		if managed is not None:
@@ -222,6 +246,9 @@ class GenerationTaskManager:
 					self._active.pop(run_id, None)
 
 		managed.task = asyncio.create_task(run(), name=f"generation:{run_id}")
+		if admission is not None:
+			admission.transferred = True
+			managed.task.add_done_callback(lambda _task: self._admissions.discard(admission))
 		return queue
 
 	def subscribe(self, run_id: str) -> asyncio.Queue[GenerationEvent]:

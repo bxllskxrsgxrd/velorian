@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, selectinload
 
 from app.providers import chat_providers
+from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
 from app.chat.chat_attachments import delete_generated_files, extract_generated_files, store_generated_files
 from app.providers.chat_providers import (
@@ -148,7 +149,8 @@ async def _extract_memory_patch(
 	completion = None
 	status: AIInteractionStatus = "error"
 	try:
-		completion = await chat_providers.client.chat.completions.create(**completion_options)
+		completion = await paid_completion(chat_providers.client.chat.completions.create, completion_options,
+			user_id=user_id, correlation_id=correlation_id, purpose="memory", event_id=usage_event_id)
 		status = "success"
 	except asyncio.CancelledError:
 		status = "cancelled"

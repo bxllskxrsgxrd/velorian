@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, _normalize_ai_usage, _usage_value, ai_usage_logger
 from app.chat.chat_branches import _message_path
 from app.core.config import settings
@@ -811,7 +812,9 @@ async def _generate_branch_summary(
 			usage_event_id = str(uuid4())
 			retry_after: float | None = None
 			try:
-				attempt_completion = await client.chat.completions.create(**completion_options)
+				attempt_completion = await paid_completion(client.chat.completions.create, completion_options,
+					user_id=user_id, correlation_id=correlation_id, purpose="summary",
+					event_id=usage_event_id, attempt=f"retry-{retry_count}")
 				completion = attempt_completion
 				attempt_status = "success"
 			except asyncio.CancelledError:

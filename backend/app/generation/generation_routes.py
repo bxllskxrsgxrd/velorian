@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.exc import DBAPIError
 
 from app.providers import chat_providers
+from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, ai_usage_logger
 from app.auth.auth import get_current_user
 from app.chat.branch_summaries import _update_branch_summary
@@ -151,9 +152,8 @@ async def _generate_chat_title(
 		completion = None
 		status: AIInteractionStatus = "error"
 		try:
-			completion = await chat_providers.client.chat.completions.create(
-				**completion_options,
-			)
+			completion = await paid_completion(chat_providers.client.chat.completions.create, completion_options,
+				user_id=user_id, correlation_id=correlation_id, purpose="title", event_id=usage_event_id)
 			status = "success"
 		except asyncio.CancelledError:
 			status = "cancelled"
@@ -510,6 +510,8 @@ async def stream_chat(
 					db.expunge_all()
 					db.rollback()
 					preparation.enter_context(generation_task_manager.preparing_conversation(user_id, conversation_id))
+					if existing is None:
+						request.state.generation_admission = preparation.enter_context(generation_task_manager.admit(user_id))
 				try:
 					return await _start_chat(
 						request, conversation_id, prompt, web_search, search_mode, model_id,
@@ -604,7 +606,8 @@ async def _start_chat(
 	)
 	prepared_attachments = None
 	prepared_title = None
-	if conversation.project_id is not None:
+	budgeted = settings.is_production or settings.ai_user_daily_budget_usd is not None
+	if conversation.project_id is not None or budgeted:
 		db.expunge_all()
 		db.rollback()
 		if not retry_message_id and not edit_message_id:
@@ -765,7 +768,7 @@ async def _start_chat(
 			excluded_history,
 			correlation_id=request_id,
 			user_id=user.id,
-			**({"release_transaction": True} if conversation.project_id is not None else {}),
+			**({"release_transaction": True} if conversation.project_id is not None or budgeted else {}),
 		)
 		if summary_updated:
 			ai_messages, knowledge_result, uses_knowledge_context, excluded_history = build_chat_context(
@@ -858,14 +861,14 @@ async def _start_chat(
 		task_type=task_type,
 		prompt_version=prompt_version,
 	)
-	if conversation.project_id is not None:
-		db.expunge_all()
-		db.rollback()
+	db.expunge_all()
+	db.rollback()
 	queue = generation_task_manager.start(
 		generation_run.id,
 		lambda publish, cancel_status: _execute_chat_generation(spec, publish, cancel_status),
 		assistant_message_id=assistant_id,
 		request_id=request_id,
+		admission=getattr(request.state, "generation_admission", None),
 	)
 	meta = _event(
 		"meta",
