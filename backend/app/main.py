@@ -24,6 +24,7 @@ from app.auth.auth_routes import router as auth_router
 from app.chat.chat_attachments import router as chat_attachments_router
 from app.chat.chat_branches import select_branch_variant
 from app.core.config import settings
+from app.core import health
 from app.chat.conversation_routes import router as conversation_router
 from app.chat.conversations import message_payload as _message_payload, permanently_delete_conversation
 from app.auth.csrf import verify_csrf
@@ -40,7 +41,7 @@ from app.knowledge.knowledge import (
 	router as knowledge_router,
 )
 from app.core.models import Conversation, Message, User, utc_now
-from app.core.observability import configure_observability_logging, drain_observability_writes, log_technical_event
+from app.core.observability import configure_observability_logging, drain_observability_writes, log_technical_event, diagnostic_id
 from app.auth.profile import router as profile_router
 from app.projects.routes import router as projects_router
 from app.chat.ratings import router as ratings_router
@@ -100,6 +101,7 @@ async def _trash_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+	_app.state.initialized = False
 	settings.validate_file_limits()
 	settings.validate_ai_controls()
 	settings.validate_generation_timeouts()
@@ -133,10 +135,16 @@ async def lifespan(_app: FastAPI):
 	await run_memory_db(recover_memory)
 	memory_task_manager.start()
 	cleanup_task = asyncio.create_task(_trash_cleanup_loop())
+	_app.state.initialized = True
+	health.INITIALIZED.set(1)
+	log_technical_event("info", "APPLICATION_READY")
 	try:
 		yield
 	finally:
-		await generation_task_manager.shutdown()
+		_app.state.initialized = False
+		health.INITIALIZED.set(0)
+		log_technical_event("info", "APPLICATION_SHUTDOWN")
+		await generation_task_manager.shutdown(grace_seconds=25)
 		await memory_task_manager.shutdown()
 		cleanup_task.cancel()
 		with suppress(asyncio.CancelledError):
@@ -186,14 +194,14 @@ async def observability_middleware(request: Request, call_next):
 		return response
 	finally:
 		route = request.scope.get("route")
-		route_path = getattr(route, "path", request.url.path)
+		route_path = getattr(route, "path", "unmatched")
 		duration_ms = round((time.perf_counter() - started) * 1000, 2)
 		REQUESTS_TOTAL.labels(request.method, route_path, str(status_code)).inc()
 		REQUEST_DURATION.labels(request.method, route_path).observe(duration_ms / 1000)
 		logger.info(json.dumps({
 			"event": "HTTP_REQUEST",
 			"timestamp": utc_now().isoformat(),
-			"requestId": _request_id(request),
+			"requestId": diagnostic_id(_request_id(request)),
 			"method": request.method,
 			"endpoint": route_path,
 			"statusCode": status_code,
@@ -202,7 +210,7 @@ async def observability_middleware(request: Request, call_next):
 		log_technical_event(
 			"info" if status_code < 500 else "error",
 			"HTTP_REQUEST",
-			correlation_id=_request_id(request),
+			correlation_id=diagnostic_id(_request_id(request)),
 			endpoint=route_path,
 			status=str(status_code),
 			latency_ms=duration_ms,
@@ -212,19 +220,16 @@ async def observability_middleware(request: Request, call_next):
 @app.exception_handler(AppError)
 async def app_error_handler(request: Request, error: AppError):
 	logger.warning(
-		"Application error: code=%s status=%s request_id=%s message=%s",
+		"Application error: code=%s status=%s request_id=%s",
 		error.code,
 		error.status_code,
-		_request_id(request),
-		error.message,
+		diagnostic_id(_request_id(request)),
 	)
-	if error.details:
-		logger.warning("Application error diagnostics: code=%s details=%s", error.code, error.details)
 	log_technical_event(
 		"warning" if error.status_code < 500 else "error",
 		"APPLICATION_ERROR",
-		correlation_id=_request_id(request),
-		endpoint=request.url.path,
+		correlation_id=diagnostic_id(_request_id(request)),
+		endpoint=getattr(request.scope.get("route"), "path", "unmatched"),
 		status=str(error.status_code),
 		error_code=error.code,
 	)
@@ -258,7 +263,7 @@ async def validation_error_handler(request: Request, error: RequestValidationErr
 @app.exception_handler(HTTPException)
 async def http_error_handler(request: Request, error: HTTPException):
 	message = error.detail if isinstance(error.detail, str) else "Ошибка HTTP-запроса"
-	logger.warning("HTTP error: status=%s request_id=%s message=%s", error.status_code, _request_id(request), message)
+	logger.warning("HTTP error: status=%s request_id=%s", error.status_code, diagnostic_id(_request_id(request)))
 	return JSONResponse(status_code=error.status_code, content=_error_payload("HTTP_ERROR", message, _request_id(request)))
 
 
@@ -267,9 +272,9 @@ async def unexpected_error_handler(request: Request, error: Exception):
 	diagnostic = {
 		"event": "UNHANDLED_REQUEST_ERROR",
 		"timestamp": utc_now().isoformat(),
-		"requestId": _request_id(request),
+		"requestId": diagnostic_id(_request_id(request)),
 		"method": request.method,
-		"endpoint": request.url.path,
+		"endpoint": getattr(request.scope.get("route"), "path", "unmatched"),
 		"errorType": type(error).__name__,
 	}
 	if settings.is_production:
@@ -280,8 +285,8 @@ async def unexpected_error_handler(request: Request, error: Exception):
 	log_technical_event(
 		"error",
 		"UNHANDLED_REQUEST_ERROR",
-		correlation_id=_request_id(request),
-		endpoint=request.url.path,
+		correlation_id=diagnostic_id(_request_id(request)),
+		endpoint=getattr(request.scope.get("route"), "path", "unmatched"),
 		status="error",
 		error_code=type(error).__name__,
 	)
@@ -324,22 +329,16 @@ def public_config():
 
 
 @app.get("/health/ready", tags=["monitoring"])
-def health_ready():
-	try:
-		with engine.connect() as connection:
-			connection.execute(text("SELECT 1"))
-	except Exception as error:
-		raise AppError(503, "DATABASE_UNAVAILABLE", "База данных недоступна") from error
-	providers = chat_providers._chat_providers()
-	if chat_providers.client is None and chat_providers.gemini_client is None:
-		raise AppError(503, "AI_NOT_CONFIGURED", "AI-сервис не настроен")
-	return {"status": "ready", "models": [
-		model.provider_model for model in chat_providers._chat_model_specs().values() if providers.model_available(model)
-	]}
+async def health_ready():
+	available = await health.ready(getattr(app.state, 'initialized', False))
+	return JSONResponse(status_code=200 if available else 503,
+		content={'status': 'ready' if available else 'not_ready'})
 
 
 @app.get("/metrics", tags=["monitoring"])
-def metrics():
+async def metrics():
+	await health.ready(getattr(app.state, 'initialized', False))
+	health.runtime_metrics()
 	return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 

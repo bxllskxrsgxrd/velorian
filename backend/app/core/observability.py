@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import hashlib
+import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -11,6 +13,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from prometheus_client import Counter
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
@@ -19,6 +22,8 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.models import AIUsageEvent, ActivityEvent, utc_now
 
+
+TECHNICAL_EVENTS = Counter("velorian_technical_events_total", "Structured operational events", ["event", "level"])
 
 structured_logger = logging.getLogger("velorian.observability")
 structured_logger.setLevel(logging.INFO)
@@ -36,6 +41,34 @@ _SAFE_TECHNICAL_FIELDS = {
 	"usage_event_id",
 	"prompt_block_reason_raw", "prompt_block_reason",
 }
+
+
+def diagnostic_id(value: str) -> str:
+	# Preserve the API/idempotency value; only diagnostic output is pseudonymized.
+	from uuid import UUID
+	try:
+		return str(UUID(value))
+	except (ValueError, TypeError, AttributeError):
+		return str(UUID(hex=hashlib.sha256(str(value).encode()).hexdigest()[:32]))
+
+
+class SafeProductionFormatter(logging.Formatter):
+	"""No raw library errors, SQL parameters, URLs, request bodies or tracebacks."""
+	def format(self, record):
+		payload = {'event': 'RUNTIME_LOG', 'logger': record.name[:80], 'level': record.levelname}
+		if record.name == 'velorian.observability':
+			try:
+				data = json.loads(record.getMessage())
+				if re.fullmatch(r'[A-Z0-9_]{1,80}', data.get('event', '')):
+					payload.update({key: value for key, value in data.items()
+						if key in _SAFE_TECHNICAL_FIELDS | {'event', 'timestamp', 'level'} and not key.endswith('_raw')})
+				if 'correlation_id' in payload:
+					payload['correlation_id'] = diagnostic_id(payload['correlation_id'])
+			except (ValueError, TypeError):
+				pass
+		if record.exc_info:
+			payload['exception_type'] = record.exc_info[0].__name__
+		return json.dumps(payload, ensure_ascii=False)
 
 
 def safe_db_driver_code(error: BaseException) -> str | None:
@@ -74,7 +107,7 @@ def configure_observability_logging(
 		encoding="utf-8",
 	)
 	setattr(handler, _HANDLER_MARKER, True)
-	handler.setFormatter(logging.Formatter("%(message)s"))
+	handler.setFormatter(SafeProductionFormatter() if settings.is_production else logging.Formatter("%(message)s"))
 	for current_handler in list(structured_logger.handlers):
 		if getattr(current_handler, _HANDLER_MARKER, False):
 			structured_logger.removeHandler(current_handler)
@@ -84,6 +117,7 @@ def configure_observability_logging(
 
 
 def log_technical_event(level: str, event: str, **fields: object) -> None:
+	TECHNICAL_EVENTS.labels(event, level.upper()).inc()
 	payload: dict[str, object] = {
 		"timestamp": utc_now().isoformat(),
 		"level": level.upper(),

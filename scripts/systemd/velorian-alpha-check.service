@@ -1,0 +1,13 @@
+[Unit]
+Description=Velorian Alpha one-shot operational check
+After=docker.service
+
+[Service]
+Type=oneshot
+User=velorian-operator
+WorkingDirectory=/opt/velorian
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/velorian/scripts/alpha-check.py --project velorian-alpha --compose /opt/velorian/docker-compose.yml --env-file /etc/velorian/alpha.env --state /var/lib/velorian-operator/check-state.json --notify /etc/velorian/notify-operator
+# Exit 1 means an incident was delivered; exit 2 includes delivery/probe failures.
+SuccessExitStatus=1
+TimeoutStartSec=120

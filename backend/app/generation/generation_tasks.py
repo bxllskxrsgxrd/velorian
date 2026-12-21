@@ -290,7 +290,7 @@ class GenerationTaskManager:
 			logger.warning("Generation task did not acknowledge cancellation before grace timeout: run_id=%s", run_id)
 		return True
 
-	async def shutdown(self) -> None:
+	async def shutdown(self, *, grace_seconds: float = GENERATION_CANCEL_GRACE_SECONDS) -> None:
 		tasks: list[asyncio.Task[None]] = []
 		for run_id, managed in tuple(self._active.items()):
 			if managed.task is None or managed.task.done():
@@ -302,7 +302,7 @@ class GenerationTaskManager:
 			managed.task.cancel()
 			tasks.append(managed.task)
 		if tasks:
-			done, pending = await asyncio.wait(tasks, timeout=GENERATION_CANCEL_GRACE_SECONDS)
+			done, pending = await asyncio.wait(tasks, timeout=grace_seconds)
 			for task in done:
 				with suppress(asyncio.CancelledError, Exception):
 					task.result()
