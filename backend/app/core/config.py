@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -51,7 +52,7 @@ class Settings:
 	database_url: str = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'data' / 'velorian.db'}")
 	auth_secret: str = os.getenv("AUTH_SECRET", "velorian-development-secret-change-me")
 	cookie_secure: bool = _as_bool(os.getenv("COOKIE_SECURE"), os.getenv("APP_ENV") == "production")
-	allow_registration: bool = _as_bool(os.getenv("ALLOW_REGISTRATION"), True)
+	allow_registration: bool = _as_bool(os.getenv("ALLOW_REGISTRATION"), os.getenv("APP_ENV", "development") != "production")
 	cors_origins: tuple[str, ...] = _as_origins(os.getenv("CORS_ORIGINS"))
 	upload_dir: Path = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "data" / "uploads")))
 	max_files: int = int(os.getenv("MAX_FILES", "10"))
@@ -114,6 +115,24 @@ class Settings:
 		}.items() if not value]
 		if missing:
 			raise RuntimeError(f"Missing production object storage settings: {', '.join(missing)}")
+		if not self.cookie_secure:
+			raise RuntimeError("Production requires COOKIE_SECURE=true and HTTPS")
+		if len(self.auth_secret.strip()) < 32 or self.auth_secret == "velorian-development-secret-change-me":
+			raise RuntimeError("Production AUTH_SECRET must be changed and contain at least 32 characters")
+		if not self.cors_origins:
+			raise RuntimeError("Production requires explicit HTTPS CORS_ORIGINS")
+		for origin in self.cors_origins:
+			try:
+				url = urlsplit(origin)
+				port = url.port
+				valid = (url.scheme == "https" and url.hostname and not url.username
+					and not url.password and not url.path and not url.query and not url.fragment
+					and "*" not in origin and not any(char.isspace() for char in origin)
+					and (port is None or port > 0))
+			except ValueError:
+				valid = False
+			if not valid:
+				raise RuntimeError("Production CORS_ORIGINS must contain only exact HTTPS origins")
 
 
 settings = Settings()

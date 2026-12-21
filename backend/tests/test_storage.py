@@ -43,4 +43,4 @@ def test_production_configuration_requires_postgres_and_s3():
 		Settings(app_env="production", database_url="sqlite:///bad.db", file_storage_driver="s3", s3_bucket="bucket", s3_access_key="key", s3_secret_key="secret").validate_production()
 	with pytest.raises(RuntimeError, match="FILE_STORAGE_DRIVER"):
 		Settings(app_env="production", database_url="postgresql+psycopg://localhost/db", file_storage_driver="local").validate_production()
-	Settings(app_env="production", database_url="postgresql+psycopg://localhost/db", file_storage_driver="s3", s3_bucket="bucket", s3_access_key="key", s3_secret_key="secret").validate_production()
+	Settings(app_env="production", database_url="postgresql+psycopg://localhost/db", file_storage_driver="s3", s3_bucket="bucket", s3_access_key="key", s3_secret_key="secret", cookie_secure=True, cors_origins=("https://alpha.example.com",)).validate_production()
