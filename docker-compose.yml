@@ -28,6 +28,7 @@ services:
       DEFAULT_CHAT_MODEL: ${DEFAULT_CHAT_MODEL:-gpt-oss-120b}
       ENABLE_VISION: ${ENABLE_VISION:-true}
       AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
+      AI_RECOVERY_HOLD_PATH: /app/recovery/ai.hold
       AI_PAID_CALLS_ENABLED: ${AI_PAID_CALLS_ENABLED:-false}
       AI_USER_DAILY_BUDGET_USD: ${AI_USER_DAILY_BUDGET_USD:?Set agreed user daily AI budget}
       AI_APP_DAILY_BUDGET_USD: ${AI_APP_DAILY_BUDGET_USD:?Set agreed application daily AI budget}
@@ -67,6 +68,8 @@ services:
       DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-20}
       CORS_ORIGINS: ${PUBLIC_ORIGIN:?Set HTTPS PUBLIC_ORIGIN}
       OCR_LANGUAGES: rus+eng
+    volumes:
+      - recovery_state:/app/recovery
     depends_on:
       postgres:
         condition: service_healthy
@@ -80,4 +83,5 @@ services:
       - backend
 
 volumes:
+  recovery_state:
   postgres_data:

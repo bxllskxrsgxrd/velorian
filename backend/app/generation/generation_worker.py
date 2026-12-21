@@ -17,6 +17,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, selectinload
 
 from app.providers import chat_providers
+from app.documents.consistency import compensate
+from app.documents.storage import get_file_storage
 from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
 from app.chat.chat_attachments import delete_generated_files, extract_generated_files, store_generated_files
@@ -518,19 +520,7 @@ async def _finalize_generation_with_retries(**kwargs):
 
 
 async def _cleanup_unreferenced_generated_files(keys: list[str]) -> None:
-	if not keys:
-		return
-	def referenced_keys() -> set[str]:
-		with SessionLocal() as db:
-			referenced = set(db.scalars(select(Attachment.storage_key).where(Attachment.storage_key.in_(keys))))
-			for column in (KnowledgeItem.storage_key, KnowledgeItem.current_storage_key):
-				referenced.update(db.scalars(select(column).where(column.in_(keys))))
-			return referenced
-	try:
-		referenced = await _run_generation_db(referenced_keys)
-	except Exception:
-		return  # Never delete files when commit outcome/reference checks are unavailable.
-	await delete_generated_files([key for key in keys if key not in referenced])
+	await compensate([(get_file_storage(), key) for key in keys], session_factory=SessionLocal)
 
 
 async def _complete_generation(spec: ChatGenerationSpec, answer: str, generated_files, *, sequence: int = 0):

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.core.config import settings
 from app.core.errors import AppError
 from app.core.models import Attachment, Conversation, KnowledgeItem, Message
+from app.documents.consistency import compensate
 from app.documents.storage import build_storage_key, get_file_storage
 
 
@@ -179,13 +180,13 @@ async def permanently_delete_conversation(db: Session, conversation: Conversatio
 		db.rollback()
 		for storage_key in copied_knowledge_keys:
 			with suppress(Exception):
-				await storage.delete(storage_key)
+				await compensate([(storage, storage_key)])
 		raise
 
 	for attachment in attachments:
 		try:
 			if attachment.storage_key:
-				await storage.delete(attachment.storage_key)
+				await compensate([(storage, attachment.storage_key)])
 			elif attachment.storage_path:
 				await asyncio.to_thread(Path(attachment.storage_path).unlink, missing_ok=True)
 		except Exception:

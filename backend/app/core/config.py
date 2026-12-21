@@ -38,6 +38,7 @@ class Settings:
 	groq_vision_model: str = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 	groq_debug_errors: bool = _as_bool(os.getenv("GROQ_DEBUG_ERRORS"), False)
 	summary_debug_metrics: bool = _as_bool(os.getenv("SUMMARY_DEBUG_METRICS"), False)
+	ai_recovery_hold_path: Path = Path(os.getenv("AI_RECOVERY_HOLD_PATH", str(BASE_DIR / "recovery" / "ai.hold")))
 	ai_paid_calls_enabled: bool = _as_bool(os.getenv("AI_PAID_CALLS_ENABLED"), os.getenv("APP_ENV") != "production")
 	ai_user_daily_budget_usd: str | None = os.getenv("AI_USER_DAILY_BUDGET_USD")
 	ai_app_daily_budget_usd: str | None = os.getenv("AI_APP_DAILY_BUDGET_USD")
@@ -110,6 +111,16 @@ class Settings:
 	@property
 	def is_production(self) -> bool:
 		return self.app_env == "production"
+
+	@property
+	def recovery_hold_active(self) -> bool:
+		try:
+			self.ai_recovery_hold_path.lstat()
+		except FileNotFoundError:
+			return False
+		except OSError:
+			return True
+		return True
 
 	def validate_file_limits(self) -> None:
 		import math

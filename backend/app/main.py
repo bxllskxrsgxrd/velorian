@@ -85,6 +85,9 @@ async def purge_expired_conversations(db: Session, now: datetime | None = None) 
 async def _trash_cleanup_loop() -> None:
 	while True:
 		try:
+			if settings.recovery_hold_active:
+				await asyncio.sleep(TRASH_CLEANUP_INTERVAL_SECONDS)
+				continue
 			with SessionLocal() as db:
 				await purge_expired_conversations(db)
 				await purge_expired_knowledge_items(db)

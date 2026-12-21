@@ -45,6 +45,8 @@ class PaidPermit:
 
 async def begin(*, options, user_id, correlation_id, purpose, event_id, provider='groq', attempt='full'):
     try:
+        if settings.recovery_hold_active:
+            raise AIPolicyError(503, 'AI_RECOVERY_HOLD', 'AI запрещён до сверки расходов после восстановления')
         if not settings.ai_paid_calls_enabled:
             raise AIPolicyError(503, 'AI_PAID_CALLS_DISABLED', 'Новые обращения к AI отключены оператором')
         try:

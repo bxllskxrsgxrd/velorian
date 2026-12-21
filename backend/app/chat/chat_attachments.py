@@ -24,6 +24,7 @@ from app.chat.conversations import EMOJI_PATTERN, attachment_payload
 from app.core.database import SessionLocal, get_db
 from app.core.errors import AppError
 from app.documents.processing import process_file
+from app.documents.consistency import compensate
 from app.documents.file_processing import ExtractedFile, is_image_file, validate_file_name
 from app.providers.groq_diagnostics import is_groq_provider_error, log_groq_api_error
 from app.documents.markdown_files import split_markdown_title, unique_markdown_file_name
@@ -74,24 +75,7 @@ async def pending_message_attachments(db: Session) -> AsyncIterator[PendingAttac
 			db.rollback()
 		except Exception as error:
 			logger.warning("Message rollback failed: error_type=%s", type(error).__name__)
-		if pending_files:
-			keys = {key for _storage, key in pending_files}
-			try:
-				# A commit error can have an uncertain outcome. Never delete a referenced object.
-				with SessionLocal() as verification:
-					referenced = set(verification.scalars(select(Attachment.storage_key).where(Attachment.storage_key.in_(keys))))
-					for column in (KnowledgeItem.storage_key, KnowledgeItem.current_storage_key):
-						referenced.update(verification.scalars(select(column).where(column.in_(keys))))
-			except Exception as error:
-				logger.warning("Attachment rollback reference check failed: error_type=%s", type(error).__name__)
-			else:
-				for storage, key in reversed(pending_files):
-					if key in referenced:
-						continue
-					try:
-						await storage.delete(key)
-					except Exception as error:
-						logger.warning("Attachment rollback cleanup failed: storage_key=%s error_type=%s", key, type(error).__name__)
+		await compensate(pending_files, session_factory=SessionLocal)
 		raise
 
 
@@ -496,7 +480,7 @@ async def store_generated_files(db: Session, user_id: str, conversation_id: str,
 	except Exception:
 		for storage_key in stored_keys:
 			try:
-				await storage.delete(storage_key)
+				await compensate([(storage, storage_key)])
 			except Exception:
 				logger.exception("Generated file cleanup failed: storage_key=%s", storage_key)
 		raise
@@ -507,7 +491,7 @@ async def delete_generated_files(storage_keys: list[str]) -> None:
 	storage = get_file_storage()
 	for storage_key in storage_keys:
 		with suppress(Exception):
-			await storage.delete(storage_key)
+			await compensate([(storage, storage_key)])
 
 
 class MarkdownFilePayload(BaseModel):
@@ -577,7 +561,7 @@ async def create_message_markdown_file(
 	except Exception:
 		db.rollback()
 		try:
-			await storage.delete(storage_key)
+			await compensate([(storage, storage_key)])
 		except Exception:
 			logger.exception("Generated Markdown cleanup failed: storage_key=%s", storage_key)
 		raise

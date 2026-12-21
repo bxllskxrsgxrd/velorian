@@ -16,7 +16,7 @@ services:
       retries: 30
   s3:
     image: chrislusf/seaweedfs:latest@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
-    command: server -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -dir=/data -ip=localhost -ip.bind=0.0.0.0
+    command: server -volume.max=64 -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -dir=/data -ip=localhost -ip.bind=0.0.0.0
     volumes:
       - ./s3.json:/etc/seaweedfs/s3.json:ro
     ports:

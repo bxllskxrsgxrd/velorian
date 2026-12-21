@@ -7,6 +7,7 @@ TEST_DIR = tempfile.mkdtemp(prefix="velorian-tests-")
 os.environ.update(
 	PYTHON_DOTENV_DISABLED="1",
 	APP_ENV="test",
+	AI_RECOVERY_HOLD_PATH=f"{TEST_DIR}/recovery/ai.hold",
 	AI_PAID_CALLS_ENABLED="true",
 	MAX_ACTIVE_GENERATIONS_PER_USER="100",
 	MAX_ACTIVE_GENERATIONS="100",

@@ -20,6 +20,7 @@ PG = dict(host="127.0.0.1", port=55439, dbname="velorian_integration",
 # All destinations and credentials are literal test-only values. Ambient production settings are ignored.
 os.environ.update(
     PYTHON_DOTENV_DISABLED="1", APP_ENV="test",
+    AI_RECOVERY_HOLD_PATH=f"{TEST_DIR}/recovery/ai.hold",
     DATABASE_URL=URL.create("postgresql+psycopg", username=PG["user"], password=PG["password"],
         host=PG["host"], port=PG["port"], database=PG["dbname"],
         query={"options": f"-csearch_path={SCHEMA} -clock_timeout=3000 -cstatement_timeout=15000"}).render_as_string(hide_password=False),

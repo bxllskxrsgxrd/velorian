@@ -22,6 +22,9 @@ from app.core.database import get_db, file_transaction_limits
 from app.core.errors import AppError
 from app.documents.file_processing import validate_file_name
 from app.documents.processing import process_file
+from app.documents.consistency import compensate, deleting_keys, referenced_keys, retire_keys
+from app.documents.io_tasks import run_blocking
+from app.core.database import SessionLocal
 from app.knowledge.knowledge_retrieval import KnowledgeRetrievalResult, KnowledgeSearchOptions, knowledge_retrieval_service
 from app.documents.markdown_files import markdown_file_name, split_markdown_title
 from app.core.models import Attachment, Conversation, KnowledgeApproach, KnowledgeItem, Message, MessageRating, User, utc_now
@@ -518,7 +521,7 @@ async def upload_knowledge_file(
 	except Exception:
 		db.rollback()
 		try:
-			await storage.delete(storage_key)
+			await compensate([(storage, storage_key)])
 		except Exception:
 			logger.exception("Knowledge upload cleanup failed: storage_key=%s", storage_key)
 		raise
@@ -566,7 +569,7 @@ async def _persist_attachment_copy(
 		db.rollback()
 		if storage_key:
 			try:
-				await storage.delete(storage_key)
+				await compensate([(storage, storage_key)])
 			except Exception:
 				logger.exception("Knowledge attachment cleanup failed: storage_key=%s", storage_key)
 		raise
@@ -720,7 +723,7 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 		storage = get_file_storage()
 		for storage_key in copied_storage_keys:
 			try:
-				await storage.delete(storage_key)
+				await compensate([(storage, storage_key)])
 			except Exception:
 				logger.exception("Rated Knowledge cleanup failed: storage_key=%s", storage_key)
 		raise
@@ -735,6 +738,25 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 
 
 async def permanently_delete_knowledge_item(db: Session, item: KnowledgeItem) -> None:
+	keys = {key for key in (item.storage_key, item.current_storage_key) if key}
+	item_id = item.id
+	with deleting_keys(keys) as owned:
+		if owned != keys:
+			raise AppError(409, "STORAGE_REFERENCE_BUSY", "Файл используется другой операцией")
+		def verify():
+			with SessionLocal() as verification:
+				return referenced_keys(verification, keys, exclude_knowledge_id=item_id)
+		try:
+			shared = await run_blocking(verify)
+		except Exception:
+			raise AppError(503, "KNOWLEDGE_FILE_DELETE_FAILED", "Не удалось подтвердить ссылки на файл") from None
+		try:
+			await _delete_knowledge_item(db, item, shared)
+		finally:
+			retire_keys(keys - shared)
+
+
+async def _delete_knowledge_item(db: Session, item: KnowledgeItem, shared: set[str]) -> None:
 	storage_path = Path(item.storage_path) if item.storage_path else None
 	storage = get_file_storage()
 	storage_files = {
@@ -758,6 +780,8 @@ async def permanently_delete_knowledge_item(db: Session, item: KnowledgeItem) ->
 
 	try:
 		for storage_key, mime_type in storage_files.items():
+			if storage_key in shared:
+				continue
 			try:
 				file_backup = await storage.get(storage_key)
 			except (FileNotFoundError, OSError):
@@ -908,13 +932,13 @@ async def update_knowledge_item(item_id: str, payload: KnowledgeUpdatePayload, u
 			if not storage_key:
 				continue
 			try:
-				await storage.delete(storage_key)
+				await compensate([(storage, storage_key)])
 			except Exception:
 				logger.exception("Knowledge text update cleanup failed: storage_key=%s", storage_key)
 		raise
 	if updates_file_content and previous_current_key and previous_current_key not in {item.storage_key, created_current_key}:
 		try:
-			await storage.delete(previous_current_key)
+			await compensate([(storage, previous_current_key)])
 		except Exception:
 			logger.exception("Previous Knowledge current file cleanup failed: storage_key=%s", previous_current_key)
 	return {"item": knowledge_payload(item)}
@@ -1002,13 +1026,13 @@ async def update_knowledge_file(
 			if not storage_key:
 				continue
 			try:
-				await storage.delete(storage_key)
+				await compensate([(storage, storage_key)])
 			except Exception:
 				logger.exception("Knowledge file update cleanup failed: storage_key=%s", storage_key)
 		raise
 	if previous_current_key and previous_current_key not in {item.storage_key, new_current_key}:
 		try:
-			await storage.delete(previous_current_key)
+			await compensate([(storage, previous_current_key)])
 		except Exception:
 			logger.exception("Previous Knowledge current file cleanup failed: storage_key=%s", previous_current_key)
 	return {"item": knowledge_payload(item)}

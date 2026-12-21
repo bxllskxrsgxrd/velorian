@@ -12,7 +12,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 
-RUN mkdir -p /app/data && useradd --create-home --uid 10001 velorian && chown -R velorian:velorian /app
+RUN mkdir -p /app/data /app/recovery && useradd --create-home --uid 10001 velorian && chown -R velorian:velorian /app
 USER velorian
 
 EXPOSE 8000
