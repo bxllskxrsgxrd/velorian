@@ -4,6 +4,8 @@ from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from app.core.config import settings
+from app.core.errors import AppError
+from app.documents.io_tasks import run_blocking
 
 
 def build_storage_key(user_id: str, category: str, *parts: str) -> str:
@@ -50,10 +52,14 @@ class LocalFileStorage(FileStorage):
 class S3FileStorage(FileStorage):
 	def __init__(self):
 		import boto3
+		from botocore.config import Config
 
 		self.bucket = settings.s3_bucket or ""
 		self.client = boto3.client(
 			"s3",
+			config=Config(connect_timeout=settings.s3_connect_timeout_seconds,
+				read_timeout=settings.s3_read_timeout_seconds,
+				retries={"mode": "standard", "total_max_attempts": settings.s3_total_max_attempts}),
 			endpoint_url=settings.s3_endpoint or None,
 			region_name=settings.s3_region,
 			aws_access_key_id=settings.s3_access_key,
@@ -61,14 +67,36 @@ class S3FileStorage(FileStorage):
 		)
 
 	async def save(self, key: str, content: bytes, content_type: str) -> None:
-		await asyncio.to_thread(self.client.put_object, Bucket=self.bucket, Key=key, Body=content, ContentType=content_type)
+		await self._run(lambda: self.client.put_object(Bucket=self.bucket, Key=key, Body=content, ContentType=content_type))
 
 	async def get(self, key: str) -> bytes:
-		response = await asyncio.to_thread(self.client.get_object, Bucket=self.bucket, Key=key)
-		return await asyncio.to_thread(response["Body"].read)
+		def read():
+			response = self.client.get_object(Bucket=self.bucket, Key=key)
+			body = response["Body"]
+			try:
+				if response.get("ContentLength", 0) > settings.s3_max_object_bytes:
+					raise AppError(413, "STORAGE_OBJECT_TOO_LARGE", "Объект хранилища превышает допустимый размер")
+				content = body.read(settings.s3_max_object_bytes + 1)
+				if len(content) > settings.s3_max_object_bytes:
+					raise AppError(413, "STORAGE_OBJECT_TOO_LARGE", "Объект хранилища превышает допустимый размер")
+				return content
+			finally:
+				body.close()
+		return await self._run(read)
 
 	async def delete(self, key: str) -> None:
-		await asyncio.to_thread(self.client.delete_object, Bucket=self.bucket, Key=key)
+		await self._run(lambda: self.client.delete_object(Bucket=self.bucket, Key=key))
+
+	async def _run(self, call):
+		from botocore.exceptions import ConnectTimeoutError, ReadTimeoutError, EndpointConnectionError, ClientError
+		try:
+			return await run_blocking(call)
+		except ClientError as error:
+			if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) >= 500 or error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 429:
+				raise AppError(503, "FILE_STORAGE_UNAVAILABLE", "Хранилище файлов недоступно; повторите позже") from None
+			raise
+		except (ConnectTimeoutError, ReadTimeoutError, EndpointConnectionError):
+			raise AppError(503, "FILE_STORAGE_UNAVAILABLE", "Хранилище файлов недоступно; повторите позже") from None
 
 
 _storage: FileStorage | None = None

@@ -23,7 +23,8 @@ from app.core.config import settings
 from app.chat.conversations import EMOJI_PATTERN, attachment_payload
 from app.core.database import SessionLocal, get_db
 from app.core.errors import AppError
-from app.documents.file_processing import ExtractedFile, extract_text, image_to_data_url, is_image_file, validate_file_name
+from app.documents.processing import process_file
+from app.documents.file_processing import ExtractedFile, is_image_file, validate_file_name
 from app.providers.groq_diagnostics import is_groq_provider_error, log_groq_api_error
 from app.documents.markdown_files import split_markdown_title, unique_markdown_file_name
 from app.core.models import Attachment, Conversation, DocumentChunk, KnowledgeItem, Message, User, utc_now
@@ -145,14 +146,15 @@ async def _extract_file(
 	conversation_id: str | None = None,
 	correlation_id: str | None = None,
 ) -> ExtractedFile:
-	local_result = await asyncio.to_thread(extract_text, file_name, content_type, content)
+	local_result = await process_file(file_name, content_type, content,
+		prepare_image=settings.enable_vision and client is not None and is_image_file(file_name, content_type))
 	if not settings.enable_vision or client is None or not is_image_file(file_name, content_type):
 		return local_result
 
 	try:
 		task_type: AITaskType = "knowledge"
 		prompt_version = "vision:v1"
-		data_url = await asyncio.to_thread(image_to_data_url, content)
+		data_url = local_result.data_url
 		completion_options = {
 			"model": settings.groq_vision_model,
 			"messages": [{

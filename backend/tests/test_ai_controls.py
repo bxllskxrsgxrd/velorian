@@ -149,8 +149,9 @@ def test_real_auxiliary_entrypoints_share_durable_budget(monkeypatch, authentica
     monkeypatch.setattr(chat_providers, 'client', client)
     for module in (generation_routes, generation_worker, branch_summaries, chat_attachments):
         monkeypatch.setattr(module, 'settings', replace(settings, groq_model='mock', groq_vision_model='mock'))
-    monkeypatch.setattr(chat_attachments, 'extract_text', lambda *args: ExtractedFile('local', 'ready'))
-    monkeypatch.setattr(chat_attachments, 'image_to_data_url', lambda content: 'data:image/png;base64,abc')
+    async def process_file(*args, **kwargs):
+        return ExtractedFile('local', 'ready', 'data:image/png;base64,abc')
+    monkeypatch.setattr(chat_attachments, 'process_file', process_file)
     async def scenario():
         await generation_routes._generate_chat_title('Hello', 'fallback', user_id=user, correlation_id='aux-title')
         await generation_worker._extract_memory_patch('Prefer concise responses', user_id=user, correlation_id='aux-memory')

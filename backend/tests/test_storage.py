@@ -25,7 +25,8 @@ def test_s3_storage_uses_private_object_operations():
 		def get_object(self, **kwargs):
 			class Body:
 				def __init__(self, value): self.value = value
-				def read(self): return self.value
+				def read(self, size=-1): return self.value[:size]
+				def close(self): pass
 			return {"Body": Body(self.objects[kwargs["Key"]])}
 		def delete_object(self, **kwargs): self.objects.pop(kwargs["Key"], None)
 

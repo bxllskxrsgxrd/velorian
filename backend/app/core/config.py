@@ -63,6 +63,25 @@ class Settings:
 	max_files: int = int(os.getenv("MAX_FILES", "10"))
 	max_file_size: int = int(os.getenv("MAX_FILE_SIZE", str(10 * 1024 * 1024)))
 	max_total_file_size: int = int(os.getenv("MAX_TOTAL_FILE_SIZE", str(25 * 1024 * 1024)))
+	max_pdf_pages: int = int(os.getenv("MAX_PDF_PAGES", "100"))
+	max_docx_entries: int = int(os.getenv("MAX_DOCX_ENTRIES", "1000"))
+	max_docx_unpacked_bytes: int = int(os.getenv("MAX_DOCX_UNPACKED_BYTES", "33554432"))
+	max_docx_entry_bytes: int = int(os.getenv("MAX_DOCX_ENTRY_BYTES", "8388608"))
+	max_extracted_text_chars: int = int(os.getenv("MAX_EXTRACTED_TEXT_CHARS", "500000"))
+	max_image_pixels: int = int(os.getenv("MAX_IMAGE_PIXELS", "40000000"))
+	max_image_dimension: int = int(os.getenv("MAX_IMAGE_DIMENSION", "10000"))
+	ocr_timeout_seconds: float = float(os.getenv("OCR_TIMEOUT_SECONDS", "15"))
+	file_processing_timeout_seconds: float = float(os.getenv("FILE_PROCESSING_TIMEOUT_SECONDS", "30"))
+	file_processing_concurrency: int = int(os.getenv("FILE_PROCESSING_CONCURRENCY", "1"))
+	file_worker_memory_mb: int = int(os.getenv("FILE_WORKER_MEMORY_MB", "768"))
+	s3_connect_timeout_seconds: float = float(os.getenv("S3_CONNECT_TIMEOUT_SECONDS", "3"))
+	s3_read_timeout_seconds: float = float(os.getenv("S3_READ_TIMEOUT_SECONDS", "10"))
+	s3_total_max_attempts: int = int(os.getenv("S3_TOTAL_MAX_ATTEMPTS", "2"))
+	s3_max_object_bytes: int = int(os.getenv("S3_MAX_OBJECT_BYTES", "26214400"))
+	database_connect_timeout_seconds: int = int(os.getenv("DATABASE_CONNECT_TIMEOUT_SECONDS", "5"))
+	database_pool_timeout_seconds: float = float(os.getenv("DATABASE_POOL_TIMEOUT_SECONDS", "5"))
+	file_database_statement_timeout_ms: int = int(os.getenv("FILE_DATABASE_STATEMENT_TIMEOUT_MS", "15000"))
+	file_database_lock_timeout_ms: int = int(os.getenv("FILE_DATABASE_LOCK_TIMEOUT_MS", "3000"))
 	user_message_inline_char_limit: int = int(os.getenv("USER_MESSAGE_INLINE_CHAR_LIMIT", "12000"))
 	max_input_tokens: int = int(os.getenv("MAX_INPUT_TOKENS", "100000"))
 	chat_context_budget: int = int(os.getenv("CHAT_CONTEXT_BUDGET", "100000"))
@@ -91,6 +110,32 @@ class Settings:
 	@property
 	def is_production(self) -> bool:
 		return self.app_env == "production"
+
+	def validate_file_limits(self) -> None:
+		import math
+		values = [
+			self.max_pdf_pages,
+			self.max_docx_entries,
+			self.max_docx_unpacked_bytes,
+			self.max_docx_entry_bytes,
+			self.max_extracted_text_chars,
+			self.max_image_pixels,
+			self.max_image_dimension,
+			self.ocr_timeout_seconds,
+			self.file_processing_timeout_seconds,
+			self.file_processing_concurrency,
+			self.file_worker_memory_mb,
+			self.s3_connect_timeout_seconds,
+			self.s3_read_timeout_seconds,
+			self.s3_total_max_attempts,
+			self.s3_max_object_bytes,
+			self.database_connect_timeout_seconds,
+			self.database_pool_timeout_seconds,
+			self.file_database_statement_timeout_ms,
+			self.file_database_lock_timeout_ms,
+		]
+		if any(not math.isfinite(value) or value <= 0 for value in values):
+			raise RuntimeError("File processing and external IO limits must be finite and positive")
 
 	def validate_ai_controls(self) -> None:
 		from decimal import Decimal, InvalidOperation

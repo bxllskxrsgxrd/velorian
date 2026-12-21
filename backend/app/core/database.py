@@ -11,10 +11,10 @@ class Base(DeclarativeBase):
 
 
 is_sqlite = settings.database_url.startswith("sqlite")
-connect_args = {"check_same_thread": False} if is_sqlite else {}
+connect_args = {"check_same_thread": False} if is_sqlite else {"connect_timeout": settings.database_connect_timeout_seconds}
 engine_options = {"connect_args": connect_args, "pool_pre_ping": True}
 if not is_sqlite:
-	engine_options.update(pool_size=settings.database_pool_size, max_overflow=settings.database_max_overflow, pool_recycle=1800)
+	engine_options.update(pool_size=settings.database_pool_size, max_overflow=settings.database_max_overflow, pool_recycle=1800, pool_timeout=settings.database_pool_timeout_seconds)
 engine = create_engine(settings.database_url, **engine_options)
 
 if is_sqlite:
@@ -75,3 +75,12 @@ def get_db() -> Generator[Session, None, None]:
 		yield db
 	finally:
 		db.close()
+
+
+def file_transaction_limits(db: Session) -> None:
+	"""Only file upload/update transactions; never change migration/budget defaults."""
+	if db.get_bind().dialect.name == "postgresql":
+		db.execute(text("SELECT set_config('statement_timeout', :value, true)"),
+			{"value": str(settings.file_database_statement_timeout_ms)})
+		db.execute(text("SELECT set_config('lock_timeout', :value, true)"),
+			{"value": str(settings.file_database_lock_timeout_ms)})

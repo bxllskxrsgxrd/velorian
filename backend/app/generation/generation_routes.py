@@ -607,20 +607,20 @@ async def _start_chat(
 	prepared_attachments = None
 	prepared_title = None
 	budgeted = settings.is_production or settings.ai_user_daily_budget_usd is not None
-	if conversation.project_id is not None or budgeted:
-		db.expunge_all()
-		db.rollback()
-		if not retry_message_id and not edit_message_id:
-			if not prompt and not files and automatic_paste is None:
-				raise AppError(422, "EMPTY_MESSAGE", "Введите сообщение или прикрепите файл")
-			if estimate_tokens(prompt) > settings.max_input_tokens // 2:
-				raise AppError(413, "MESSAGE_TOO_LARGE", "Сообщение слишком большое")
-			prepared_attachments = await prepare_project_attachments(user.id, conversation.id, files, automatic_paste,
-				client=chat_providers.client, request_id=request_id)
-			if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
-				prepared_title = await _generate_chat_title(title_source, title_source or prompt or files[0].filename or "Новый чат",
-					user_id=user.id, conversation_id=conversation.id, correlation_id=request_id)
-		db.add(conversation)
+	db.refresh(conversation)
+	db.expunge_all()
+	db.rollback()
+	if not retry_message_id and not edit_message_id:
+		if not prompt and not files and automatic_paste is None:
+			raise AppError(422, "EMPTY_MESSAGE", "Введите сообщение или прикрепите файл")
+		if estimate_tokens(prompt) > settings.max_input_tokens // 2:
+			raise AppError(413, "MESSAGE_TOO_LARGE", "Сообщение слишком большое")
+		prepared_attachments = await prepare_project_attachments(user.id, conversation.id, files, automatic_paste,
+			client=chat_providers.client, request_id=request_id)
+		if conversation.title == "Новый чат" and not any(message.role == "user" for message in branch_history):
+			prepared_title = await _generate_chat_title(title_source, title_source or prompt or files[0].filename or "Новый чат",
+				user_id=user.id, conversation_id=conversation.id, correlation_id=request_id)
+	db.add(conversation)
 	async with pending_message_attachments(db) as pending_files:
 		if edit_message_id:
 			if not prompt and automatic_paste is None:

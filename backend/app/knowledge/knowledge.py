@@ -18,9 +18,10 @@ from sqlalchemy.orm import Session
 
 from app.auth.auth import get_current_user
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import get_db, file_transaction_limits
 from app.core.errors import AppError
-from app.documents.file_processing import extract_text, validate_file_name
+from app.documents.file_processing import validate_file_name
+from app.documents.processing import process_file
 from app.knowledge.knowledge_retrieval import KnowledgeRetrievalResult, KnowledgeSearchOptions, knowledge_retrieval_service
 from app.documents.markdown_files import markdown_file_name, split_markdown_title
 from app.core.models import Attachment, Conversation, KnowledgeApproach, KnowledgeItem, Message, MessageRating, User, utc_now
@@ -467,15 +468,22 @@ async def upload_knowledge_file(
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
 ):
+	file_transaction_limits(db)
 	approach = optional_owned_approach(db, approach_id, user.id)
+	db.expunge_all()
+	db.rollback()
 	name = validate_file_name(file.filename or "Без имени")
-	file_content = await file.read(settings.max_file_size + 1)
-	await file.close()
+	try:
+		file_content = await file.read(settings.max_file_size + 1)
+	finally:
+		await file.close()
 	if len(file_content) > settings.max_file_size:
 		raise AppError(413, "FILE_SIZE_LIMIT_EXCEEDED", f"Файл {name} превышает лимит", {
 			"fileName": name, "actualSize": len(file_content), "maximumSize": settings.max_file_size,
 		})
-	extracted = extract_text(name, file.content_type or "application/octet-stream", file_content)
+	extracted = await process_file(name, file.content_type or "application/octet-stream", file_content)
+	file_transaction_limits(db)
+	approach = optional_owned_approach(db, approach_id, user.id)
 	if extracted.status not in {"ready", "empty", "ocr_unavailable"}:
 		raise AppError(422, "FILE_PROCESSING_FAILED", f"Не удалось обработать файл {name}")
 	item_title = title.strip()[:255] or name
@@ -929,19 +937,27 @@ async def update_knowledge_file(
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
 ):
+	file_transaction_limits(db)
 	item = owned_knowledge_item(db, item_id, user.id)
 	approach = optional_owned_approach(db, approach_id, user.id)
+	db.expunge_all()
+	db.rollback()
 	name = validate_file_name(file.filename or "Без имени")
-	file_content = await file.read(settings.max_file_size + 1)
-	await file.close()
+	try:
+		file_content = await file.read(settings.max_file_size + 1)
+	finally:
+		await file.close()
 	if len(file_content) > settings.max_file_size:
 		raise AppError(413, "FILE_SIZE_LIMIT_EXCEEDED", f"Файл {name} превышает лимит", {
 			"fileName": name, "actualSize": len(file_content), "maximumSize": settings.max_file_size,
 		})
-	extracted = extract_text(name, file.content_type or "application/octet-stream", file_content)
+	extracted = await process_file(name, file.content_type or "application/octet-stream", file_content)
+	file_transaction_limits(db)
+	approach = optional_owned_approach(db, approach_id, user.id)
 	if extracted.status not in {"ready", "empty", "ocr_unavailable"}:
 		raise AppError(422, "FILE_PROCESSING_FAILED", f"Не удалось обработать файл {name}")
 
+	item = owned_knowledge_item(db, item_id, user.id)
 	storage = get_file_storage()
 	created_original_key: str | None = None
 	new_current_key = build_storage_key(user.id, "knowledge", item.id)
