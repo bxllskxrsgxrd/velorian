@@ -12,7 +12,7 @@ import { useConversationsStore } from '../stores/conversationsStore';
 import { useMessageUiStore } from '../stores/messageUiStore';
 import { AppLayout } from '../components/AppLayout/AppLayout';
 import type { KnowledgeCreateSource } from '../types/chat';
-import { getProject } from '../api/projectsApi';
+import { getProject, listProjects, archiveProject, restoreProject } from '../api/projectsApi';
 
 const api = vi.hoisted(() => ({
 	createConversation: vi.fn(),
@@ -47,6 +47,8 @@ vi.mock('../api/chatApi', () => api);
 vi.mock('../api/projectsApi', () => ({
 	listProjects: vi.fn().mockResolvedValue({ projects: [], page: 1, pageSize: 20, total: 0, totalPages: 1 }),
 	getProject: vi.fn(),
+	archiveProject: vi.fn(),
+	restoreProject: vi.fn(),
 }));
 
 const conversation = {
@@ -79,6 +81,7 @@ function renderChatPage(initialEntry = `/chat/${conversation.id}`) {
 
 beforeEach(() => {
 	vi.mocked(getProject).mockReset();
+	vi.mocked(listProjects).mockResolvedValue({ projects: [], page: 1, pageSize: 20, total: 0, totalPages: 1 });
 	useChatStore.getState().resetConversation();
 	usePromptStore.getState().reset();
 	useFilesStore.getState().reset();
@@ -87,6 +90,45 @@ beforeEach(() => {
 	api.getConversationGeneration.mockResolvedValue(null);
 	api.resumeGeneration.mockResolvedValue(undefined);
 	api.stopGeneration.mockResolvedValue('stopped');
+});
+
+it('archives and restores an open project chat without reloading messages or losing its draft', async () => {
+	vi.clearAllMocks();
+	let project = { id: 'one', name: 'Проект один', archivedAt: null as string | null, createdAt: '2026-01-01', updatedAt: '2026-01-01' };
+	vi.mocked(listProjects).mockImplementation(async (options) => ({ projects: Boolean(project.archivedAt) === Boolean(options?.archived) ? [project] : [], page: 1, pageSize: 20, total: 1, totalPages: 1 }));
+	vi.mocked(getProject).mockResolvedValue(project);
+	vi.mocked(archiveProject).mockImplementation(async () => { project = { ...project, archivedAt: '2026-01-02', updatedAt: '2026-01-02' }; return project; });
+	vi.mocked(restoreProject).mockImplementation(async () => { project = { ...project, archivedAt: null, updatedAt: '2026-01-03' }; return project; });
+	api.listConversations.mockResolvedValue([]);
+	api.getConversation.mockResolvedValue({ ...conversation, projectId: 'one', messages: [
+		{ id: 'user-archive', role: 'user', content: 'Сохранённый запрос', status: 'done', attachments: [] },
+		{ id: 'answer-archive', role: 'assistant', content: 'Сохранённый ответ', status: 'done', replyToId: 'user-archive', attachments: [] },
+	] });
+	renderChatPage();
+	await screen.findByText('Сохранённый ответ');
+	const input = screen.getByRole('textbox', { name: 'Введите запрос' });
+	fireEvent.change(input, { target: { value: 'Сохранённый черновик' } });
+	const file = new File(['draft'], 'draft.txt', { type: 'text/plain' });
+	act(() => useFilesStore.getState().addFiles([file]));
+	expect(screen.getByRole('button', { name: 'Редактировать сообщение' })).toBeInTheDocument();
+	fireEvent.click(screen.getByRole('button', { name: 'Действия с проектом «Проект один»' }));
+	fireEvent.click(screen.getByRole('button', { name: /^Архивировать$/ }));
+	fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /^Архивировать$/ }));
+	await waitFor(() => expect(input).toBeDisabled());
+	expect(screen.getByRole('button', { name: 'Отправить сообщение' })).toBeDisabled();
+	expect(screen.queryByRole('button', { name: 'Редактировать сообщение' })).not.toBeInTheDocument();
+	expect(screen.queryByRole('button', { name: 'Повторить' })).not.toBeInTheDocument();
+	fireEvent.click(screen.getByRole('button', { name: /^Архив проектов$/ }));
+	fireEvent.click(await screen.findByRole('button', { name: 'Действия с проектом «Проект один»' }));
+	fireEvent.click(screen.getByRole('button', { name: /^Восстановить$/ }));
+	fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /^Восстановить$/ }));
+	await waitFor(() => expect(input).toBeEnabled());
+	expect(input).toHaveValue('Сохранённый черновик');
+	expect(useFilesStore.getState().files).toEqual([file]);
+	expect(screen.getByText('Сохранённый ответ')).toBeInTheDocument();
+	expect(api.getConversation).toHaveBeenCalledTimes(1);
+	expect(getProject).toHaveBeenCalledTimes(1);
+	expect(screen.getByRole('button', { name: 'Редактировать сообщение' })).toBeInTheDocument();
 });
 
 it('resolves a direct project chat from the server and links back to its project', async () => {

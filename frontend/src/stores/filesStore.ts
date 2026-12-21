@@ -7,6 +7,7 @@ type TextPreview = { url: string; content: string } | null;
 
 type FilesStore = {
 	files: File[];
+	revision: number;
 	isDragging: boolean;
 	fileError: ChatMessageError | null;
 	previewFile: PreviewFile | null;
@@ -22,6 +23,7 @@ type FilesStore = {
 
 export const useFilesStore = create<FilesStore>((set) => ({
 	files: [],
+	revision: 0,
 	isDragging: false,
 	fileError: null,
 	previewFile: null,
@@ -36,12 +38,12 @@ export const useFilesStore = create<FilesStore>((set) => ({
 					...(conversationId ? { conversationId } : {}),
 				});
 			}
-			return { files: result.files, fileError: result.error ?? null };
+			return { files: result.files, fileError: result.error ?? null, revision: state.revision + 1 };
 		});
 	},
 	removeFile: (index) =>
-		set((state) => ({ files: state.files.filter((_, currentIndex) => currentIndex !== index), fileError: null })),
-	clearFiles: () => set({ files: [], fileError: null }),
+		set((state) => ({ files: state.files.filter((_, currentIndex) => currentIndex !== index), fileError: null, revision: state.revision + 1 })),
+	clearFiles: () => set((state) => ({ files: [], fileError: null, revision: state.revision + 1 })),
 	setDragging: (isDragging) => set({ isDragging }),
 	setPreviewFile: (previewFile) => set({ previewFile }),
 	setTextPreview: (textPreview) => set({ textPreview }),

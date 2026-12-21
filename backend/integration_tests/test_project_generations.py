@@ -46,6 +46,9 @@ def project_server(pg_engine, monkeypatch):
 	for module in (generation_worker, generation_runs, generation_tasks, memory, observability):
 		monkeypatch.setattr(module, 'SessionLocal', sessions)
 	monkeypatch.setattr(chat_providers, 'client', FakeGroq())
+	# ASGITransport does not run lifespan. Earlier TestClient fixtures close the
+	# shared manager on shutdown; reproduce startup for this isolated server.
+	generation_worker.memory_task_manager.start()
 	try:
 		yield sessions, ids
 	finally:

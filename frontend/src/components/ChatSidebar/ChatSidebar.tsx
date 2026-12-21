@@ -105,7 +105,7 @@ type ChatSidebarProps = {
 	activeProjectId?: string | null;
 	onOpenProject?: (id: string) => void;
 	onProjectDeleted?: (id: string) => void;
-	onProjectChanged?: () => void;
+	onProjectChanged?: (project?: import('../../api/projectsApi').Project) => void;
 	activeSection?: 'chat' | 'knowledge';
 };
 

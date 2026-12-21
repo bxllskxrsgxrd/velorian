@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 import { USER_MESSAGE_INLINE_CHAR_LIMIT } from '../../constants/limits';
 import { PROMPT_TOOLS, promptMarker, stripPromptMarker } from '../../constants/promptTools';
 import type { SearchMode } from '../../types/chat';
@@ -23,6 +23,7 @@ type PromptBarProps = {
 	disabled?: boolean;
 	projectMode?: boolean;
 	submissionKey?: string;
+	draftKey?: string;
 };
 
 export function PromptBar({
@@ -34,6 +35,7 @@ export function PromptBar({
 	disabled = false,
 	projectMode = false,
 	submissionKey = 'default',
+	draftKey = submissionKey,
 }: PromptBarProps) {
 	const files = useFilesStore((state) => state.files);
 	const fileError = useFilesStore((state) => state.fileError);
@@ -46,8 +48,9 @@ export function PromptBar({
 	const setIsMultiline = usePromptStore((state) => state.setMultiline);
 	const setValue = usePromptStore((state) => state.setValue);
 	const setSearchMode = usePromptStore((state) => state.setSearchMode);
-	const resetPrompt = usePromptStore((state) => state.reset);
-	const restorePrompt = usePromptStore((state) => state.restore);
+	const activateDraft = usePromptStore((state) => state.activateDraft);
+	const recoveries = usePromptStore((state) => state.recoveries[draftKey]);
+	useLayoutEffect(() => activateDraft(draftKey), [activateDraft, draftKey]);
 	const submissionsRef = useRef(new Set<string>());
 	const promptValue = stripPromptMarker(value, searchMode);
 	const isSendDisabled = disabled || isGenerating || (!promptValue.trim() && files.length === 0);
@@ -90,16 +93,19 @@ export function PromptBar({
 		const prompt = stripPromptMarker(value, searchMode).trim();
 		const submittedFiles = [...files];
 		const submittedSearchMode = searchMode;
+		const draft = usePromptStore.getState().captureDraft();
+		const epoch = usePromptStore.getState().epoch;
 		setValue('');
 		setSearchMode('none');
 		onClearFiles();
-		resetPrompt();
+		setIsMultiline(false);
+		const cleared = usePromptStore.getState().captureDraft();
+		const id = crypto.randomUUID();
 		try {
 			await onSendMessage(prompt, submittedFiles, submittedSearchMode);
 		} catch (error) {
 			reportError('Не удалось отправить сообщение', error);
-			restorePrompt(`${promptMarker(submittedSearchMode)}${prompt}`, submittedSearchMode);
-			onFilesSelect(submittedFiles);
+			usePromptStore.getState().restoreSubmission({ key: draftKey, epoch, cleared, draft, id });
 		} finally {
 			submissionsRef.current.delete(submissionKey);
 		}
@@ -122,6 +128,10 @@ export function PromptBar({
 
 	return (
 		<form className={promptBarClassName} onClick={handlePromptBarClick} onSubmit={handleSubmit}>
+			{Boolean(recoveries?.length) && <div className="prompt-bar__error" role="status">
+				<span>Сохранено неотправленное сообщение.</span>
+				<button type="button" disabled={disabled || isGenerating} onClick={() => usePromptStore.getState().recoverDraft(draftKey)}>Восстановить черновик</button>
+			</div>}
 			{files.length > 0 && (
 				<div className="prompt-bar__attachments">
 					{files.map((file, index) => (

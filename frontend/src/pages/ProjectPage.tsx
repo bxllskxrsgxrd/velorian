@@ -9,13 +9,14 @@ import { BurgerIcon, MoreIcon } from '../components/icons/AppIcons';
 import { ModalDialog } from '../components/ui/ModalDialog/ModalDialog';
 import { ChatPage } from './ChatPage';
 import './_projectPage.scss';
+import type { ProjectContext } from '../types/projectContext';
 
-type ProjectState = { id: string; revision: number; project?: Project; error?: string };
+type ProjectState = { id: string; project?: Project; error?: string };
 type ListState = { id: string; items?: ConversationSummary[]; error?: string };
 
 export function ProjectPage() {
 	const { projectId = '' } = useParams();
-	const { projectRevision } = useOutletContext<{ projectRevision: number }>();
+	const { projectUpdates, onProjectLoaded } = useOutletContext<ProjectContext>();
 	const navigate = useNavigate();
 	const [state, setState] = useState<ProjectState | null>(null);
 	const [list, setList] = useState<ListState | null>(null);
@@ -28,19 +29,21 @@ export function ProjectPage() {
 	const setSidebarOpen = useUiStore((store) => store.setSidebarOpen);
 	const upsertConversation = useConversationsStore((store) => store.upsertConversation);
 	const removeConversation = useConversationsStore((store) => store.removeConversation);
-	const ready = state?.id === projectId && state.revision === projectRevision;
+	const ready = state?.id === projectId;
 
 	useEffect(() => {
 		const controller = new AbortController();
 		void getProject(projectId, controller.signal).then((project) => {
-			if (!controller.signal.aborted) setState({ id: projectId, revision: projectRevision, project });
+			if (controller.signal.aborted) return;
+			setState({ id: projectId, project });
+			onProjectLoaded?.(project);
 		}).catch((error: unknown) => {
 			if (controller.signal.aborted) return;
-			setState({ id: projectId, revision: projectRevision, error: (error as { status?: number })?.status === 404
+			setState({ id: projectId, error: (error as { status?: number })?.status === 404
 				? 'Проект не найден или недоступен.' : error instanceof Error ? error.message : 'Не удалось загрузить проект.' });
 		});
 		return () => controller.abort();
-	}, [projectId, projectRevision]);
+	}, [projectId, onProjectLoaded]);
 
 	useEffect(() => {
 		if (!ready || !state.project) return;
@@ -80,7 +83,8 @@ export function ProjectPage() {
 		setActionError('');
 		try {
 			const project = await restoreProject(projectId);
-			setState({ id: projectId, revision: projectRevision, project });
+			setState({ id: projectId, project });
+			onProjectLoaded?.(project);
 			window.dispatchEvent(new Event('velorian:project-changed'));
 		} catch (error) {
 			setActionError(error instanceof Error ? error.message : 'Не удалось восстановить проект.');
@@ -92,7 +96,7 @@ export function ProjectPage() {
 		<div className="project-page__content">{!ready ? <p role="status">Загрузка проекта…</p> : <p role="alert">{state.error}</p>}</div>
 	</main>;
 
-	const project = state.project!;
+	const project = projectUpdates?.[projectId] ?? state.project!;
 	return <>
 		<ChatPage workspace={{ project, history: <div className="project-history" aria-label="Диалоги проекта">
 			{list?.id !== projectId && <p role="status">Загрузка диалогов…</p>}

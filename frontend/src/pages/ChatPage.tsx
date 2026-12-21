@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import {
 	activateMessageBranch,
 	createMessageMarkdownFile,
@@ -65,7 +65,8 @@ function terminalGenerationError(status: GenerationSnapshot['status'], errorCode
 export function ChatPage({ workspace }: { workspace?: { project: Project; history: ReactNode } } = {}) {
 	const { showToast } = useToast();
 	const navigate = useNavigate();
-	const { onExport } = useOutletContext<{ onExport: (format: 'markdown' | 'json') => void }>();
+	const { onExport, projectUpdates, onProjectLoaded } = useOutletContext<{ onExport: (format: 'markdown' | 'json') => void } & import('../types/projectContext').ProjectContext>();
+	const location = useLocation();
 	const { chatId: routeConversationId } = useParams<{ chatId: string }>();
 	const isNewConversationRoute = routeConversationId === 'new';
 	const conversations = useConversationsStore((state) => state.conversations);
@@ -109,7 +110,7 @@ export function ChatPage({ workspace }: { workspace?: { project: Project; histor
 	const isMountedRef = useRef(true);
 	const [knowledgeRestore, setKnowledgeRestore] = useState<{ messageId: string; itemId: string } | null>(null);
 	const [serverProject, setServerProject] = useState<{ conversationId: string; project?: Project; projectId?: string | null } | null>(null);
-	const project = workspace?.project ?? (serverProject?.conversationId === activeConversationId ? serverProject.project : undefined);
+	const project = workspace?.project ?? (serverProject?.conversationId === activeConversationId ? (projectUpdates?.[serverProject.projectId ?? ''] ?? serverProject.project) : undefined);
 	const projectId = workspace?.project.id ?? (serverProject?.conversationId === activeConversationId ? serverProject.projectId : null);
 	const projectArchived = Boolean(project?.archivedAt);
 	const { addFiles } = useDragAndDrop(activeConversationId);
@@ -359,7 +360,10 @@ export function ChatPage({ workspace }: { workspace?: { project: Project; histor
 					if (conversation.projectId) {
 						try {
 							const loadedProject = await getProject(conversation.projectId);
-							if (sequence === loadSequenceRef.current) setServerProject({ conversationId: activeConversationId, projectId: conversation.projectId, project: loadedProject });
+							if (sequence === loadSequenceRef.current) {
+								setServerProject({ conversationId: activeConversationId, projectId: conversation.projectId, project: loadedProject });
+								onProjectLoaded?.(loadedProject);
+							}
 						} catch (error) {
 							if (sequence === loadSequenceRef.current) setPageError(error instanceof Error ? error.message : 'Проект недоступен');
 						}
@@ -1085,6 +1089,7 @@ export function ChatPage({ workspace }: { workspace?: { project: Project; histor
 						)}
 						{projectArchived && <p className="chat-page__archive-notice" role="status">Проект в архиве. Новые сообщения недоступны.</p>}
 						<PromptBar
+							draftKey={location.pathname}
 							onSendMessage={handleSendMessage}
 							onExport={onExport}
 							onStop={() => void handleStopGeneration()}

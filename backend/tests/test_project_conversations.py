@@ -166,3 +166,26 @@ def test_assignment_serializes_with_first_message(client, monkeypatch, first):
 		row = db.get(Conversation, chat['id'])
 		assert row.project_id == (project['id'] if first == 'assignment' else None)
 		assert len(list(db.scalars(select(GenerationRun).where(GenerationRun.conversation_id == chat['id'])))) == 1
+
+
+def test_large_history_returns_all_scoped_and_unassigned_metadata(client):
+	"""P.9: old conversations remain reachable beyond common page limits."""
+	from datetime import datetime, timedelta, timezone
+	user_id = _register(client)
+	project = _create(client)
+	other_project = _create(client)
+	with SessionLocal() as db:
+		rows = [Conversation(user_id=user_id, project_id=project['id'], title=f'History {i}',
+			updated_at=datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(days=i)) for i in range(250)]
+		plain = Conversation(user_id=user_id, title='Plain history')
+		other = Conversation(user_id=user_id, project_id=other_project['id'], title='Other project')
+		db.add_all([*rows, plain, other])
+		db.commit()
+		expected = [row.id for row in reversed(rows)]
+		plain_id, other_id = plain.id, other.id
+	scoped = client.get('/api/conversations', params={'projectId': project['id']}).json()['conversations']
+	assert [row['id'] for row in scoped] == expected
+	assert all('messages' not in row for row in scoped)
+	assert {row['id'] for row in client.get('/api/conversations').json()['conversations']} == {*expected, plain_id, other_id}
+	assert [row['id'] for row in client.get('/api/conversations', params={'unassigned': True}).json()['conversations']] == [plain_id]
+	assert client.get(f'/api/conversations/{expected[-1]}').status_code == 200

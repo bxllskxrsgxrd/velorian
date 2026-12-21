@@ -41,7 +41,7 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 	activeId: string | null;
 	onOpen: (id: string) => void;
 	onDeleted: (id: string) => void;
-	onChanged: () => void;
+	onChanged: (project?: Project) => void;
 }) {
 	const [archived, setArchived] = useState(false);
 	const [collapsed, setCollapsed] = useState(initialCollapsed);
@@ -165,17 +165,18 @@ export function ProjectSection({ activeId, onOpen, onDeleted, onChanged }: {
 		setBusy(true);
 		setError(null);
 		try {
-			if (action.type === 'create') await createProject(name.trim(), controller.signal);
-			else if (action.type === 'rename') await renameProject(action.project.id, name.trim(), controller.signal);
-			else if (action.type === 'archive') await archiveProject(action.project.id, controller.signal);
-			else if (action.type === 'restore') await restoreProject(action.project.id, controller.signal);
+			let updatedProject: Project | undefined;
+			if (action.type === 'create') updatedProject = await createProject(name.trim(), controller.signal);
+			else if (action.type === 'rename') updatedProject = await renameProject(action.project.id, name.trim(), controller.signal);
+			else if (action.type === 'archive') updatedProject = await archiveProject(action.project.id, controller.signal);
+			else if (action.type === 'restore') updatedProject = await restoreProject(action.project.id, controller.signal);
 			else await deleteProject(action.project.id, controller.signal);
 			if (controller.signal.aborted) return;
 			if (action.type === 'delete' && activeId === action.project.id) onDeleted(action.project.id);
 			closeAction();
 			setPage(1);
 			setRevision((current) => current + 1);
-			onChanged();
+			onChanged(updatedProject);
 		} catch (cause) {
 			if (controller.signal.aborted) return;
 			reportError('PROJECT_ACTION_FAILED', cause);

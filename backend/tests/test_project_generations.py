@@ -308,3 +308,31 @@ def test_failed_preparation_cleans_admission_and_transaction(client, monkeypatch
 	asyncio.run(scenario())
 	with SessionLocal() as db:
 		assert db.scalar(select(Message).where(Message.conversation_id == chat['id'])) is None
+
+
+def test_p9_provider_context_plain_and_two_projects_keep_global_preferences(client, monkeypatch):
+	"""Check actual provider messages, including the ordinary-chat control."""
+	user = _register(client)
+	projects = [_create(client) for _ in range(2)]
+	chats = [client.post('/api/conversations', json={'title': 'Synthetic', **({'projectId': project['id']} if project else {})}).json()['conversation'] for project in [None, *projects]]
+	with SessionLocal() as db:
+		for scope, project_id, value in [('global', None, 'global_database'), ('unassigned', None, 'plain_database'),
+			('project', projects[0]['id'], 'alpha_database'), ('project', projects[1]['id'], 'beta_database')]:
+			db.add(StructuredMemoryItem(user_id=user, scope=scope, project_id=project_id, category='project', name='database', value=value))
+		for scope, project_id, value in [('global', None, 'глобальный стиль'), ('project', projects[0]['id'], 'стиль проекта A')]:
+			db.add(StructuredMemoryItem(user_id=user, scope=scope, project_id=project_id, category='preferences', name='response_style', value=value))
+		db.commit()
+	completions = RecordingCompletions()
+	monkeypatch.setattr(chat_providers, 'client', FakeGroq(completions))
+	for index, chat in enumerate(chats):
+		response = client.post(f"/api/conversations/{chat['id']}/stream", data={'prompt': 'database response style'})
+		assert response.status_code == 200 and '"type": "done"' in response.text
+		context = str(completions.calls[-1]['messages'])
+		assert 'global_database' in context
+		for i, token in enumerate(('plain_database', 'alpha_database', 'beta_database')):
+			assert (token in context) == (i == index)
+		assert ('стиль проекта A' in context) == (index == 1)
+		assert ('глобальный стиль' in context) == (index != 1)
+	with SessionLocal() as db:
+		assert db.scalar(select(StructuredMemoryItem).where(StructuredMemoryItem.user_id == user,
+			StructuredMemoryItem.scope == 'global', StructuredMemoryItem.name == 'response_style')).value == 'глобальный стиль'

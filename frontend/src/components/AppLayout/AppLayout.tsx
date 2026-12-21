@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { deleteConversation, listConversations, renameConversation } from '../../api/chatApi';
 import { useChatStore } from '../../stores/chatStore';
@@ -11,6 +11,7 @@ import { reportError } from '../../utils/reportError';
 import { useToast } from '../../hooks/useToast';
 import { ChatSidebar } from '../ChatSidebar/ChatSidebar';
 import { FilePreviewModal } from '../FilePreviewModal/FilePreviewModal';
+import type { Project } from '../../api/projectsApi';
 
 function downloadText(name: string, content: string, type: string) {
 	const url = URL.createObjectURL(new Blob([content], { type }));
@@ -29,13 +30,15 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 	const removeConversationState = useChatStore((state) => state.removeConversationState);
 	const previewFile = useFilesStore((state) => state.previewFile);
 	const setPreviewFile = useFilesStore((state) => state.setPreviewFile);
-	const clearFiles = useFilesStore((state) => state.clearFiles);
-	const resetPrompt = usePromptStore((state) => state.reset);
 	const sidebarOpen = useUiStore((state) => state.isSidebarOpen);
 	const setSidebarOpen = useUiStore((state) => state.setSidebarOpen);
 	const [projectRevision, setProjectRevision] = useState(0);
-	const draftRouteRef = useRef(location.pathname);
-	const draftsRef = useRef(new Map<string, { value: string; searchMode: import('../../types/chat').SearchMode; files: File[] }>());
+	const [projectUpdates, setProjectUpdates] = useState<Record<string, Project>>({});
+	const onProjectLoaded = useCallback((project: Project) => setProjectUpdates((current) => {
+		const known = current[project.id];
+		if (known && Date.parse(known.updatedAt) > Date.parse(project.updatedAt)) return current;
+		return { ...current, [project.id]: project };
+	}), []);
 	const chatMatch = location.pathname.match(/^\/chat\/([^/]+)$/);
 	const activeConversationId = chatMatch && chatMatch[1] !== 'new' ? decodeURIComponent(chatMatch[1]) : null;
 	const projectMatch = location.pathname.match(/^\/projects\/([^/]+)$/);
@@ -44,13 +47,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 	const { showToast } = useToast();
 
 	useLayoutEffect(() => {
-		if (draftRouteRef.current === location.pathname) return;
-		const prompt = usePromptStore.getState();
-		draftsRef.current.set(draftRouteRef.current, { value: prompt.value, searchMode: prompt.searchMode, files: useFilesStore.getState().files });
-		const next = draftsRef.current.get(location.pathname);
-		usePromptStore.setState({ value: next?.value ?? '', searchMode: next?.searchMode ?? 'none', isMultiline: false });
-		useFilesStore.setState({ files: next?.files ?? [], fileError: null });
-		draftRouteRef.current = location.pathname;
+		usePromptStore.getState().activateDraft(location.pathname);
 	}, [location.pathname]);
 
 	useEffect(() => {
@@ -69,6 +66,8 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 		() => () => {
 			const current = useFilesStore.getState().previewFile;
 			if (current?.revokeOnClose) URL.revokeObjectURL(current.url);
+			usePromptStore.getState().reset();
+			useFilesStore.getState().clearFiles();
 		},
 		[],
 	);
@@ -79,9 +78,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 	}
 
 	function handleNew() {
-		clearFiles();
-		resetPrompt();
-		draftsRef.current.delete('/chat/new');
+		usePromptStore.getState().discardDraft('/chat/new');
 		setSidebarOpen(false);
 		navigate('/chat/new');
 
@@ -139,7 +136,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 				activeProjectId={activeProjectId}
 				onOpenProject={(id) => { navigate(`/projects/${encodeURIComponent(id)}`); setSidebarOpen(false); }}
 				onProjectDeleted={() => { navigate('/chat/new', { replace: true }); setSidebarOpen(false); }}
-				onProjectChanged={() => setProjectRevision((current) => current + 1)}
+				onProjectChanged={(project) => { if (project) onProjectLoaded(project); setProjectRevision((current) => current + 1); }}
 				activeSection={activeSection}
 				onSelect={(id) => {
 					navigate(`/chat/${encodeURIComponent(id)}`);
@@ -167,7 +164,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 				onOpenSettings={() => openStandaloneSection('/settings')}
 				onOpenAdmin={() => openStandaloneSection('/admin')}
 			/>
-			<Outlet context={{ onExport: handleExport, projectRevision }} />
+			<Outlet context={{ onExport: handleExport, projectRevision, projectUpdates, onProjectLoaded }} />
 			{sidebarOpen && (
 				<button
 					className="chat-shell__backdrop"
