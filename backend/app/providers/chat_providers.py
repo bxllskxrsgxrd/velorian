@@ -3,18 +3,22 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sys
+from contextlib import aclosing
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq, RateLimitError
 
 from app.providers import paid_calls
+from app.documents.io_tasks import drain_task
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage, _normalize_ai_usage, _safe_usage_log, ai_usage_logger
 from app.chat.branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX
 from app.chat.chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX
@@ -338,6 +342,41 @@ def _log_final_ai_context(
 	)
 
 
+class _GroqResponseBody(httpx.AsyncByteStream):
+	def __init__(self, source: httpx.AsyncByteStream):
+		self.source = source
+		self.close_task: asyncio.Task | None = None
+
+	async def __aiter__(self):
+		async for data in self.source:
+			yield data
+
+	async def aclose(self) -> None:
+		# HTTPX marks Response.is_closed before awaiting the body's close.
+		# Protect that automatic EOF close too: a later SDK close would skip it.
+		if self.close_task is None:
+			self.close_task = asyncio.create_task(self.source.aclose())
+		await drain_task(self.close_task)
+
+
+async def _close_groq_response(stream, primary_error: BaseException | None) -> None:
+	# Groq 1.6 exposes async close(); local async iterators may expose aclose().
+	close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
+	if close is None:
+		return
+	try:
+		# One owned task, drained even through repeated asyncio/AnyIO cancellation.
+		await drain_task(asyncio.create_task(close()))
+	except (Exception, asyncio.CancelledError) as error:
+		if not isinstance(error, asyncio.CancelledError):
+			log_technical_event("warning", "GROQ_STREAM_CLOSE_FAILED", exception_type=type(error).__name__)
+		if primary_error is None or (
+			isinstance(error, asyncio.CancelledError) and isinstance(primary_error, GeneratorExit)
+		):
+			raise
+		# Cleanup cannot replace the original provider error, cancellation or exit.
+
+
 async def _stream_groq_deltas(
 	messages: list[dict[str, str]],
 	user_id: str,
@@ -364,6 +403,7 @@ async def _stream_groq_deltas(
 	error_type = None
 	permit = await paid_calls.begin(options=kwargs, user_id=user_id, correlation_id=correlation_id,
 		purpose=task_type, event_id=usage_event_id, attempt=attempt)
+	stream = None
 	try:
 		_log_final_ai_context(
 			messages,
@@ -375,6 +415,9 @@ async def _stream_groq_deltas(
 			output_limit=kwargs["max_completion_tokens"],
 		)
 		stream = await providers.groq.chat.completions.create(**kwargs)
+		response = getattr(stream, "response", None)
+		if isinstance(response, httpx.Response) and isinstance(response.stream, httpx.AsyncByteStream):
+			response.stream = _GroqResponseBody(response.stream)
 		if permit is not None:
 			await paid_calls.budget_db(lambda: permit.ledger.mark_sent(permit.key))
 		stream_provider_request_id = provider_request_id(stream)
@@ -431,38 +474,42 @@ async def _stream_groq_deltas(
 		raise
 	finally:
 		try:
-			await paid_calls.finish(permit, usage if status == "success" else None)
+			if stream is not None:
+				await _close_groq_response(stream, sys.exception())
 		finally:
-			latency_ms = (time.perf_counter() - started) * 1000
-			_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
-				attempt=attempt, task_type=task_type, status=status, usage=usage,
-				output_limit=kwargs["max_completion_tokens"], finish_raw=finish_raw,
-				finish_reason=finish_normalized, usage_event_id=usage_event_id,
-				latency_ms=latency_ms, error_type=error_type, usage_state=usage_state)
-			_log_ai_usage(
-				usage,
-				purpose="chat",
-				task_type=task_type,
-				provider=model.provider,
-				model=model.provider_model,
-				prompt_version=prompt_version,
-				reasoning_effort=None,
-				status=status,
-				latency_ms=latency_ms,
-				event_id=usage_event_id,
-				user_id=user_id,
-				conversation_id=conversation_id,
-				correlation_id=correlation_id,
-				defer_persistence=True,
-			)
-			if status == "success" and attempt == "compact" and correlation_id is not None:
-				log_compact_fallback_result(
-					logger,
-					correlation_id=correlation_id,
-					result="success",
+			try:
+				await paid_calls.finish(permit, usage if status == "success" else None)
+			finally:
+				latency_ms = (time.perf_counter() - started) * 1000
+				_record_provider_attempt(run_id=run_id, correlation_id=correlation_id, model=model,
+					attempt=attempt, task_type=task_type, status=status, usage=usage,
+					output_limit=kwargs["max_completion_tokens"], finish_raw=finish_raw,
+					finish_reason=finish_normalized, usage_event_id=usage_event_id,
+					latency_ms=latency_ms, error_type=error_type, usage_state=usage_state)
+				_log_ai_usage(
+					usage,
+					purpose="chat",
+					task_type=task_type,
+					provider=model.provider,
+					model=model.provider_model,
+					prompt_version=prompt_version,
+					reasoning_effort=None,
+					status=status,
 					latency_ms=latency_ms,
-					provider_request_id_value=stream_provider_request_id,
+					event_id=usage_event_id,
+					user_id=user_id,
+					conversation_id=conversation_id,
+					correlation_id=correlation_id,
+					defer_persistence=True,
 				)
+				if status == "success" and attempt == "compact" and correlation_id is not None:
+					log_compact_fallback_result(
+						logger,
+						correlation_id=correlation_id,
+						result="success",
+						latency_ms=latency_ms,
+						provider_request_id_value=stream_provider_request_id,
+					)
 
 
 def _gemini_request_parts(
@@ -629,7 +676,7 @@ async def _stream_ai_deltas(
 		):
 			yield delta
 		return
-	async for delta in _stream_groq_deltas(
+	async with aclosing(_stream_groq_deltas(
 		messages,
 		user_id,
 		conversation_id,
@@ -642,8 +689,9 @@ async def _stream_ai_deltas(
 		attempt=attempt,
 		usage_state=usage_state,
 		run_id=run_id,
-	):
-		yield delta
+	)) as stream:
+		async for delta in stream:
+			yield delta
 
 
 def _chat_providers() -> ChatProviders:

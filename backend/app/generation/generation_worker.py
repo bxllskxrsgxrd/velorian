@@ -4,7 +4,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import TypeVar
 from uuid import uuid4
@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.providers import chat_providers
 from app.documents.consistency import compensate
+from app.documents.io_tasks import drain_task
 from app.documents.storage import get_file_storage
 from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
@@ -608,11 +609,6 @@ def _generation_metric_status(run: _GenerationState) -> AIInteractionStatus:
 	return "error"
 
 
-def _consume_finished_task(task: asyncio.Task) -> None:
-	with suppress(asyncio.CancelledError, Exception):
-		task.result()
-
-
 async def _stream_with_generation_timeouts(
 	stream: AsyncIterator[str],
 	*,
@@ -622,44 +618,70 @@ async def _stream_with_generation_timeouts(
 ) -> AsyncIterator[str]:
 	iterator = stream.__aiter__()
 	first_chunk = True
-	while True:
-		remaining_total = deadline - asyncio.get_running_loop().time()
-		if remaining_total <= 0:
-			raise AppError(504, "AI_GENERATION_TIMEOUT", "Превышено общее время генерации ответа.")
-		phase_timeout = (
-			GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS
-			if first_chunk
-			else GENERATION_IDLE_TIMEOUT_SECONDS
-		)
-		timed_by_total = remaining_total <= phase_timeout
-		next_chunk = asyncio.create_task(anext(iterator))
-		try:
-			done, _pending = await asyncio.wait(
-				{next_chunk},
-				timeout=min(remaining_total, phase_timeout),
-			)
-		except asyncio.CancelledError:
-			usage_state.cancelled_status = (
-				"cancelled" if cancel_status() == GenerationRunStatus.STOPPED else "error"
-			)
-			next_chunk.cancel()
-			next_chunk.add_done_callback(_consume_finished_task)
-			raise
-		if not done:
-			usage_state.cancelled_status = "error"
-			next_chunk.cancel()
-			next_chunk.add_done_callback(_consume_finished_task)
-			if timed_by_total:
+	next_chunk = None
+	stream_error = None
+	try:
+		while True:
+			remaining_total = deadline - asyncio.get_running_loop().time()
+			if remaining_total <= 0:
 				raise AppError(504, "AI_GENERATION_TIMEOUT", "Превышено общее время генерации ответа.")
-			if first_chunk:
-				raise AppError(504, "AI_FIRST_CHUNK_TIMEOUT", "AI-сервис не начал отвечать вовремя.")
-			raise AppError(504, "AI_STREAM_IDLE_TIMEOUT", "AI-сервис слишком долго не продолжал ответ.")
+			phase_timeout = (
+				GENERATION_FIRST_CHUNK_TIMEOUT_SECONDS
+				if first_chunk
+				else GENERATION_IDLE_TIMEOUT_SECONDS
+			)
+			timed_by_total = remaining_total <= phase_timeout
+			next_chunk = asyncio.create_task(anext(iterator))
+			try:
+				done, _pending = await asyncio.wait(
+					{next_chunk},
+					timeout=min(remaining_total, phase_timeout),
+				)
+			except asyncio.CancelledError:
+				usage_state.cancelled_status = (
+					"cancelled" if cancel_status() == GenerationRunStatus.STOPPED else "error"
+				)
+				raise
+			if not done:
+				usage_state.cancelled_status = "error"
+				if timed_by_total:
+					raise AppError(504, "AI_GENERATION_TIMEOUT", "Превышено общее время генерации ответа.")
+				if first_chunk:
+					raise AppError(504, "AI_FIRST_CHUNK_TIMEOUT", "AI-сервис не начал отвечать вовремя.")
+				raise AppError(504, "AI_STREAM_IDLE_TIMEOUT", "AI-сервис слишком долго не продолжал ответ.")
+			try:
+				delta = next_chunk.result()
+			except StopAsyncIteration:
+				return
+			first_chunk = False
+			yield delta
+
+	except BaseException as error:
+		stream_error = error
+		raise
+	finally:
+		async def cleanup():
+			try:
+				if next_chunk is not None:
+					if not next_chunk.done():
+						next_chunk.cancel()
+					with suppress(asyncio.CancelledError, Exception):
+						await next_chunk
+			finally:
+				close = getattr(iterator, "aclose", None)
+				if close is not None:
+					await close()
 		try:
-			delta = next_chunk.result()
-		except StopAsyncIteration:
-			return
-		first_chunk = False
-		yield delta
+			# The generation keeps its task/slot while the cancelled read closes
+			# its SDK response and finalizes conservative usage accounting.
+			await drain_task(asyncio.create_task(cleanup()))
+		except (Exception, asyncio.CancelledError) as error:
+			if not isinstance(error, asyncio.CancelledError):
+				log_technical_event("warning", "GENERATION_STREAM_CLOSE_FAILED", exception_type=type(error).__name__)
+			if stream_error is None or (
+				isinstance(error, asyncio.CancelledError) and isinstance(stream_error, GeneratorExit)
+			):
+				raise
 
 
 async def _execute_chat_generation(
@@ -712,7 +734,7 @@ async def _execute_chat_generation_impl(
 		full_usage_state = ProviderUsageState()
 		error_stage = "provider_stream"
 		try:
-			async for delta in _stream_with_generation_timeouts(
+			async with aclosing(_stream_with_generation_timeouts(
 				_stream_ai_deltas(
 					spec.ai_messages,
 					spec.user_id,
@@ -729,23 +751,24 @@ async def _execute_chat_generation_impl(
 				deadline=generation_deadline,
 				usage_state=full_usage_state,
 				cancel_status=cancel_status,
-			):
-				answer_parts.append(delta)
-				answer_chars += len(delta)
-				if answer_chars > GENERATION_MAX_BUFFER_CHARS:
-					raise AppError(502, "AI_RESPONSE_TOO_LARGE", "AI-сервис вернул слишком большой ответ")
-				now = time.monotonic()
-				if (
-					answer_chars - last_saved_chars >= GENERATION_PARTIAL_SAVE_CHARS
-					or now - last_saved_at >= GENERATION_PARTIAL_SAVE_INTERVAL_SECONDS
-				):
-					saved = await _save_generation_draft(spec, "".join(answer_parts), draft_deadline,
-						sequence=sequence)
-					if saved:
-						last_saved_chars = answer_chars
-					last_saved_at = now
-				publish(_event("delta", content=delta))
-				sequence += 1
+			)) as stream:
+				async for delta in stream:
+					answer_parts.append(delta)
+					answer_chars += len(delta)
+					if answer_chars > GENERATION_MAX_BUFFER_CHARS:
+						raise AppError(502, "AI_RESPONSE_TOO_LARGE", "AI-сервис вернул слишком большой ответ")
+					now = time.monotonic()
+					if (
+						answer_chars - last_saved_chars >= GENERATION_PARTIAL_SAVE_CHARS
+						or now - last_saved_at >= GENERATION_PARTIAL_SAVE_INTERVAL_SECONDS
+					):
+						saved = await _save_generation_draft(spec, "".join(answer_parts), draft_deadline,
+							sequence=sequence)
+						if saved:
+							last_saved_chars = answer_chars
+						last_saved_at = now
+					publish(_event("delta", content=delta))
+					sequence += 1
 		except Exception as error:
 			compact_messages = _compact_ai_messages(spec.ai_messages)
 			if answer_parts or not _should_retry_with_compact_context(error) or compact_messages == spec.ai_messages:
@@ -768,7 +791,7 @@ async def _execute_chat_generation_impl(
 			AI_CONTEXT_RETRIES_TOTAL.labels("started").inc()
 			compact_usage_state = ProviderUsageState()
 			try:
-				async for delta in _stream_with_generation_timeouts(
+				async with aclosing(_stream_with_generation_timeouts(
 					_stream_ai_deltas(
 						compact_messages,
 						spec.user_id,
@@ -785,23 +808,24 @@ async def _execute_chat_generation_impl(
 					deadline=generation_deadline,
 					usage_state=compact_usage_state,
 					cancel_status=cancel_status,
-				):
-					answer_parts.append(delta)
-					answer_chars += len(delta)
-					if answer_chars > GENERATION_MAX_BUFFER_CHARS:
-						raise AppError(502, "AI_RESPONSE_TOO_LARGE", "AI-сервис вернул слишком большой ответ")
-					now = time.monotonic()
-					if (
-						answer_chars - last_saved_chars >= GENERATION_PARTIAL_SAVE_CHARS
-						or now - last_saved_at >= GENERATION_PARTIAL_SAVE_INTERVAL_SECONDS
-					):
-						saved = await _save_generation_draft(spec, "".join(answer_parts), draft_deadline,
-							sequence=sequence)
-						if saved:
-							last_saved_chars = answer_chars
-						last_saved_at = now
-					publish(_event("delta", content=delta))
-					sequence += 1
+				)) as stream:
+					async for delta in stream:
+						answer_parts.append(delta)
+						answer_chars += len(delta)
+						if answer_chars > GENERATION_MAX_BUFFER_CHARS:
+							raise AppError(502, "AI_RESPONSE_TOO_LARGE", "AI-сервис вернул слишком большой ответ")
+						now = time.monotonic()
+						if (
+							answer_chars - last_saved_chars >= GENERATION_PARTIAL_SAVE_CHARS
+							or now - last_saved_at >= GENERATION_PARTIAL_SAVE_INTERVAL_SECONDS
+						):
+							saved = await _save_generation_draft(spec, "".join(answer_parts), draft_deadline,
+								sequence=sequence)
+							if saved:
+								last_saved_chars = answer_chars
+							last_saved_at = now
+						publish(_event("delta", content=delta))
+						sequence += 1
 			except Exception:
 				AI_CONTEXT_RETRIES_TOTAL.labels("error").inc()
 				raise
