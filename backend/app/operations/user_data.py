@@ -4,13 +4,15 @@ from sqlalchemy import delete, select, update, or_
 from app.core.database import SessionLocal
 from app.core.models import User, RoleChangeAudit, KnowledgeItem, Attachment, Conversation
 from app.documents.consistency import deleting_keys, referenced_keys
+from app.core import security_audit as security
+from app.core import diagnostic_context as diagnostics
 
 
 def purge_user(user_id, *, writers_stopped, execute=False):
     if not writers_stopped:
         raise ValueError('All writers must be stopped')
     with SessionLocal() as db:
-        user = db.get(User, user_id)
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
         if user is None:
             raise ValueError('Unknown user')
         if user.role == 'owner':
@@ -23,6 +25,10 @@ def purge_user(user_id, *, writers_stopped, execute=False):
             budget_history_retained=True, backup_erasure_required=True)
         if not execute:
             return plan
+        security.anonymize(db, user_id)
+        db.execute(update(RoleChangeAudit).where(or_(RoleChangeAudit.actor_user_id == user_id,
+            RoleChangeAudit.target_user_id == user_id)).values(diagnostic_correlation_id=None, request_id=None,
+                instance_id=None, correlation_id=None))
         audit = db.scalar(select(RoleChangeAudit.id).where(or_(
             RoleChangeAudit.actor_user_id == user_id, RoleChangeAudit.target_user_id == user_id)).limit(1))
         if audit:
@@ -34,6 +40,8 @@ def purge_user(user_id, *, writers_stopped, execute=False):
             db.flush()
             for column in (RoleChangeAudit.actor_user_id, RoleChangeAudit.target_user_id):
                 db.execute(update(RoleChangeAudit).where(column == user_id).values({column: anonymous}))
+        with diagnostics.diagnostic_scope(diagnostics.DiagnosticContext.for_request()):
+            security.require_event(db, security.make_event('security.account_purged', status='success', actor_type='operator', source='cli'))
         db.execute(delete(User).where(User.id == user_id))
         db.commit()  # A failure never starts any object deletion.
         return plan

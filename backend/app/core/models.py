@@ -67,6 +67,11 @@ class RoleChangeAudit(Base):
 		Index("ix_role_change_audits_target_created", "target_user_id", "created_at"),
 	)
 
+	diagnostic_correlation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	instance_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	diagnostic_schema_version: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+
 	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
 	actor_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
 	target_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
@@ -90,6 +95,24 @@ class RoleChangeAudit(Base):
 	)
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 	correlation_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+
+
+class SecurityAuditEvent(Base):
+    __tablename__ = "security_audit_events"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(80))
+    schema_version: Mapped[int] = mapped_column(SmallInteger)
+    actor_type: Mapped[str] = mapped_column(String(12))
+    actor_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    subject_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    diagnostic_correlation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    instance_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    status: Mapped[str] = mapped_column(String(16))
+    error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    envelope: Mapped[str] = mapped_column(Text)
 
 
 class AIUsageEvent(Base):
@@ -499,3 +522,6 @@ class AIBudgetReservation(Base):
 from app.core.diagnostic_migration import configure_table as _configure_diagnostic_table
 for _diagnostic_model in (GenerationRun, AIUsageEvent, ActivityEvent):
 	_configure_diagnostic_table(_diagnostic_model.__table__)
+
+from app.core.security_migration import configure_security_tables as _configure_security_tables
+_configure_security_tables(RoleChangeAudit.__table__, SecurityAuditEvent.__table__)

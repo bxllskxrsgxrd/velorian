@@ -189,16 +189,17 @@ def test_ambiguous_commit_does_not_retry_and_replay_is_safe(store):
 def test_failed_migration_never_writes_marker(store):
     Base.metadata.create_all(store)
     from app.core.migrations import run_migrations, MIGRATIONS, SCHEMA_MIGRATIONS
+    target = next(i for i, (version, _) in enumerate(MIGRATIONS) if version == '20261224_01_diagnostic_links')
     with store.begin() as c:
         SCHEMA_MIGRATIONS.create(c)
-        for version, _ in MIGRATIONS[:-1]:
+        for version, _ in MIGRATIONS[:target]:
             c.execute(SCHEMA_MIGRATIONS.insert().values(version=version, applied_at=__import__('datetime').datetime.now(__import__('datetime').timezone.utc)))
         c.execute(text('DROP INDEX ix_generation_runs_diagnostic_root'))
         c.execute(text('CREATE UNIQUE INDEX ix_generation_runs_diagnostic_root ON generation_runs (diagnostic_correlation_id)'))
     with pytest.raises(RuntimeError):
         with store.begin() as c: run_migrations(c)
     with store.connect() as c:
-        assert c.scalar(text('SELECT count(*) FROM schema_migrations')) == len(MIGRATIONS) - 1
+        assert c.scalar(text('SELECT count(*) FROM schema_migrations')) == target
 
 def test_concurrent_run_creation_keeps_winning_origin(store, monkeypatch):
     Base.metadata.create_all(store)

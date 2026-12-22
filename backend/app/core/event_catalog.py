@@ -61,7 +61,7 @@ STORAGE_REFERENCE_BUSY UNSUPPORTED_FILE_TYPE USER_NOT_FOUND AI_TIMEOUT AI_ERROR 
 AI_PRICING_UNAVAILABLE AI_BUDGET_UNAVAILABLE AI_PAID_CALLS_DISABLED AI_RECOVERY_HOLD
 AI_APP_BUDGET_EXHAUSTED AI_USER_BUDGET_EXHAUSTED AI_BUDGET_HISTORY_UNKNOWN AI_ATTEMPT_ALREADY_CLAIMED
 AI_BUDGET_CONFIGURATION_INVALID AI_BUDGET_IDENTITY_REQUIRED
-AI_RATE_LIMITED AI_UNAVAILABLE AI_AUTH_ERROR AI_BAD_REQUEST
+AI_RATE_LIMITED AI_UNAVAILABLE AI_AUTH_ERROR AI_BAD_REQUEST SECURITY_AUDIT_UNAVAILABLE
 """.split())
 PROVIDER_ERROR_CODES = frozenset({"rate_limit_exceeded", "tokens", "context_length_exceeded", "invalid_api_key",
     "invalid_request_error", "model_not_found", "insufficient_quota", "permission_denied", "server_error"})
@@ -208,5 +208,13 @@ _register("admin.role_changed", "security", "INFO", statuses=frozenset({"success
           fields={"old_role": choices("user", "admin", "owner", required=True),
                   "new_role": choices("user", "admin", "owner", required=True)},
           guarantee="critical_audit", destination="transactional_role_change_audit")
+
+# Durable security facts have a separate destination; legacy Activity specs are unchanged.
+SECURITY_TYPES = frozenset({"security.authentication", "security.account_created", "security.session_ended",
+    "security.access_denied", "security.csrf_rejected", "security.owner_assigned", "security.account_purged"})
+for _name in sorted(SECURITY_TYPES):
+    _register(_name, "security", "INFO WARNING", statuses=frozenset({"success", "denied"}),
+        actor="anonymous", fields={"source": choices("http", "cli")}, errors=APP_ERROR_CODES,
+        guarantee="critical_audit", destination="security_audit_store")
 
 EVENT_REGISTRY: Mapping[str, EventSpec] = MappingProxyType(_specs)

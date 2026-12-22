@@ -12,6 +12,7 @@ from app.core.errors import AppError
 from app.core.models import RoleChangeAudit, User
 from app.core.observability import record_activity_event
 from app.auth.roles import UserRole, parse_user_role
+from app.core.security_audit import role_links
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/admin/users", tags=["admin"])
@@ -88,6 +89,7 @@ def update_admin_user_role(
 	try:
 		target.role = new_role
 		audit = RoleChangeAudit(
+			**role_links(actor.id, target.id, old_role.value, new_role.value),
 			actor_user_id=actor.id,
 			target_user_id=target.id,
 			old_role=old_role,

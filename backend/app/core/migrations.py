@@ -322,6 +322,7 @@ from app.core.budget_migration import create_ai_budgets
 
 
 from app.core.diagnostic_migration import migrate_diagnostics
+from app.core.security_migration import migrate_security
 
 
 MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
@@ -349,6 +350,7 @@ MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20261217_03_projects_memory_scopes", _add_projects_and_memory_scopes),
 	("20261221_01_ai_budgets", create_ai_budgets),
 	("20261224_01_diagnostic_links", migrate_diagnostics),
+	("20261224_02_security_audit", migrate_security),
 )
 
 

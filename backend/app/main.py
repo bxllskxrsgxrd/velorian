@@ -205,6 +205,8 @@ async def _observability_http(request: Request, call_next):
 			verify_csrf(request)
 		except AppError as error:
 			status_code = error.status_code
+			from app.core.security_audit import denial
+			await denial("security.csrf_rejected", error_code=error.code)
 			return JSONResponse(
 				status_code=error.status_code,
 				content=_error_payload(error.code, error.message, _request_id(request)),
@@ -242,6 +244,10 @@ async def _observability_http(request: Request, call_next):
 
 @app.exception_handler(AppError)
 async def app_error_handler(request: Request, error: AppError):
+	if error.status_code in {401, 403}:
+		from app.core.security_audit import denial
+		kind = "security.authentication" if error.code == "INVALID_CREDENTIALS" else "security.access_denied"
+		await denial(kind, actor_user_id=getattr(request.state, "security_actor_user_id", None), error_code=error.code)
 	logger.warning(
 		"Application error: code=%s status=%s request_id=%s",
 		error.code,

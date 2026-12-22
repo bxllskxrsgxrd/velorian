@@ -22,6 +22,7 @@ from app.core.models import User
 from app.core.observability import record_activity_event
 from app.core.rate_limit import rate_limiter
 from app.auth.roles import UserRole, parse_user_role
+from app.core import security_audit as security
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/auth", tags=["auth"])
@@ -87,7 +88,11 @@ def register(payload: RegisterPayload, request: Request, response: Response, db:
 	try:
 		db.flush()
 		ensure_default_approaches(db, user.id)
+		security.require_event(db, security.make_event("security.account_created", status="success", subject_user_id=user.id))
 		db.commit()
+	except security.SecurityAuditError:
+		db.rollback()
+		raise
 	except IntegrityError as error:
 		db.rollback()
 		if db.scalar(select(User.id).where(User.login == login)):
@@ -117,9 +122,15 @@ def login(payload: LoginPayload, request: Request, response: Response, db: Sessi
 		raise AppError(401, "INVALID_CREDENTIALS", "Неверный email, логин или пароль")
 	user_id = user.id
 	user_payload = _auth_user_payload(user)
+	db.rollback()
+	try:
+		security.require_event(db, security.make_event("security.authentication", status="success", actor_type="user", actor_user_id=user_id, subject_user_id=user_id))
+		db.commit()
+	except Exception:
+		db.rollback()
+		raise security.SecurityAuditError() from None
 	_set_session_cookie(response, user_id)
 	csrf = issue_csrf_token(request, response, rotate=True)
-	db.rollback()
 	record_activity_event(
 		user_id=user_id,
 		event_type="auth.login",
@@ -139,9 +150,18 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
 			user_id = get_current_user(session_token=session_token, db=db).id
 		except AppError:
 			pass
-		db.rollback()
+		except Exception:
+			security.failed("storage")
+		try:
+			db.rollback()
+		except Exception:
+			security.failed("storage")
 	response.delete_cookie(COOKIE_NAME, path="/")
 	response.delete_cookie(CSRF_COOKIE_NAME, path="/")
+	try:
+		security.best_effort_outcome(security.make_event("security.session_ended", status="success", actor_type="user" if user_id else "anonymous", actor_user_id=user_id))
+	except Exception:
+		security.failed("invalid")
 	if user_id is not None:
 		record_activity_event(
 			user_id=user_id,

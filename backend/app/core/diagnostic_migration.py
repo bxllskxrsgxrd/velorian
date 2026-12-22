@@ -29,13 +29,13 @@ def checks(table, name):
     return []
 
 
-def configure_table(table):
-    for name in FIELDS[table.name]:
+def configure_table(table, *, fields=FIELDS, indexes=INDEXES):
+    for name in fields[table.name]:
         for constraint, expression, dialect in checks(table.name, name):
             check = CheckConstraint(expression, name=constraint)
             if dialect: check.ddl_if(dialect=dialect)
             table.append_constraint(check)
-    for name, columns in INDEXES[table.name]:
+    for name, columns in indexes[table.name]:
         Index(name, *(table.c[column] for column in columns))
 
 
@@ -43,13 +43,13 @@ def _normalize(value):
     return re.sub(r'[\s"()]+', '', value).lower().replace('::text', '')
 
 
-def migrate_diagnostics(connection):
+def migrate_diagnostics(connection, *, fields=FIELDS, indexes=INDEXES):
     from app.core.database import Base
     dialect = connection.dialect.name
     if dialect not in ('sqlite', 'postgresql'): raise RuntimeError('Unsupported diagnostic schema dialect')
-    for table, fields in FIELDS.items():
+    for table, table_fields in fields.items():
         columns = {c['name']: c for c in inspect(connection).get_columns(table)}
-        for name, kind in fields.items():
+        for name, kind in table_fields.items():
             expected = Base.metadata.tables[table].c[name]
             if name in columns:
                 existing = columns[name]
@@ -67,10 +67,10 @@ def migrate_diagnostics(connection):
                 if vendor is None or vendor == dialect:
                     if constraint not in found or _normalize(found[constraint]) != _normalize(expression):
                         raise RuntimeError('Incompatible diagnostic constraint: ' + constraint)
-        indexes = {i['name']: i for i in inspect(connection).get_indexes(table)}
-        for name, columns in INDEXES[table]:
-            if name in indexes:
-                existing = indexes[name]
+        existing_indexes = {i['name']: i for i in inspect(connection).get_indexes(table)}
+        for name, columns in indexes[table]:
+            if name in existing_indexes:
+                existing = existing_indexes[name]
                 if existing['column_names'] != columns or existing['unique'] or any(existing.get('dialect_options', {}).values()):
                     raise RuntimeError('Incompatible diagnostic index: ' + name)
             else:

@@ -5,7 +5,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 import jwt
-from fastapi import Cookie, Depends
+from fastapi import Request, Cookie, Depends
 from jwt import InvalidTokenError
 from sqlalchemy.orm import Session
 
@@ -55,6 +55,7 @@ def create_session_token(user_id: str) -> str:
 
 
 def get_current_user(
+	request: Request = None,
 	session_token: str | None = Cookie(default=None, alias=COOKIE_NAME),
 	db: Session = Depends(get_db),
 ) -> User:
@@ -72,6 +73,8 @@ def get_current_user(
 	user = db.get(User, user_id)
 	if user is None:
 		raise AppError(401, "INVALID_SESSION", "Сессия недействительна")
+	if request is not None:
+		request.state.security_actor_user_id = user.id
 	return user
 
 

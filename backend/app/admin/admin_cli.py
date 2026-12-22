@@ -16,6 +16,8 @@ from app.knowledge.knowledge import ensure_default_approaches
 
 from app.core.database import engine, init_database
 from app.auth.roles import UserRole
+from app.core import security_audit as security
+from app.core import diagnostic_context as diagnostics
 
 
 class BootstrapOwnerError(RuntimeError):
@@ -28,7 +30,7 @@ def bootstrap_owner(user_id: str, database_engine: Engine | None = None) -> None
 		raise BootstrapOwnerError("Укажите непустой ID пользователя")
 	database_engine = database_engine or engine
 	try:
-		with database_engine.begin() as connection:
+		with diagnostics.diagnostic_scope(diagnostics.DiagnosticContext.for_request()), database_engine.begin() as connection:
 			user_exists = connection.scalar(
 				text("SELECT 1 FROM users WHERE id = :user_id"),
 				{"user_id": user_id},
@@ -47,6 +49,9 @@ def bootstrap_owner(user_id: str, database_engine: Engine | None = None) -> None
 				raise BootstrapOwnerError(
 					"Владелец уже назначен; повторная инициализация запрещена"
 				)
+			with Session(bind=connection, join_transaction_mode="rollback_only") as db:
+				security.require_event(db, security.make_event("security.owner_assigned", status="success", actor_type="operator", subject_user_id=user_id, source="cli"))
+				db.commit()
 	except IntegrityError as error:
 		raise BootstrapOwnerError(
 			"Владелец уже назначен или был назначен конкурентной командой"
@@ -83,13 +88,14 @@ def main(argv: list[str] | None = None) -> int:
 				raise ValueError("Введите корректный email")
 			settings.validate_production()
 			init_database()
-			with Session(engine) as db:
+			with diagnostics.diagnostic_scope(diagnostics.DiagnosticContext.for_request()), Session(engine) as db:
 				user = User(login=normalize_login(payload.login), email=email,
 					password_hash=hash_password(payload.password), role=UserRole.USER)
 				db.add(user)
 				db.flush()
 				ensure_default_approaches(db, user.id)
 				user_id = user.id
+				security.require_event(db, security.make_event("security.account_created", status="success", actor_type="operator", subject_user_id=user_id, source="cli"))
 				db.commit()
 		except getpass.GetPassWarning:
 			print("Ошибка: требуется терминал со скрытым вводом пароля", file=sys.stderr)
@@ -100,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
 		except IntegrityError:
 			print("Ошибка: логин или email уже существует", file=sys.stderr)
 			return 1
-		except (ValueError, RuntimeError, EOFError) as error:
+		except (ValueError, RuntimeError, EOFError, security.SecurityAuditError) as error:
 			print(f"Ошибка: {error}", file=sys.stderr)
 			return 1
 		print(f"Создан пользователь {user_id}, роль user")
@@ -109,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
 		try:
 			init_database()
 			bootstrap_owner(arguments.user_id)
-		except BootstrapOwnerError as error:
+		except (BootstrapOwnerError, security.SecurityAuditError) as error:
 			print(f"Ошибка: {error}", file=sys.stderr)
 			return 1
 		print(f"Пользователь {arguments.user_id} назначен владельцем")

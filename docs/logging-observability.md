@@ -703,3 +703,140 @@ velorian-log21. Рабочая БД, dotenv, backend/data, реальный AI �
 конкурентные create/replay, collision, ambiguous commit, v1 roundtrip и optional-context accounting failure.
 Полные backend/S3/frontend/browser/Docker-наборы не заявляются: это профильная приёмка LOG.2.1.
 Сохраняются ограничения best-effort Activity, nullable recorded_at и неизвестного исторического root.
+
+## LOG.2.2 — Security Audit
+
+Исходная ревизия `d59a42886e29963398e8ba7d2d873f2f7a6d722c`. Согласованная добавочная миграция
+`20261224_02_security_audit` использует существующий MIGRATIONS. User Activity, финансовые writers,
+GenerationRun, Memory и Projects сохраняют прежнюю семантику. API просмотра, UI и retention не добавлены.
+
+### Схема и контракт
+
+`security_audit_events` хранит один канонический envelope v1 и SQL-проекции:
+
+| Поля | Тип / ограничение |
+| --- | --- |
+| id | VARCHAR(36), PK; исходный event_id, без серверного default для replay |
+| event_type, schema_version | VARCHAR(80), SMALLINT; семь типов ниже, версия 1 |
+| actor_type | VARCHAR(12); user/agent/system/operator/anonymous |
+| actor_user_id, subject_user_id | nullable VARCHAR(36); подтверждённые идентификаторы, без FK/каскадов |
+| diagnostic_correlation_id, request_id, instance_id | nullable VARCHAR(36); серверный диагностический контекст |
+| status, error_code | VARCHAR(16) success/denied; nullable VARCHAR(80) из allowlist |
+| created_at, recorded_at | timezone DateTime; recorded_at nullable и пока NULL |
+| envelope | TEXT NOT NULL, не более 8192 UTF-8 байт |
+
+UUID проходят контракт v1; CHECK длины действует также в SQLite. Байтовый предел реализован через
+SQLite length(CAST(envelope AS BLOB)) / PostgreSQL octet_length. created_at в envelope всегда UTC;
+SQLite-проекция DateTime не хранит timezone. recorded_at не выдаёт INSERT/ack за точное время durable commit.
+Метаданные содержат только source=http/cli. Произвольные entity links не принимаются этим writer.
+Нет email, IP, паролей, JWT/cookies, CSRF, headers, пользовательского текста или исходных исключений.
+
+Индексы: (created_at,id), (event_type,created_at,id), (actor_user_id,created_at,id),
+(subject_user_id,created_at,id), (diagnostic_correlation_id,created_at,id). Root/request не уникальны.
+RoleChangeAudit получает только nullable diagnostic_correlation_id/request_id/instance_id VARCHAR(36),
+diagnostic_schema_version SMALLINT (NULL/1), CHECK и индекс (diagnostic_correlation_id,created_at,id).
+Старый correlation_id не превращается в новый root; исторические поля не backfill-ятся.
+
+### Реализованные факты и границы фиксации
+
+Все семь типов зарегистрированы как security / critical_audit, destination=security_audit_store:
+это непосредственный SQL-путь, а не очередь, допускающая потерю. Обязательность результата различается:
+
+| Событие | Достоверный факт и транзакция |
+| --- | --- |
+| security.authentication | Неверные credentials: denied, actor/subject неизвестны, отдельная транзакция. Успех: проверенные credentials + подтверждённый аудит до выдачи auth cookies; при ошибке 503 без новых cookies |
+| security.account_created | HTTP registration / CLI create-user и аудит в одной транзакции; subject=new user, actor anonymous/operator соответственно |
+| security.session_ended | Backend обработал logout и сформировал очистку cookies; попытка отдельной записи, её отказ не препятствует logout |
+| security.access_denied | Фактический AppError 401/403, включая role/admin checks; actor только после успешной JWT+User проверки, иначе anonymous |
+| security.csrf_rejected | Отказ существующей CSRF-проверки middleware; токен/недоверенная идентичность не сохраняются |
+| security.owner_assigned | CLI bootstrap-owner: UPDATE и обязательный аудит на одном соединении/в одной внешней транзакции |
+| security.account_purged | Операторская offline-процедура: обезличивание, удаление аккаунта и новый аудит в одной транзакции; без UUID удалённого аккаунта |
+
+`admin.role_changed` остаётся только в каноническом RoleChangeAudit: изменение роли и запись атомарны,
+новый id совпадает с v1 event_id, диагностические поля валидируются до commit. В security_audit_events
+второй записи смены роли нет. Прежняя Activity-проекция после commit не становится каноническим аудитом.
+Отказ обязательной записи отменяет мутацию; отказ/переполнение некритичных SQL/JSONL sinks её не отменяет.
+CLI actor=operator означает запуск существующей операторской процедуры, без вымышленной OS-идентичности.
+
+Logout не означает отзыв всех JWT или получение ответа браузером. Успешная authentication не доказывает
+получение cookies клиентом. mTLS/firewall отказы происходят до backend и здесь не регистрируются.
+Невалидный payload, generic 404, rate-limit 429 и инфраструктурные ошибки не переименовываются в
+подтверждённый отказ проверки credentials/прав; внешние журналы остаются отдельным источником.
+
+### Отказы, ресурсы, повторная доставка
+
+Denial-аудит использует независимую короткую транзакцию, вне rollback бизнес-запроса. Одновременно
+допускаются не более двух аудиторских операций на процесс (общий semaphore с logout), без очереди и retry.
+Async denial захватывает слот до создания owned task/thread; отмена запроса дожидается завершения SQL,
+включая повторную отмену, и лишь затем освобождает слот. Logout выполняет запись синхронно в своём worker.
+PostgreSQL SET LOCAL statement_timeout=1000ms / lock_timeout=500ms; SQLite busy_timeout=1000ms с
+восстановлением исходного значения на том же физическом соединении до возврата в pool.
+Ожидание соединения/соединение с PostgreSQL дополнительно ограничены существующими production settings
+database_pool_timeout_seconds/database_connect_timeout_seconds; это не абсолютный deadline всего HTTP-запроса.
+При насыщении или недоступности БД исходный отказ сохраняется, logout очищает cookies, запись может
+отсутствовать. Счётчик velorian_security_audit_failures_total использует только фиксированные reason labels;
+безопасный RUNTIME_LOG не содержит payload/SQL/исходного exception или прежнего диагностического контекста.
+
+Replay передаёт исходный validated envelope/event_id, не вызывает make_event. PK и INSERT ON CONFLICT
+DO NOTHING сохраняют первую строку при конкуренции/конфликте; конфликтующее содержимое не логируется.
+Обязательный путь требует совпадения с исходным envelope, иначе операция прекращается. Неоднозначный
+commit не вызывает автоматический retry/new ID; сверка/явная повторная доставка используют прежний ID.
+Это не обещание exactly-once delivery при crash. UUID actor/subject проверяются с упорядоченными User
+row locks; новые записи с отсутствующими/обезличенными пользователями отклоняются.
+ORM update/delete и Session bulk SQL UPDATE/DELETE таблицы запрещены вне специального purge-преобразования.
+Raw SQL привилегированного DBA/engine не защищён этими application guards: хранилище не tamper-proof.
+
+### Purge и исторические данные
+
+Существующее требование остановить **все** writers сохраняется. Затронутые Security Audit rows блокируются;
+event_id/type/time/status/error и другие участники сохраняются. actor/subject удаляемого аккаунта обнуляются
+и в SQL, и в JSON. Root/request/instance и остальные диагностические entity links затронутого envelope
+очищаются. Преобразование по известным полям проходит parse/serialize v1; глобальной замены строк нет.
+RoleChangeAudit сохраняет существующий анонимный placeholder вместо обязательных FK и прежние факты роли;
+его новые root/request/instance и legacy correlation_id очищаются. Версия диагностической схемы сохраняется.
+Новое account_purged получает независимый операторский контекст без UUID удаляемого пользователя.
+
+Повторная доставка старого event_id не перезаписывает обезличенную запись. Доставка с новым ID и старым
+actor/subject отклоняется. Другие участники и финансовая история AIUsageEvent/ledger/reservations сохраняются
+по прежним правилам; их идентификаторы не объявляются удалёнными этим этапом. Исторические backup bundles,
+внешние журналы и ранее экспортированные данные не очищаются; необходима отдельная операторская политика.
+
+### Применение и ограничения отката
+
+ORM create_all и MIGRATIONS используют общие CHECK/индексы. Совместимая частичная DDL (добавленные nullable
+RoleChangeAudit поля, созданная таблица, часть индексов) безопасно проверяется и завершается при повторе.
+Несовместимые колонки/типы/default/PK/CHECK/индексы останавливают миграцию без marker. Отсутствие обязательных
+колонок/CHECK в вручную повреждённой новой таблице не исправляется догадками. Исторические строки сохранены,
+массового backfill нет. ALTER/индексы требуют maintenance window, DDL/write locks и дополнительный диск/WAL.
+Новая таблица растёт до 8 KiB/envelope плюс индексы; автоматического retention в LOG.2.2 нет.
+
+Порядок production: остановить ingress и все writers, backup+verify по recovery runbook, проверить свободное
+место, применить штатный init_database одним процессом, проверить миграционный marker и только затем
+запускать согласованную версию. Не смешивать старые и новые writers. Автоматический destructive down не
+предусмотрен; nullable поля/таблицу при rollback приложения сохранять. Старая версия не обеспечивает новый
+обязательный аудит, поэтому возврат к ней требует закрытого ingress и отдельного решения оператора.
+Совместимость recovery bundle определяется точным списком миграций по прежнему runbook.
+
+### Проверки LOG.2.2
+
+Все данные синтетические: временный SQLite приложения и disposable PostgreSQL schemas в отдельном
+Compose-проекте velorian-log22. Рабочие .env/БД/backend/data, S3 и реальные AI-провайдеры не использовались.
+
+- Финальная расширенная профильная матрица: **499 passed / 22.56s**; auth/admin, migrations/contracts,
+  writers/overflow, контекст, GenerationRun/Stop/reconnect, Memory, Projects, accounting/ledger/recovery.
+- После локального исправления необязательного lookup/rollback в logout: **57 passed / 4.71s**;
+  security/storage, admin/closed-alpha и backend contracts. Новый тест предварительно падал;
+  cookies теперь очищаются и при отказе этого lookup/rollback, без раскрытия ошибки БД.
+- Адресный dual-dialect запуск: **22 passed / 4.95s**; 20 сценариев действительно используют PostgreSQL,
+  два прежних endpoint/origin-теста — изолированный SQLite. Пересекающиеся наборы не суммируются.
+
+Проверены исторические RoleChangeAudit и частичная DDL, повтор миграции, отказ без marker, UTF-8 CHECK,
+конкурентный replay и payload collision, потеря commit acknowledgement, короткий lock timeout/следующая
+транзакция, независимость denial от rollback, атомарность registration/CLI/bootstrap/role/purge и запрет
+login без аудита. 1000 конкурентных denial-вызовов не создают более двух owned аудиторских задач;
+повторная отмена не освобождает слот раньше SQL. Проверены privacy/context isolation, насыщение
+некритичных sinks, обезличивание SQL/envelope без потери другого участника и фактов роли, stale replay
+и сохранение usage cost/ledger/reservations. Старый migration-marker тест привязан к своей версии
+LOG.2.1 вместо предположения «последняя миграция», его проверка отказа сохранена.
+Полный backend/frontend/browser/load прогон не заявляется. LOG.2.3 не начат.
+Применены skill-router, Software Architecture, TDD и Verification Before Completion.
