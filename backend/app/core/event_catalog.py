@@ -1,0 +1,212 @@
+"""The reviewed event vocabulary. No discovery from payloads, exception text or user input."""
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal, Mapping
+
+Category = Literal["user", "agent", "security", "system"]
+Guarantee = Literal["critical_audit", "operational", "best_effort"]
+Actor = Literal["user", "agent", "system", "operator", "anonymous"]
+
+
+@dataclass(frozen=True)
+class FieldRule:
+    kind: str
+    values: frozenset[str] = frozenset()
+    required: bool = False
+    maximum: int = 1_000_000_000_000
+
+
+def choices(*values: str, required: bool = False) -> FieldRule:
+    return FieldRule("enum", frozenset(values), required=required)
+
+
+COUNT = FieldRule("integer")
+DURATION = FieldRule("number", maximum=31_536_000_000)
+PROVIDER = choices("groq", "gemini")
+TASK = choices("chat", "title", "summary", "memory", "knowledge", "file_generation")
+PURPOSE = choices("chat", "title", "summary", "branch_summary", "memory", "memory_extraction", "knowledge", "file_generation")
+ATTEMPT = choices("full", "compact", "initial", "retry")
+STAGE = choices("start", "provider_stream", "response_processing", "finalization", "post_completion",
+                "persistence_exhausted", "draft", "shutdown", "cancellation", "timeout", "state_recovery")
+EXCEPTION_NAMES = frozenset({
+    "Exception", "RuntimeError", "ValueError", "TypeError", "KeyError", "AttributeError", "AssertionError",
+    "OSError", "IOError", "PermissionError", "FileNotFoundError", "TimeoutError", "CancelledError",
+    "OperationalError", "IntegrityError", "DBAPIError", "DataError", "StatementError", "ProgrammingError",
+    "InterfaceError", "DisconnectionError", "PendingRollbackError", "InvalidRequestError", "StaleDataError",
+    "SQLAlchemyError", "AppError", "AIPolicyError", "APIConnectionError", "APITimeoutError", "APIStatusError", "RateLimitError",
+    "BadRequestError", "AuthenticationError", "PermissionDeniedError", "NotFoundError", "InternalServerError",
+    "UnprocessableEntityError", "APIError", "ClientError", "ServerError", "ReadTimeout", "ConnectTimeout",
+    "ConnectError", "RemoteProtocolError", "ValidationError", "JSONDecodeError", "BudgetDenied",
+    "InvalidGenerationRunTransition", "AmbiguousPreferenceError",
+})
+EXCEPTION = FieldRule("enum", EXCEPTION_NAMES)
+APP_ERROR_CODES = frozenset("""
+AI_EMPTY_RESPONSE AI_FIRST_CHUNK_TIMEOUT AI_GENERATION_LIMIT AI_GENERATION_TIMEOUT AI_MODEL_INVALID
+AI_MODEL_UNAVAILABLE AI_RESPONSE_TOO_LARGE AI_SERVICE_ERROR AI_STREAM_IDLE_TIMEOUT AI_USER_GENERATION_LIMIT
+ATTACHMENTS_TOTAL_SIZE_LIMIT_EXCEEDED ATTACHMENT_COUNT_LIMIT_EXCEEDED ATTACHMENT_MISSING ATTACHMENT_NOT_FOUND
+AUTH_REQUIRED BRANCH_SUMMARY_UNAVAILABLE CONTEXT_TOO_LARGE CONVERSATION_DELETED CONVERSATION_NOT_DELETED
+CONVERSATION_NOT_EMPTY CONVERSATION_NOT_FOUND CSRF_INVALID DOCX_COMPLEXITY_LIMIT_EXCEEDED EMAIL_EXISTS
+EMPTY_ASSISTANT_RESPONSE EMPTY_KNOWLEDGE_FILE EMPTY_MESSAGE EMPTY_TITLE EXTRACTED_TEXT_LIMIT_EXCEEDED
+FILE_PROCESSING_BUSY FILE_PROCESSING_FAILED FILE_PROCESSING_TIMEOUT FILE_SIZE_LIMIT_EXCEEDED
+FILE_STORAGE_UNAVAILABLE GENERATION_ALREADY_ACTIVE GENERATION_BRANCH_INACTIVE GENERATION_IDEMPOTENCY_CONFLICT
+GENERATION_NOT_FOUND GENERATION_STATE_INVALID GENERATION_TARGET_MISSING IMAGE_FRAMES_UNSUPPORTED
+IMAGE_TOO_LARGE INSUFFICIENT_ROLE INVALID_APPROACH_EXAMPLES INVALID_APPROACH_NAME INVALID_CREDENTIALS
+INVALID_CURSOR INVALID_EMAIL INVALID_MESSAGE_ACTION INVALID_PROJECT_FILTER INVALID_SESSION
+KNOWLEDGE_APPROACH_EXISTS KNOWLEDGE_APPROACH_NOT_FOUND KNOWLEDGE_CURRENT_FILE_MISSING KNOWLEDGE_FILE_DELETE_FAILED
+KNOWLEDGE_FILE_DETACH_FAILED KNOWLEDGE_NOT_DELETED KNOWLEDGE_NOT_FOUND KNOWLEDGE_SOURCE_EXISTS
+KNOWLEDGE_SOURCE_INVALID LOGIN_EXISTS MESSAGE_NOT_FOUND MESSAGE_NOT_READY MESSAGE_TOO_LARGE OCR_TIMEOUT
+OWNER_ROLE_IMMUTABLE PDF_PAGE_LIMIT_EXCEEDED PROJECT_ARCHIVED PROJECT_BUSY PROJECT_NOT_EMPTY PROJECT_NOT_FOUND
+RATE_LIMITED RATING_TOO_LOW REGISTRATION_DISABLED SELF_ROLE_CHANGE_FORBIDDEN STORAGE_OBJECT_TOO_LARGE
+STORAGE_REFERENCE_BUSY UNSUPPORTED_FILE_TYPE USER_NOT_FOUND AI_TIMEOUT AI_ERROR AI_BUDGET_EXCEEDED
+AI_PRICING_UNAVAILABLE AI_BUDGET_UNAVAILABLE AI_PAID_CALLS_DISABLED AI_RECOVERY_HOLD
+AI_APP_BUDGET_EXHAUSTED AI_USER_BUDGET_EXHAUSTED AI_BUDGET_HISTORY_UNKNOWN AI_ATTEMPT_ALREADY_CLAIMED
+AI_BUDGET_CONFIGURATION_INVALID AI_BUDGET_IDENTITY_REQUIRED
+AI_RATE_LIMITED AI_UNAVAILABLE AI_AUTH_ERROR AI_BAD_REQUEST
+""".split())
+PROVIDER_ERROR_CODES = frozenset({"rate_limit_exceeded", "tokens", "context_length_exceeded", "invalid_api_key",
+    "invalid_request_error", "model_not_found", "insufficient_quota", "permission_denied", "server_error"})
+
+
+@dataclass(frozen=True)
+class EventSpec:
+    event_type: str
+    category: Category
+    levels: frozenset[str]
+    statuses: frozenset[str]
+    metadata: Mapping[str, FieldRule]
+    guarantee: Guarantee
+    destination: str
+    error_codes: frozenset[str] = frozenset()
+    actor_type: Actor = "system"
+    schema_version: Literal[1] = 1
+
+
+_specs: dict[str, EventSpec] = {}
+
+
+def _register(name: str, category: Category, levels: str, *, fields: Mapping[str, FieldRule] | None = None,
+              statuses: frozenset[str] = frozenset(), errors: frozenset[str] = frozenset(),
+              guarantee: Guarantee = "best_effort", destination: str = "technical_jsonl",
+              actor: Actor = "system") -> None:
+    if name in _specs:
+        raise ValueError("duplicate event registration")
+    _specs[name] = EventSpec(name, category, frozenset(levels.split()), statuses,
+        MappingProxyType(dict(fields or {})), guarantee, destination, errors, actor)
+
+
+HTTP_STATUSES = frozenset(str(n) for n in range(100, 600))
+AI_STATUSES = frozenset({"success", "error", "cancelled"})
+RUN_STATUSES = frozenset({"queued", "running", "completed", "stopped", "interrupted", "failed", "error"})
+RUNTIME_LOGGERS = frozenset({"velorian.observability", "velorian", "uvicorn", "uvicorn.error", "uvicorn.access",
+    "sqlalchemy.engine", "sqlalchemy.engine.Engine", "httpx", "httpcore", "groq", "runtime"})
+AI_FIELDS = {"provider": PROVIDER, "model": FieldRule("model"), "purpose": PURPOSE}
+TOKENS = {name: COUNT for name in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens")}
+FAULT = {"error_stage": STAGE, "exception_type": EXCEPTION, "db_driver_code": FieldRule("db_code")}
+PROGRESS = {"partial_chars": COUNT, "save_attempt": COUNT, "latency_ms": DURATION}
+
+_register("RUNTIME_LOG", "system", "DEBUG INFO WARNING ERROR CRITICAL",
+          fields={"logger": FieldRule("enum", RUNTIME_LOGGERS), "exception_type": EXCEPTION})
+
+for _name in ("APPLICATION_READY", "APPLICATION_SHUTDOWN"):
+    _register(_name, "system", "INFO")
+_register("HTTP_REQUEST", "system", "INFO ERROR", statuses=HTTP_STATUSES,
+          fields={"endpoint": FieldRule("endpoint"), "latency_ms": DURATION})
+_register("APPLICATION_ERROR", "system", "WARNING ERROR", statuses=HTTP_STATUSES,
+          fields={"endpoint": FieldRule("endpoint")}, errors=APP_ERROR_CODES)
+_register("UNHANDLED_REQUEST_ERROR", "system", "ERROR", statuses=frozenset({"error"}),
+          fields={"endpoint": FieldRule("endpoint")}, errors=EXCEPTION_NAMES)
+_register("AI_USAGE", "agent", "INFO WARNING", statuses=AI_STATUSES, guarantee="operational",
+          destination="ai_usage_source_of_truth_and_technical_projection", actor="agent",
+          fields={**AI_FIELDS, **TOKENS, "task_type": TASK, "prompt_version": FieldRule("prompt_version"), "latency_ms": DURATION})
+_register("AI_USAGE_PERSIST_FAILED", "system", "ERROR", statuses=frozenset({"error"}),
+          fields=AI_FIELDS, errors=EXCEPTION_NAMES)
+_register("ACTIVITY_EVENT_PERSIST_FAILED", "system", "ERROR", statuses=frozenset({"error"}), errors=EXCEPTION_NAMES)
+_register("GROQ_API_ERROR", "agent", "ERROR", statuses=HTTP_STATUSES | {"error"}, actor="agent",
+          fields={**AI_FIELDS, "latency_ms": DURATION, "task_type": TASK, "attempt": ATTEMPT,
+                  "error_stage": STAGE, "exception_type": EXCEPTION}, errors=PROVIDER_ERROR_CODES | EXCEPTION_NAMES)
+_register("AI_FINAL_CONTEXT", "agent", "INFO", statuses=frozenset({"prepared"}), actor="agent",
+          fields={**AI_FIELDS, "task_type": TASK, "attempt": ATTEMPT, "output_limit": COUNT, "message_count": COUNT,
+                  **{name: COUNT for name in ("system_tokens", "summary_tokens", "memory_tokens", "history_tokens", "user_tokens", "input_tokens")}})
+_register("AI_PROVIDER_ATTEMPT_FINISHED", "agent", "INFO WARNING", statuses=AI_STATUSES, actor="agent",
+          fields={**AI_FIELDS, **TOKENS, "task_type": TASK, "attempt": ATTEMPT, "output_limit": COUNT,
+                  "latency_ms": DURATION, "exception_type": EXCEPTION,
+                  "finish_reason": choices("stop", "output_limit", "safety", "tool_call", "other", "unknown"),
+                  "finish_reason_raw": choices("stop", "length", "content_filter", "tool_calls", "function_call",
+                      "STOP", "MAX_TOKENS", "CONTINUATION", "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+                      "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "MALFORMED_FUNCTION_CALL",
+                      "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "OTHER", "LANGUAGE", "NO_IMAGE", "IMAGE_OTHER",
+                      "MALFORMED_RESPONSE", "FINISH_REASON_UNSPECIFIED"),
+                  "prompt_block_reason": choices("safety", "other"),
+                  "prompt_block_reason_raw": choices("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "MODEL_ARMOR", "JAILBREAK", "OTHER")})
+_register("AI_BUDGET_RESERVATION_EXCEEDED", "system", "WARNING")  # The ledger remains operational, never telemetry.
+_register("BRANCH_SUMMARY_METRICS", "agent", "INFO WARNING", statuses=AI_STATUSES, actor="agent",
+          fields={**AI_FIELDS, **TOKENS, "phase": choices("generation", "persistence"),
+                  "result": choices("accepted", "persisted", "error", "provider_error", "cancelled", "input_too_large", "persistence_error",
+                      "discarded_length", "discarded_empty", "discarded_protected_facts", "protected_facts_overflow", "protected_facts_invalid")})
+
+for _name, _levels in {"GENERATION_STARTED": "INFO", "GENERATION_COMPLETED": "INFO", "GENERATION_STOPPED": "INFO",
+        "GENERATION_INTERRUPTED": "WARNING", "GENERATION_ORPHAN_RECOVERED": "WARNING"}.items():
+    _register(_name, "agent", _levels, statuses=RUN_STATUSES, actor="agent",
+              fields={**AI_FIELDS, "latency_ms": DURATION, "error_stage": STAGE})
+_FAILURE_RULES = {**AI_FIELDS, **FAULT, **PROGRESS, "provider_status": FieldRule("http_status"),
+                  "result": choices("transaction_outcome_unconfirmed")}
+_FAILURE_FIELDS = {
+    "GENERATION_FINALIZATION_WRITE_ERROR": "error_stage exception_type db_driver_code save_attempt partial_chars latency_ms result",
+    "GENERATION_FINALIZATION_RECOVERED": "error_stage save_attempt",
+    "GENERATION_FINALIZATION_FAILED": "error_stage exception_type db_driver_code save_attempt partial_chars latency_ms provider model purpose provider_status",
+    "GENERATION_DRAFT_SAVE_FAILED": "provider model error_stage exception_type db_driver_code save_attempt partial_chars latency_ms",
+    "GENERATION_PERSISTENCE_EXHAUSTED": "provider model error_stage exception_type db_driver_code",
+    "GENERATION_CANCELLED": "provider model error_stage partial_chars latency_ms",
+    "GENERATION_PRIMARY_ERROR": "provider model error_stage exception_type partial_chars latency_ms",
+    "GENERATION_START_FAILED": "error_stage exception_type db_driver_code partial_chars provider model purpose provider_status latency_ms",
+    "GENERATION_TIMEOUT": "provider model purpose provider_status latency_ms error_stage exception_type db_driver_code partial_chars",
+    "GENERATION_FAILED": "provider model latency_ms",
+    "AI_REQUEST_FAILED": "provider model purpose provider_status latency_ms error_stage exception_type db_driver_code partial_chars",
+    "GENERATION_RESPONSE_PROCESSING_FAILED": "provider model purpose provider_status latency_ms error_stage exception_type db_driver_code partial_chars",
+    "GENERATION_POST_COMPLETION_FAILED": "provider model purpose provider_status latency_ms error_stage exception_type db_driver_code partial_chars",
+    "GENERATION_ORPHAN_RECOVERY_FAILED": "provider model error_stage exception_type db_driver_code",
+}
+for _name, _levels in {
+    "GENERATION_FINALIZATION_WRITE_ERROR": "WARNING", "GENERATION_FINALIZATION_RECOVERED": "INFO",
+    "GENERATION_FINALIZATION_FAILED": "ERROR", "GENERATION_DRAFT_SAVE_FAILED": "WARNING",
+    "GENERATION_PERSISTENCE_EXHAUSTED": "ERROR", "GENERATION_CANCELLED": "WARNING",
+    "GENERATION_PRIMARY_ERROR": "WARNING", "GENERATION_START_FAILED": "ERROR",
+    "GENERATION_TIMEOUT": "WARNING", "GENERATION_FAILED": "WARNING ERROR", "AI_REQUEST_FAILED": "ERROR",
+    "GENERATION_RESPONSE_PROCESSING_FAILED": "ERROR", "GENERATION_POST_COMPLETION_FAILED": "ERROR",
+    "GENERATION_ORPHAN_RECOVERY_FAILED": "ERROR",
+}.items():
+    _register(_name, "agent", _levels, statuses=RUN_STATUSES, actor="agent",
+              fields={key: _FAILURE_RULES[key] for key in _FAILURE_FIELDS[_name].split()},
+              errors=APP_ERROR_CODES | EXCEPTION_NAMES)
+for _name in ("GENERATION_STREAM_CLOSE_FAILED", "GROQ_STREAM_CLOSE_FAILED"):
+    _register(_name, "agent", "WARNING", actor="agent", fields={"exception_type": EXCEPTION})
+_SUB = {"subscription_type": choices("initial", "reconnect")}
+_register("GENERATION_SUBSCRIPTION_OPENED", "agent", "INFO", fields=_SUB, actor="agent")
+_register("GENERATION_SNAPSHOT_SENT", "agent", "INFO", fields=_SUB, statuses=RUN_STATUSES, actor="agent")
+_register("GENERATION_SUBSCRIPTION_CLOSED", "agent", "INFO", actor="agent",
+          fields={**_SUB, "close_reason": choices("unknown", "task_ended", "connection_closed", "terminal_error", "terminal_done", "terminal_snapshot")})
+_register("GENERATION_SUBSCRIPTION_TERMINAL_ERROR", "agent", "WARNING", fields=_SUB, errors=APP_ERROR_CODES, actor="agent")
+_register("GENERATION_RECONNECT_FAILED", "agent", "ERROR", fields={**_SUB, **FAULT}, actor="agent")
+for _name, _stage in (("GENERATION_TASK_MISSING", "state_recovery"), ("GENERATION_SHUTDOWN_REQUESTED", "shutdown")):
+    _register(_name, "agent", "WARNING", fields={"error_stage": choices(_stage), "partial_chars": COUNT}, actor="agent")
+_register("GENERATION_SUBSCRIBER_OVERFLOW", "agent", "WARNING", fields={"partial_chars": COUNT}, actor="agent")
+_register("MEMORY_JOB_SKIPPED", "agent", "WARNING", actor="agent", fields={"result": choices("shutdown", "queue_full")})
+_register("MEMORY_JOB_CANCELLED", "agent", "WARNING", actor="agent", fields={"result": choices("cancelled")})
+_register("MEMORY_JOB_FAILED", "agent", "WARNING", actor="agent", fields={"exception_type": EXCEPTION})
+_register("STORAGE_COMPENSATION_RETAINED", "system", "INFO WARNING", fields={"exception_type": EXCEPTION,
+          "result": choices("active_reference_writer", "verification_unavailable", "persisted_reference")})
+_register("STORAGE_COMPENSATION_FAILED", "system", "WARNING", fields={"exception_type": EXCEPTION,
+          "result": choices("object_retained_or_unknown")})
+
+# Registration alone does not add SQL writes or change existing profile/admin projections.
+for _name in ("auth.registered", "auth.login", "auth.logout", "conversation.created", "conversation.deleted",
+              "conversation.restored", "knowledge.created", "knowledge.deleted", "knowledge.file_uploaded",
+              "knowledge.restored", "knowledge.saved_from_message", "file.uploaded", "file.generated",
+              "project.created", "project.renamed", "project.archived", "project.restored", "project.deleted"):
+    _register(_name, "user", "INFO", statuses=frozenset({"success", "error"}), actor="user", destination="activity_store")
+_register("admin.role_changed", "security", "INFO", statuses=frozenset({"success"}), actor="user",
+          fields={"old_role": choices("user", "admin", "owner", required=True),
+                  "new_role": choices("user", "admin", "owner", required=True)},
+          guarantee="critical_audit", destination="transactional_role_change_audit")
+
+EVENT_REGISTRY: Mapping[str, EventSpec] = MappingProxyType(_specs)

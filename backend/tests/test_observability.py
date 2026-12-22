@@ -30,6 +30,8 @@ from app.core.observability import (
 	technical_events_by_correlation_id,
 )
 
+pytestmark = pytest.mark.usefixtures("synthetic_event_policy")
+
 
 def _identity() -> tuple[User, Conversation]:
 	marker = uuid4().hex[:10]

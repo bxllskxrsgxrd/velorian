@@ -23,6 +23,8 @@ from app.generation import generation_routes, generation_tasks
 from app.generation import generation_worker
 from test_independent_generations import _seed_generation, _run_worker
 
+pytestmark = pytest.mark.usefixtures("synthetic_event_policy")
+
 
 def _events(caplog, name):
     return [json.loads(record.getMessage()) for record in caplog.records

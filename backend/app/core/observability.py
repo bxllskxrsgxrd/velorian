@@ -4,8 +4,8 @@ import asyncio
 import json
 import logging
 import hashlib
-import re
 import sqlite3
+import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -21,6 +21,11 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.models import AIUsageEvent, ActivityEvent, utc_now
+from app.core.event_contracts import (
+	EventPolicy, MAX_EVENT_BYTES, build_event, parse_event,
+	sanitize_legacy_event, serialize_event,
+)
+from app.core.event_catalog import EXCEPTION_NAMES, RUNTIME_LOGGERS
 
 
 TECHNICAL_EVENTS = Counter("velorian_technical_events_total", "Structured operational events", ["event", "level"])
@@ -30,17 +35,14 @@ structured_logger.setLevel(logging.INFO)
 
 _HANDLER_MARKER = "_velorian_observability_handler"
 _pending_writes: set[asyncio.Task[Any]] = set()
-_SAFE_TECHNICAL_FIELDS = {
-	"correlation_id", "user_id", "endpoint", "purpose", "provider", "model", "status",
-	"run_id",
-	"error_code", "provider_status", "latency_ms", "task_type", "prompt_version", "attempt", "phase", "result",
-	"input_tokens", "output_tokens", "cached_tokens", "total_tokens", "message_count",
-	"summary_tokens", "memory_tokens", "history_tokens", "system_tokens", "user_tokens",
-	"error_stage", "exception_type", "db_driver_code", "save_attempt", "partial_chars", "sequence",
-	"finish_reason_raw", "finish_reason", "output_limit", "close_reason", "subscription_type",
-	"usage_event_id",
-	"prompt_block_reason_raw", "prompt_block_reason",
-}
+
+
+def _event_policy() -> EventPolicy:
+	# Server configuration and registered route templates only; never request paths or model input.
+	app = getattr(sys.modules.get("app.main"), "app", None)
+	endpoints = frozenset(route.path for route in getattr(app, "routes", ()) if type(getattr(route, "path", None)) is str)
+	return EventPolicy(models=frozenset({settings.groq_model, settings.groq_qwen_model,
+		settings.groq_vision_model, settings.gemini_model}), endpoints=endpoints | {"unmatched"})
 
 
 def diagnostic_id(value: str) -> str:
@@ -55,20 +57,31 @@ def diagnostic_id(value: str) -> str:
 class SafeProductionFormatter(logging.Formatter):
 	"""No raw library errors, SQL parameters, URLs, request bodies or tracebacks."""
 	def format(self, record):
-		payload = {'event': 'RUNTIME_LOG', 'logger': record.name[:80], 'level': record.levelname}
-		if record.name == 'velorian.observability':
-			try:
-				data = json.loads(record.getMessage())
-				if re.fullmatch(r'[A-Z0-9_]{1,80}', data.get('event', '')):
-					payload.update({key: value for key, value in data.items()
-						if key in _SAFE_TECHNICAL_FIELDS | {'event', 'timestamp', 'level'} and not key.endswith('_raw')})
-				if 'correlation_id' in payload:
-					payload['correlation_id'] = diagnostic_id(payload['correlation_id'])
-			except (ValueError, TypeError):
-				pass
-		if record.exc_info:
-			payload['exception_type'] = record.exc_info[0].__name__
-		return json.dumps(payload, ensure_ascii=False)
+		level = {10: "DEBUG", 20: "INFO", 30: "WARNING", 40: "ERROR", 50: "CRITICAL"}.get(record.levelno, "ERROR")
+		name = record.name if type(record.name) is str and record.name in RUNTIME_LOGGERS else "runtime"
+		payload = {"event": "RUNTIME_LOG", "logger": name, "level": level}
+		try:
+			if record.name == "velorian.observability" and type(record.msg) is str and not record.args:
+				if len(record.msg) <= MAX_EVENT_BYTES and len(record.msg.encode("utf-8")) <= MAX_EVENT_BYTES:
+					data = json.loads(record.msg)
+					if type(data) is dict:
+						policy = _event_policy()
+						if "schema_version" in data:
+							return serialize_event(parse_event(data, policy=policy), policy=policy)
+						checked = sanitize_legacy_event(data.get("level"), data.get("event"),
+							{key: value for key, value in data.items() if key not in {"level", "event"}}, policy=policy)
+						if checked is not None:
+							payload.update(checked)
+							if "correlation_id" in payload:
+								payload["correlation_id"] = diagnostic_id(payload["correlation_id"])
+			if record.exc_info and record.exc_info[0].__name__ in EXCEPTION_NAMES:
+				payload["exception_type"] = record.exc_info[0].__name__
+		except (ValueError, TypeError, RecursionError, OverflowError):
+			pass  # No logging here: rejected payloads must neither leak nor recurse.
+		encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+		if len(encoded.encode("utf-8")) > MAX_EVENT_BYTES:
+			return json.dumps({"event": "RUNTIME_LOG", "logger": name, "level": level})
+		return encoded
 
 
 def safe_db_driver_code(error: BaseException) -> str | None:
@@ -117,22 +130,19 @@ def configure_observability_logging(
 
 
 def log_technical_event(level: str, event: str, **fields: object) -> None:
-	TECHNICAL_EVENTS.labels(event, level.upper()).inc()
-	payload: dict[str, object] = {
-		"timestamp": utc_now().isoformat(),
-		"level": level.upper(),
-		"event": event,
-	}
-	for key, value in fields.items():
-		if key not in _SAFE_TECHNICAL_FIELDS or value is None:
-			continue
-		if isinstance(value, str):
-			payload[key] = value[:256]
-		elif isinstance(value, (int, float, bool)):
-			payload[key] = value
-	log_method = getattr(structured_logger, level.lower(), structured_logger.info)
 	try:
-		log_method(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+		if type(level) is not str:
+			return
+		payload = sanitize_legacy_event(level.upper(), event, {**fields, "timestamp": utc_now().isoformat()}, policy=_event_policy())
+		if payload is None:
+			return
+		try:
+			# Only the finite registry/level vocabulary reaches Prometheus labels.
+			TECHNICAL_EVENTS.labels(payload["event"], payload["level"]).inc()
+		except Exception:
+			pass
+		log_method = getattr(structured_logger, payload["level"].lower())
+		log_method(json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")))
 	except Exception:
 		# Diagnostic IO must never replace the generation error or break finalization.
 		pass

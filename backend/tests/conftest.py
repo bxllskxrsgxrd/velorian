@@ -69,3 +69,24 @@ def authenticated_client(client):
 	assert response.status_code == 200
 	client.headers.update({"X-CSRF-Token": response.json()["csrfToken"]})
 	return client
+
+
+@pytest.fixture
+def synthetic_event_policy(monkeypatch):
+	"""Trust only explicit synthetic technical vocabulary used by legacy diagnostic tests."""
+	from dataclasses import replace
+	from app.core import observability
+	from app.core import event_catalog as catalog
+	policy_factory = observability._event_policy
+	def policy():
+		original = policy_factory()
+		return replace(original, models=original.models | {"test-model", "provider-model", "usage-model", "unknown-model"},
+			prompt_versions=original.prompt_versions | {"chat:test"},
+			legacy_identifiers=frozenset({"local-correlation", "run", "corr", "same-run", "shared-correlation",
+				"rotation-correlation", "safe-run-id", "log-fault"}))
+	monkeypatch.setattr(observability, "_event_policy", policy)
+	# Unknown production events stay rejected; the rotation probe is registered in the test only.
+	spec = catalog.EventSpec("TEST_TECHNICAL_EVENT", "system", frozenset({"ERROR"}), frozenset({"error"}),
+		{"provider": catalog.PROVIDER, "model": catalog.FieldRule("model")}, "best_effort", "synthetic_rotation_probe",
+		error_codes=frozenset(f"E{n}" for n in range(20)))
+	monkeypatch.setattr(catalog, "EVENT_REGISTRY", {**catalog.EVENT_REGISTRY, spec.event_type: spec})

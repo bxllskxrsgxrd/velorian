@@ -9,6 +9,8 @@ from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitE
 
 from app.providers import groq_diagnostics
 
+pytestmark = pytest.mark.usefixtures("synthetic_event_policy")
+
 
 def _enable_debug(monkeypatch, *, app_env: str = "development") -> None:
 	monkeypatch.setattr(
