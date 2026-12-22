@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.diagnostic_storage import usage_links
+
 import asyncio
 import json
 import logging
@@ -274,6 +276,7 @@ def record_ai_usage_event(
 				return False
 			db.add(AIUsageEvent(
 				id=event_id,
+				**usage_links(user_id, conversation_id),
 				user_id=user_id,
 				conversation_id=conversation_id,
 				correlation_id=correlation_id[:128] if correlation_id else None,

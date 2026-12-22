@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.core.diagnostic_storage import origin_links
+
 import re
 
 from sqlalchemy import select, update
@@ -207,6 +209,7 @@ def _create_generation_run_in_session(
 		provider=provider_value,
 		model=model_value,
 		correlation_id=correlation_value,
+		**origin_links(user_id, conversation_id),
 		status=GenerationRunStatus.QUEUED,
 	)
 	db.add(run)

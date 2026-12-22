@@ -73,7 +73,13 @@ def _row(snapshot):
     # correlation_id was validated before queueing (including explicitly trusted test fixtures).
     if row["correlation_id"] is not None and (type(row["correlation_id"]) is not str or len(row["correlation_id"]) > 128):
         raise EventValidationError("activity_row")
-    return {**row, "created_at": datetime.fromisoformat(row["created_at"])}
+    if event.recorded_at is not None:
+        raise EventValidationError("recorded_at")
+    encoded = serialize_event(event)
+    return {**row, "created_at": datetime.fromisoformat(row["created_at"]),
+            "diagnostic_correlation_id": event.correlation_id, "request_id": event.request_id,
+            "generation_run_id": event.generation_run_id, "diagnostic_schema_version": event.schema_version,
+            "diagnostic_envelope": encoded, "recorded_at": None}
 
 
 def _transient(error):
@@ -92,10 +98,24 @@ def _insert(rows, session_factory):
             committing = False
             try:
                 insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-                result = db.execute(insert(ActivityEvent).values(rows).on_conflict_do_nothing(index_elements=["id"]))
+                result = db.execute(insert(ActivityEvent).values(rows).on_conflict_do_nothing(index_elements=["id"]).returning(ActivityEvent.id))
+                written = len(result.scalars().all())
+                # Compare inside the same transaction, after unique-PK arbitration.
+                # Envelope bytes are canonical; legacy resource columns are outside v1.
+                from sqlalchemy import select
+                existing = {r.id: r for r in db.scalars(select(ActivityEvent).where(
+                    ActivityEvent.id.in_([r['id'] for r in rows])))}
+                conflicts = sum(any(getattr(existing[row['id']], name) != row[name] for name in (
+                    'user_id', 'event_type', 'resource_type', 'resource_id', 'status', 'correlation_id',
+                    'diagnostic_correlation_id', 'request_id', 'generation_run_id',
+                    'diagnostic_schema_version', 'diagnostic_envelope')) for row in rows)
                 committing = True
                 db.commit()
-                return result.rowcount
+                if conflicts:
+                    from app.core.observability import log_technical_event
+                    METRICS.call("dropped", "sql", "inc", conflicts, "invalid")
+                    log_technical_event("error", "ACTIVITY_EVENT_PERSIST_FAILED", status="error", error_code="ValueError")
+                return written
             except Exception as error:
                 try:
                     db.rollback()

@@ -600,3 +600,106 @@ faults; vendor-specific PostgreSQL integration не заявляется. Нов
 этот этап не вводит. Расширенные SQL links/envelope persistence — LOG.2.1, retention/quota — LOG.6.
 Блокеров LOG.1.2 в проверенном объёме не выявлено. К LOG.2.1 готово, этап не начат.
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+
+## LOG.2.1 — долговременная SQL-корреляция
+
+Исходная ревизия `0f04606ac6957adc66f787718a6d05824d0ab75f`, та же ветка.
+Добавочная миграция `20261224_01_diagnostic_links` расширяет только три существующие таблицы.
+Новые таблицы, FK, каскады, endpoints, UI, типы событий, Security Audit, Agent Activity и retention не вводятся.
+Секции выше описывают состояние прежних LOG.1.x; ограничения отсутствия SQL links/envelope заменены этим разделом.
+
+| Таблица | Новые nullable поля |
+| --- | --- |
+| generation_runs | diagnostic_correlation_id, origin_request_id, origin_instance_id: VARCHAR(36) |
+| ai_usage_events | diagnostic_correlation_id, request_id, generation_run_id: VARCHAR(36) |
+| activity_events | diagnostic_correlation_id, request_id, generation_run_id: VARCHAR(36); diagnostic_schema_version: SMALLINT; diagnostic_envelope: TEXT; recorded_at: timezone DateTime |
+
+У UUID-колонок CHECK nullable/длина=36; канонический ненулевой UUID дополнительно проверяется общим
+контрактом перед записью. Schema version — NULL/1. Предел envelope — 8192 **UTF-8 байта**: SQLite
+`length(CAST(... AS BLOB))`, PostgreSQL `octet_length`. Оба dialect используют одинаковую v1-валидацию
+writer перед IO; VARCHAR(36) сам по себе в SQLite не ограничивает длину. UTC created_at сохраняется в
+каноническом envelope. recorded_at остаётся NULL: insert/время транзакции/acknowledgement не объявляются
+точным временем durable commit. SQL-строка старой версии не становится v1 только из-за наличия колонок.
+
+Индексы: generation_runs(diagnostic_correlation_id); для Activity/AI Usage по
+(diagnostic_correlation_id, created_at, id) и (generation_run_id, created_at, id).
+Root/request/sequence не уникальны. Новые entity-ссылки логические: они не требуют существования записи
+на момент отложенного INSERT, не дают права доступа и не удаляют usage/event вместе с run.
+Прежние PK, idempotency constraints, legacy correlation_id, профили/аналитика и финансовые суммы не меняются.
+Parent, actor/subject, project/conversation, usage, sequence и instance остаются в envelope, без новых индексов.
+
+### Происхождение и restart
+
+Origin-контекст серверного запроса записывается вместе с созданием GenerationRun в существующей
+транзакции. Конкурентный duplicate получает данные выигравшей строки. Stop/reconnect и повторная доставка
+не перезаписывают origin; текущие HTTP request/instance IDs независимы от первоначальных.
+Endpoint передаёт в manager уже загруженный после owner/scope-проверок ORM run; новых SQL-запросов в
+диагностическом методе manager нет. Root переживает restart/cache eviction; cache не источник истины.
+Исторические NULL не заполняются при позднем bind: частичный trace доставки не становится origin.
+Project/run owner checks, X-Request-ID, admission, NDJSON и порядок MemoryJob остаются прежними.
+
+AI Usage снимает контекст до owned task/thread. Optional links повторно валидируются отдельно от
+финансовой записи; отсутствующий, некорректный или чужой scope даёт NULL links, сохраняя usage/tokens/cost.
+AIUsageEvent.id остаётся usage_event_id попытки. Вызовы до появления GenerationRun сохраняют root и NULL run;
+поздних UPDATE по совпадению correlation/time/key нет. Операционный writer не переносится в lossy queue.
+Исторические rows не обновляются, null cost/tokens не заменяются нулями; ledger и receipts не меняются.
+
+### Envelope и идемпотентность
+
+Существующий immutable queue snapshot сохраняется целиком с SQL-проекциями в одной транзакции.
+Повторная доставка не вызывает build_event: Activity.id уже равен envelope.event_id. Перед INSERT проверяются
+v1, row/envelope identity, timestamp, user, type/status, privacy и размеры; recorded_at в producer snapshot
+не принимается как подтверждённая фиксация. Критический immediate Activity путь остаётся legacy/nullable,
+а канонический RoleChangeAudit продолжает коммититься с изменением роли, вне best-effort очереди.
+
+INSERT ... ON CONFLICT(id) DO NOTHING ... RETURNING id считает только реальные вставки (SQLite с RETURNING,
+PostgreSQL); драйверный rowcount может быть -1 и больше не используется как число вставок. Один bounded
+SELECT в той же batch-транзакции сравнивает канонический envelope и legacy resource-проекцию с первой записью.
+При collision с иным содержимым первая запись сохраняется, invalid metric увеличивается и выдаётся
+существующий ACTIVITY_EVENT_PERSIST_FAILED с фиксированным ValueError без payload/SQL/исходного exception.
+Batch не получает новый ID, конфликт не превращается в overwrite. Прежние finite transient retry,
+poison-row isolation, unknown_commit без автоматической переотправки и shutdown bounds сохранены.
+Проверенная дедупликация не является обещанием exactly-once delivery при потере очереди/crash.
+
+### Применение, риски и откат
+
+Общий модуль diagnostic_migration задаёт CHECK/индексы и для ORM fresh create_all, и для ALTER существующих
+таблиц. Миграция проверяет тип/длину, nullable/default, computed/identity, ожидаемые CHECK и точные колонки,
+уникальность/условия существующих индексов. Неизвестное несовместимое состояние останавливает запуск;
+простого `IF EXISTS → skip` нет. PostgreSQL reflection нормализует только форматирование и неявный ::text.
+Повтор после частичной DDL допустим для совместимых уже созданных частей. Marker записывает существующий
+run_migrations только после полного успеха. Массового backfill и перестройки SQLite-таблиц нет.
+
+Production здесь не менялась. Перед применением: закрыть ingress, остановить **все** writers, выполнить
+согласованный DB/S3 backup+verify существующим runbook, проверить свободное место и применить единственным
+процессом штатный init_database. Не держать старую и новую версии одновременно. ALTER/индексы требуют
+окна обслуживания (PostgreSQL DDL locks, SQLite write lock); при lock timeout остановиться, а не снимать
+marker/constraints. Индексы расходуют диск и WAL, Activity растёт до дополнительных 8 KiB/событие плюс
+индексы. Cleanup/retention остаются LOG.6, очередь не является durable spool.
+
+Предпочтителен rollback приложения с сохранением добавленных nullable полей/индексов: старый writer
+перестаёт сохранять диагностику, но не теряет бизнес-данные. Автоматический DROP/down не предусмотрен.
+Старые recovery bundles с прежним точным списком миграций нельзя выдавать за совместимые новым restore;
+использовать проверенную соответствующую ревизию и отдельный target/маршрут обновления. Проверки списка
+миграций уже используют MIGRATIONS динамически; исключений для новой версии не добавлялось.
+
+### Приёмка
+
+Все данные синтетические; SQLite во временных файлах, PostgreSQL — отдельные disposable schemas в проекте
+velorian-log21. Рабочая БД, dotenv, backend/data, реальный AI и S3 не использовались.
+
+- Расширенная профильная матрица: **441 passed / 18.29s**, включая admin analytics/users, RoleChangeAudit,
+  observability/contracts/writers, GenerationRun/Stop/reconnect, Memory, Projects, AI accounting/ledger/recovery.
+- После последнего уточнения manager (передача авторизованного ORM snapshot без SQL fallback): **57 passed / 2.92s**.
+- После уточнения границы commit и проверки отсутствующего CHECK: **33 passed / 0.89s** writer/storage tests.
+- Финальный PostgreSQL-targeted запуск: **26 passed / 3.18s**: 11 новых storage/migration/concurrency сценариев
+  действительно используют PostgreSQL, 13 ledger-тестов тоже PostgreSQL; 2 endpoint/unit origin-сценария
+  используют изолированный SQLite приложения. Эти пересекающиеся наборы не суммируются.
+- Конкурентное создание run дополнительно прошло SQLite; UTF-8 проверка на обоих dialect усилена до
+  конкретного IntegrityError от CHECK, оба адресных запуска прошли.
+
+Проверены fresh run_migrations/marker, history preservation, compatible partial DDL, несовместимые
+колонка/индекс/CHECK, отсутствие marker при отказе, restart/cache eviction, неизменность origin,
+конкурентные create/replay, collision, ambiguous commit, v1 roundtrip и optional-context accounting failure.
+Полные backend/S3/frontend/browser/Docker-наборы не заявляются: это профильная приёмка LOG.2.1.
+Сохраняются ограничения best-effort Activity, nullable recorded_at и неизвестного исторического root.

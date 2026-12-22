@@ -80,11 +80,25 @@ class GenerationTaskManager:
 		self._diagnostic_contexts: OrderedDict[str, DiagnosticContext] = OrderedDict()
 
 	def bind_diagnostic_context(self, run_id: str, user_id: str, conversation_id: str,
-		project_id: str | None = None) -> DiagnosticContext | None:
+		project_id: str | None = None, *, persisted_run: GenerationRun | None = None) -> DiagnosticContext | None:
 		"""Call only after the existing DB ownership/scope checks, with confirmed server IDs."""
 		current = current_context()
 		if current is None:
 			return None
+		# Reuse the endpoint's authorized ORM snapshot; no diagnostic SQL on the event loop.
+		if persisted_run is not None and (persisted_run.id != run_id or persisted_run.user_id != user_id
+			or persisted_run.conversation_id != conversation_id):
+			return None
+		root = getattr(persisted_run, 'diagnostic_correlation_id', None)
+		if root is not None:
+			try:
+				context = bind_entities(correlation_id=root, generation_run_id=run_id,
+					user_id=user_id, conversation_id=conversation_id, project_id=project_id)
+			except ValueError:
+				context = None
+			if context is not None:
+				self._remember_diagnostic_context(run_id, context)
+				return context
 		managed = self._active.get(run_id)
 		previous = (managed.diagnostic_context if managed else None) or self._diagnostic_contexts.get(run_id)
 		same_scope = previous is not None and previous.user_id == user_id and previous.conversation_id in {None, conversation_id}

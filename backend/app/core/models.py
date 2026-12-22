@@ -3,7 +3,7 @@ from decimal import Decimal
 from enum import Enum
 from uuid import uuid4
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Enum as SQLAlchemyEnum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, Enum as SQLAlchemyEnum, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, SmallInteger, JSON, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -101,6 +101,10 @@ class AIUsageEvent(Base):
 		Index("ix_ai_usage_events_status_created", "status", "created_at"),
 	)
 
+	diagnostic_correlation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	generation_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
 	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
 	user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 	conversation_id: Mapped[str | None] = mapped_column(ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True)
@@ -128,6 +132,13 @@ class ActivityEvent(Base):
 		Index("ix_activity_events_type_created", "event_type", "created_at"),
 		Index("ix_activity_events_resource", "resource_type", "resource_id"),
 	)
+
+	diagnostic_correlation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	generation_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	diagnostic_schema_version: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+	diagnostic_envelope: Mapped[str | None] = mapped_column(Text, nullable=True)
+	recorded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
 	user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
@@ -214,6 +225,10 @@ class GenerationRun(Base):
 		Index("ix_generation_runs_conversation_status_updated", "conversation_id", "status", "updated_at"),
 		Index("ix_generation_runs_branch_updated", "branch_anchor_message_id", "updated_at"),
 	)
+
+	diagnostic_correlation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	origin_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+	origin_instance_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
 	id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
 	user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
@@ -478,3 +493,9 @@ class AIBudgetReservation(Base):
 	state: Mapped[str] = mapped_column(String(16))
 	created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 	updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+# The migration and fresh schema use identical diagnostic constraints/indexes.
+from app.core.diagnostic_migration import configure_table as _configure_diagnostic_table
+for _diagnostic_model in (GenerationRun, AIUsageEvent, ActivityEvent):
+	_configure_diagnostic_table(_diagnostic_model.__table__)

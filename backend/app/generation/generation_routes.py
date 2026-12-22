@@ -57,7 +57,7 @@ def _request_id(request: Request) -> str:
 
 
 def _bind_generation_diagnostics(request: Request | None, run: GenerationRun, project_id: str | None = None) -> None:
-	context = generation_task_manager.bind_diagnostic_context(run.id, run.user_id, run.conversation_id, project_id)
+	context = generation_task_manager.bind_diagnostic_context(run.id, run.user_id, run.conversation_id, project_id, persisted_run=run)
 	if request is not None:
 		request.state.diagnostic_context = context
 

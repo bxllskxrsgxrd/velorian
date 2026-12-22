@@ -321,6 +321,9 @@ def _add_projects_and_memory_scopes(connection: Connection) -> None:
 from app.core.budget_migration import create_ai_budgets
 
 
+from app.core.diagnostic_migration import migrate_diagnostics
+
+
 MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20260825_01_ratings_and_knowledge", _create_ratings_and_knowledge),
 	("20260825_02_storage_keys", _add_storage_keys),
@@ -345,6 +348,7 @@ MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20261217_02_memory_extraction_runs", _create_memory_extraction_runs),
 	("20261217_03_projects_memory_scopes", _add_projects_and_memory_scopes),
 	("20261221_01_ai_budgets", create_ai_budgets),
+	("20261224_01_diagnostic_links", migrate_diagnostics),
 )
 
 
