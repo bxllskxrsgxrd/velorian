@@ -92,6 +92,7 @@ async def create_conversation(request: Request, payload: ConversationCreatePaylo
 		event_type="conversation.created",
 		resource_type="conversation",
 		resource_id=conversation.id,
+		conversation_id=conversation.id, project_id=conversation.project_id,
 		correlation_id=request.state.request_id,
 	)
 	return {"conversation": _conversation_payload(conversation)}
@@ -108,6 +109,9 @@ async def assign_conversation_project(conversation_id: str, payload: Conversatio
 		db.rollback()
 		async with locking.project_transaction(db, user_id, source_project_id, payload.project_id):
 			conversation = assign_empty_conversation(db, conversation_id, user_id, payload.project_id)
+		if source_project_id != conversation.project_id:
+			record_activity_event(user_id=user_id,event_type='conversation.project_changed',resource_type='conversation',
+				resource_id=conversation.id,conversation_id=conversation.id,project_id=conversation.project_id)
 		return {"conversation": _conversation_payload(conversation)}
 
 
@@ -124,6 +128,7 @@ def restore_conversation(request: Request, conversation_id: str, user: User = De
 		event_type="conversation.restored",
 		resource_type="conversation",
 		resource_id=conversation.id,
+		conversation_id=conversation.id, project_id=conversation.project_id,
 		correlation_id=request.state.request_id,
 	)
 	return {"conversation": _conversation_payload(conversation)}
@@ -138,7 +143,10 @@ async def empty_conversation_trash(user: User = Depends(get_current_user), db: S
 	for conversation_id in conversation_ids:
 		conversation = db.get(Conversation, conversation_id)
 		if conversation is not None:
+			project_id = conversation.project_id
 			await permanently_delete_conversation(db, conversation)
+			record_activity_event(user_id=user.id,event_type='conversation.purged',resource_type='conversation',
+				resource_id=conversation_id,conversation_id=conversation_id,project_id=project_id)
 	return Response(status_code=204)
 
 
@@ -151,7 +159,10 @@ async def permanently_delete_conversation_endpoint(
 	conversation = owned_conversation(db, conversation_id, user.id, include_deleted=True)
 	if conversation.deleted_at is None:
 		raise AppError(409, "CONVERSATION_NOT_DELETED", "Сначала переместите диалог в корзину")
+	project_id = conversation.project_id
 	await permanently_delete_conversation(db, conversation)
+	record_activity_event(user_id=user.id,event_type='conversation.purged',resource_type='conversation',
+		resource_id=conversation_id,conversation_id=conversation_id,project_id=project_id)
 	return Response(status_code=204)
 
 
@@ -169,9 +180,13 @@ def rename_conversation(conversation_id: str, payload: ConversationPayload, user
 	if not raw_title:
 		raise AppError(422, "EMPTY_TITLE", "Название диалога не может быть пустым")
 	title = clean_title(raw_title)
+	changed = conversation.title != title
 	conversation.title = title
 	conversation.updated_at = utc_now()
 	db.commit()
+	if changed:
+		record_activity_event(user_id=user.id,event_type='conversation.renamed',resource_type='conversation',
+			resource_id=conversation.id,conversation_id=conversation.id,project_id=conversation.project_id)
 	return {"conversation": _conversation_payload(conversation)}
 
 
@@ -186,6 +201,7 @@ def delete_conversation(request: Request, conversation_id: str, user: User = Dep
 		event_type="conversation.deleted",
 		resource_type="conversation",
 		resource_id=conversation.id,
+		conversation_id=conversation.id, project_id=conversation.project_id,
 		correlation_id=request.state.request_id,
 	)
 	return Response(status_code=204)

@@ -840,3 +840,128 @@ login без аудита. 1000 конкурентных denial-вызовов �
 LOG.2.1 вместо предположения «последняя миграция», его проверка отказа сохранена.
 Полный backend/frontend/browser/load прогон не заявляется. LOG.2.3 не начат.
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+
+## LOG.2.3 — пользовательская активность
+
+Исходная ревизия `cb473bfd084939c9ad4168d4692cdadf14d4bd1a`, ветка feat/logging-observability.
+Используются прежние activity_events, registry v1, immutable queue snapshot и bounded SQL writer.
+Миграций, новых API, frontend tracking, зависимостей и отдельной системы доставки нет.
+Раздел описывает LOG.2.3; предыдущие разделы сохраняют результаты соответствующих этапов.
+
+### Каталог и точки регистрации
+
+Все 34 User Activity типа имеют category=user, actor_type=user, destination=activity_store,
+guarantee=best_effort. Прежние 18 имён сохранены; 16 новых введены только для действий без существующего
+подходящего типа. События INFO; новые точки публикуют только подтверждённый success, не каждое обращение.
+
+| Типы | Точки регистрации / смысл |
+| --- | --- |
+| auth.registered, auth.login, auth.logout | auth_routes: прежние проекции регистрации, успешного входа и logout известного пользователя |
+| conversation.created, conversation.deleted, conversation.restored | conversation_routes: создание, перенос в корзину, восстановление |
+| conversation.renamed, conversation.project_changed | Там же: фактическое изменение названия / принадлежности пустого диалога |
+| conversation.purged | Явные single/bulk trash endpoints после удаления соответствующей DB-записи; не фоновый expiry |
+| message.sent, message.edited, message.retried | generation_routes._start_chat: сохранён новый user-message/вариант и новый GenerationRun; не обещание успеха AI |
+| message.rated, message.rating_deleted | ratings: сохранение изменившейся оценки/комментария и удаление существующей оценки; значения/текст не копируются |
+| generation.stopped | Stop endpoint: не терминальный до вызова run действительно завершился как stopped, в том числе через worker cancellation |
+| project.created, project.renamed, project.archived, project.restored, project.deleted | Прежний _record_change после успешного project service/transaction; добавлена project-связь |
+| knowledge.created | Manual/source creation и сохранение нового KB item из attachment; прежнее имя переиспользовано |
+| knowledge.file_uploaded, knowledge.file_replaced | Подтверждённое сохранение загрузки / новой файловой версии KB |
+| knowledge.updated, knowledge.deleted, knowledge.restored | Изменение KB item, корзина, восстановление; восстановление через повторное attachment-save использует knowledge.restored |
+| knowledge.saved_from_message | Сохранение оценённого ответа и связанных элементов при фактическом изменении состояния |
+| knowledge.purged | Явные single/bulk KB trash endpoints после подтверждённого удаления записи |
+| approach.created, approach.updated, approach.archived, approach.deleted | Оба существующих API (/approaches и /knowledge/approaches); DELETE связанного подхода означает archive, а не физическое удаление |
+| file.uploaded, file.generated | Прежние точки: принятые вложения/automatic paste сообщения и сохранённый результат файлового запроса либо explicit Markdown conversion; отдельный trace AI-агента не добавлен |
+
+Профиль предоставляет чтение статистики/активности/security, а не изменение профиля: polling этих API не
+логируется. Нет событий на list/get/reconnect, каждую HTTP-доставку, streaming delta или нажатия клавиш.
+Context Builder, Memory, RAG, внутренние AI retry и generation telemetry этим этапом не расширяются.
+RoleChangeAudit и security.* остаются независимыми каноническими записями LOG.2.2; AI Usage/ledger не
+проходят через Activity queue. User file.generated — прежняя проекция результата пользовательского
+запроса, не утверждение, что пользователь выполнил внутреннюю операцию AI вручную.
+
+### Семантика, субъекты и корреляция
+
+Новые HTTP-события используют проверенного текущего User: row.user_id, envelope.user_id,
+actor_user_id и subject_user_id совпадают. Subject здесь пользователь, чей ресурс изменён;
+сам ресурс задан resource_type/resource_id. У неизвестного logout-пользователя прежняя Activity-проекция
+не создаётся; отдельный Security Audit сохраняет свою семантику. Client-supplied UUID не заменяет проверку прав.
+
+Scope передаётся только после существующей owner/scope-проверки. Conversation mutations содержат
+conversation_id и текущий project_id (после unassign — NULL); Projects — project_id. Сохранение из
+message/attachment, оценка и Markdown conversion получают conversation/project из уже проверенного
+JOIN, через contains_eager без дополнительного диагностического SQL-запроса. Новые send/edit/retry
+также содержат generation_run_id и origin root. Stop связывается с run/conversation; неподтверждённый
+project остаётся NULL. Глобальные KB/approach mutations не получают вымышленную связь с диалогом.
+
+Snapshot снимает серверные correlation_id/request_id/instance_id и UTC created_at до queue/thread;
+чужой user-контекст отвергается. Явный scope не расширяется данными из недоверенного HTTP body.
+Writer повторно валидирует v1 и согласованность actor/subject с row.user_id. Исторический nullable
+actor/subject остаётся nullable при replay, без массового обновления и выдуманного происхождения.
+recorded_at по-прежнему NULL; enqueue/INSERT/flush не выдаются за точное время durable commit.
+
+Публикация происходит после commit соответствующей бизнес-операции. Сообщение может быть принято,
+а последующая генерация — завершиться ошибкой: message.sent отражает первый факт. Ошибки, rollback,
+попытки доступа к чужому ресурсу не порождают ложный success. Подтверждённые security denials остаются
+в Security Audit; этот этап не создаёт дублирующий поток User Activity ошибок. Контрактные статусы
+success/error прежних типов сохранены, но искусственные error-события не добавлены.
+
+Повторные rename/assignment/rating/approach archive без изменения состояния и повторное сохранение
+неизменённого rated KB не создают новую Activity. Terminal Stop — no-op. Новый X-Request-ID для retry
+или edit — самостоятельное действие; повторный ключ существующего run и reconnect не создают ещё одно.
+Обычные create/upload API не становятся идемпотентными: отдельный реально созданный ресурс/файловая
+версия отражается отдельным событием даже при сходном payload.
+
+### Доставка, конфиденциальность и purge
+
+Размеры очередей, batch/flush/shutdown, метрики, finite transient retries и poison-row isolation
+сохранены. Replay передаёт исходный snapshot/event_id, не строит новый envelope. PK и сравнение первой
+канонической записи сохраняют идемпотентность и обнаружение collision без вывода payload.
+Crash/overflow/отказ SQL может потерять Activity; exactly-once и durable spool не обещаются.
+Основная операция не зависит от успешного enqueue/SQL writer; её commit не откатывается из-за Activity.
+
+В batch-транзакции writer проверяет живые user identities, блокируя их в порядке UUID. PostgreSQL
+FOR KEY SHARE предотвращает DELETE/изменение ключа, не блокируя обычное изменение роли. SQLite использует
+свои прежние write serialization/retry и обязательную offline-процедуру purge. Batch остаётся ограниченным;
+запросов проверки не больше числа разных пользователей batch. Транзакция не охватывает внешний AI/IO.
+Отсутствующие и anonymized-placeholder пользователи отклоняются с dropped{reason=invalid}; повтор SQL
+не умножает этот счётчик, unknown_commit не учитывает те же отклонённые строки второй раз.
+
+Envelope не содержит title/name, filenames, комментарий оценки, сообщение/prompt/ответ AI,
+Memory/KB/document content, headers, credentials или их хеши. Новые типы не имеют свободной metadata.
+Privacy/UTF-8 лимиты v1 и SQL envelope limits LOG.2.1 сохранены. Публичные profile/admin проекции не расширены.
+
+Оператор обязан остановить все writers, включая прежние процессы и незавершённую доставку, до purge.
+В согласованной транзакции purge теперь явно DELETE-ит ActivityEvent с user_id удаляемого аккаунта,
+включая его legacy/role Activity-проекции, до удаления User; одного FK SET NULL недостаточно для envelope.
+Ошибка обязательного purge-аудита откатывает и удаление Activity. Канонический Security Audit обезличивается
+по LOG.2.2; финансовая история сохраняется по прежним правилам. Поздний snapshot/replay с прежним user_id
+не вставляется заново, даже при отключённых SQLite FK. Данные другого пользователя сохраняются.
+Ранее осиротевшие исторические строки с неизвестным owner не связываются с аккаунтом догадками;
+исторические backup/external logs и расширенный retention этим этапом не очищаются.
+
+### Проверки и ограничения
+
+Данные синтетические: временный SQLite, mock AI, local storage и disposable PostgreSQL schemas проекта
+velorian-log23. Рабочие .env/БД/backend/data, S3, frontend и реальные AI-провайдеры не использовались.
+
+- Расширенная профильная матрица: **629 passed / 32.28s**; включает API/OpenAPI, auth/profile/admin,
+  User/Security Activity, contracts/writers/context, GenerationRun/Stop/reconnect/idempotency,
+  Memory/Projects и AI usage/budget/recovery. Это не полный backend-прогон.
+- После уточнения счётчиков потерь и KEY SHARE: **86 passed, 1 skipped / 5.71s**. Единственный skip —
+  проверка PostgreSQL locks, отдельно выполненная на реальном PostgreSQL.
+- Финальный адресный storage-прогон: **21 passed / 3.78s**; 19 реально используют PostgreSQL,
+  два прежних endpoint/origin-теста — изолированный SQLite. Наборы пересекаются и не суммируются.
+
+Проверены все новые виды действий, legacy/current approach API, actor/subject/scope/privacy,
+отсутствие событий на чтении/no-op/rollback/чужом ресурсе, повтор X-Request-ID и reconnect, Stop,
+queue overflow/SQL failure без отказа бизнес-операций, Security Audit и AI Usage, UTC/correlation,
+конкурентный replay/collision, transient retry/unknown commit metrics, purge/rollback/late delivery.
+Реальный PostgreSQL подтвердил, что Activity lock допускает изменение роли, но не удаление User до
+завершения доставки. Новые функциональные пропуски и дефекты guard/метрик предварительно воспроизведены
+падающими тестами. Применены skill-router, Software Architecture, TDD, Verification Before Completion.
+
+Выявлено существующее ограничение KB: «сохранить rated response → создать Markdown attachment → снова
+сохранить rated response» конфликтует с UNIQUE(user_id,source_message_id). Схема/бизнес-логика не менялись;
+test_rejected_rated_knowledge_bundle_does_not_log_success подтверждает отсутствие ложного события после
+этого rollback. Исправление сценария требует отдельной задачи. Политика Activity остаётся best effort,
+retention/историческое обезличивание не расширены. LOG.3.1 и последующие этапы не начаты.

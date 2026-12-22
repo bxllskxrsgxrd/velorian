@@ -747,6 +747,11 @@ async def _start_chat(
 		)
 		db.commit()
 	_bind_generation_diagnostics(request, generation_run, conversation.project_id)
+	if _created:
+		defer_activity_event(user_id=user.id,
+			event_type='message.edited' if edit_message_id else 'message.retried' if retry_message_id else 'message.sent',
+			resource_type='message',resource_id=user_message.id,conversation_id=conversation.id,
+			project_id=conversation.project_id,generation_run_id=generation_run.id,correlation_id=request_id)
 	if not retry_message_id and not edit_message_id and (files or automatic_paste is not None):
 		defer_activity_event(
 			user_id=user.id,
@@ -953,4 +958,7 @@ async def _stop_message_generation(message_id: str, user: User, db: Session):
 	final_user_id, final_run_id = user.id, run.id
 	final_status = await _run_generation_db(
 		lambda: get_generation_run(user_id=final_user_id, run_id=final_run_id).status)
+	if final_status == GenerationRunStatus.STOPPED:
+		defer_activity_event(user_id=final_user_id,event_type='generation.stopped',resource_type='message',
+			resource_id=message_id,conversation_id=run.conversation_id,generation_run_id=final_run_id)
 	return {"generation": {"id": final_run_id, "status": final_status.value, "messageId": message_id}}

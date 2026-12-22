@@ -202,7 +202,11 @@ _register("STORAGE_COMPENSATION_FAILED", "system", "WARNING", fields={"exception
 for _name in ("auth.registered", "auth.login", "auth.logout", "conversation.created", "conversation.deleted",
               "conversation.restored", "knowledge.created", "knowledge.deleted", "knowledge.file_uploaded",
               "knowledge.restored", "knowledge.saved_from_message", "file.uploaded", "file.generated",
-              "project.created", "project.renamed", "project.archived", "project.restored", "project.deleted"):
+              "project.created", "project.renamed", "project.archived", "project.restored", "project.deleted",
+              "conversation.renamed", "conversation.project_changed", "conversation.purged",
+              "message.sent", "message.edited", "message.retried", "message.rated", "message.rating_deleted",
+              "generation.stopped", "knowledge.updated", "knowledge.file_replaced", "knowledge.purged",
+              "approach.created", "approach.updated", "approach.deleted", "approach.archived"):
     _register(_name, "user", "INFO", statuses=frozenset({"success", "error"}), actor="user", destination="activity_store")
 _register("admin.role_changed", "security", "INFO", statuses=frozenset({"success"}), actor="user",
           fields={"old_role": choices("user", "admin", "owner", required=True),

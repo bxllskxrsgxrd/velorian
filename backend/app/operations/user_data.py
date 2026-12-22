@@ -2,7 +2,7 @@
 from uuid import uuid4
 from sqlalchemy import delete, select, update, or_
 from app.core.database import SessionLocal
-from app.core.models import User, RoleChangeAudit, KnowledgeItem, Attachment, Conversation
+from app.core.models import User, RoleChangeAudit, KnowledgeItem, Attachment, Conversation, ActivityEvent
 from app.documents.consistency import deleting_keys, referenced_keys
 from app.core import security_audit as security
 from app.core import diagnostic_context as diagnostics
@@ -26,6 +26,7 @@ def purge_user(user_id, *, writers_stopped, execute=False):
         if not execute:
             return plan
         security.anonymize(db, user_id)
+        db.execute(delete(ActivityEvent).where(ActivityEvent.user_id == user_id))
         db.execute(update(RoleChangeAudit).where(or_(RoleChangeAudit.actor_user_id == user_id,
             RoleChangeAudit.target_user_id == user_id)).values(diagnostic_correlation_id=None, request_id=None,
                 instance_id=None, correlation_id=None))

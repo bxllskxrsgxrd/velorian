@@ -16,7 +16,7 @@ router = APIRouter(prefix=f"{settings.api_prefix}/projects", tags=["projects"])
 
 def _record_change(request: Request, user_id: str, project_id: str, event_type: str) -> None:
 	record_activity_event(user_id=user_id, event_type=event_type, resource_type="project",
-		resource_id=project_id, correlation_id=request.state.request_id)
+		resource_id=project_id, project_id=project_id, correlation_id=request.state.request_id)
 
 
 @router.post("", status_code=201)

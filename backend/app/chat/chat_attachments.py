@@ -14,7 +14,7 @@ from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq
 from prometheus_client import Counter
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, contains_eager
 
 from app.providers.paid_calls import completion as paid_completion
 from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage_async as _log_ai_usage
@@ -510,6 +510,7 @@ async def create_message_markdown_file(
 		select(Message)
 		.options(selectinload(Message.attachments))
 		.join(Conversation, Conversation.id == Message.conversation_id)
+		.options(contains_eager(Message.conversation))
 		.where(Message.id == message_id, Message.role == "assistant", Conversation.user_id == user.id)
 	)
 	if message is None:
@@ -570,6 +571,7 @@ async def create_message_markdown_file(
 		event_type="file.generated",
 		resource_type="attachment",
 		resource_id=attachment.id,
+		conversation_id=message.conversation_id,project_id=message.conversation.project_id,
 		correlation_id=getattr(request.state, "request_id", str(uuid4())),
 	)
 	return {"attachment": attachment_payload(attachment), "created": True}

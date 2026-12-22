@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, Up
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, asc, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, contains_eager
 
 from app.auth.auth import get_current_user
 from app.core.config import settings
@@ -230,6 +230,7 @@ def create_approach(payload: ApproachPayload, user: User = Depends(get_current_u
 	except IntegrityError as error:
 		db.rollback()
 		raise AppError(409, "KNOWLEDGE_APPROACH_EXISTS", "Подход с таким названием уже существует") from error
+	record_activity_event(user_id=user.id,event_type='approach.created',resource_type='approach',resource_id=item.id)
 	return {"item": approach_payload(item)}
 
 
@@ -240,12 +241,15 @@ def rename_approach(approach_id: str, payload: ApproachPayload, user: User = Dep
 	item.slug = normalize_approach_slug(item.name)
 	if not item.slug:
 		raise AppError(422, "INVALID_APPROACH_NAME", "Введите название подхода")
+	changed = db.is_modified(item,include_collections=False)
 	item.updated_at = utc_now()
 	try:
 		db.commit()
 	except IntegrityError as error:
 		db.rollback()
 		raise AppError(409, "KNOWLEDGE_APPROACH_EXISTS", "Подход с таким названием уже существует") from error
+	if changed:
+		record_activity_event(user_id=user.id,event_type='approach.updated',resource_type='approach',resource_id=item.id)
 	return {"item": approach_payload(item)}
 
 
@@ -256,12 +260,15 @@ def delete_approach(approach_id: str, user: User = Depends(get_current_user), db
 		KnowledgeItem.user_id == user.id,
 		KnowledgeItem.approach_id == item.id,
 	)) or 0
+	changed = not linked or item.is_active
 	if linked:
 		item.is_active = False
 		item.updated_at = utc_now()
 	else:
 		db.delete(item)
 	db.commit()
+	if changed:
+		record_activity_event(user_id=user.id,event_type='approach.archived' if linked else 'approach.deleted',resource_type='approach',resource_id=approach_id)
 	return Response(status_code=204)
 
 
@@ -372,6 +379,7 @@ async def create_manual_knowledge_item(request: Request, payload: KnowledgeCreat
 		message = db.scalar(
 			select(Message)
 			.join(Conversation, Conversation.id == Message.conversation_id)
+			.options(contains_eager(Message.conversation))
 			.where(
 				Message.id == payload.source_message_id,
 				Message.role == "assistant",
@@ -430,6 +438,8 @@ async def create_manual_knowledge_item(request: Request, payload: KnowledgeCreat
 		event_type="knowledge.created",
 		resource_type="knowledge_item",
 		resource_id=item.id,
+		conversation_id=message.conversation_id if message is not None else None,
+		project_id=message.conversation.project_id if message is not None else None,
 		correlation_id=getattr(request.state, "request_id", None),
 	)
 	return {"item": knowledge_payload(item)}
@@ -585,6 +595,7 @@ async def save_attachment_to_knowledge(
 	attachment = db.scalar(
 		select(Attachment)
 		.join(Conversation, Conversation.id == Attachment.conversation_id)
+		.options(contains_eager(Attachment.conversation))
 		.where(Attachment.id == attachment_id, Conversation.user_id == user.id)
 	)
 	if attachment is None:
@@ -594,10 +605,14 @@ async def save_attachment_to_knowledge(
 		KnowledgeItem.source_file_id == attachment.id,
 	))
 	if existing is not None:
+		restored = existing.deleted_at is not None
 		if existing.deleted_at is not None:
 			existing.deleted_at = None
 			existing.updated_at = utc_now()
 		await _persist_attachment_copy(db, existing, attachment)
+		if restored:
+			record_activity_event(user_id=user.id,event_type='knowledge.restored',resource_type='knowledge_item',resource_id=existing.id,
+				conversation_id=attachment.conversation_id,project_id=attachment.conversation.project_id)
 		return {"item": knowledge_payload(existing), "created": False}
 	if not attachment.extracted_text.strip():
 		raise AppError(422, "EMPTY_KNOWLEDGE_FILE", "Пустой файл нельзя добавить в базу знаний")
@@ -644,12 +659,18 @@ async def save_attachment_to_knowledge(
 		))
 		if existing is None:
 			raise
+		restored = existing.deleted_at is not None
 		if existing.deleted_at is not None:
 			existing.deleted_at = None
 			existing.updated_at = utc_now()
 		await _persist_attachment_copy(db, existing, attachment)
+		if restored:
+			record_activity_event(user_id=user.id,event_type='knowledge.restored',resource_type='knowledge_item',resource_id=existing.id,
+				conversation_id=attachment.conversation_id,project_id=attachment.conversation.project_id)
 		return {"item": knowledge_payload(existing), "created": False}
 	await _persist_attachment_copy(db, item, attachment)
+	record_activity_event(user_id=user.id,event_type='knowledge.created',resource_type='knowledge_item',resource_id=item.id,
+		conversation_id=attachment.conversation_id,project_id=attachment.conversation.project_id)
 	return {"item": knowledge_payload(item), "created": True}
 
 
@@ -658,6 +679,7 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 	message = db.scalar(
 		select(Message)
 		.join(Conversation, Conversation.id == Message.conversation_id)
+		.options(contains_eager(Message.conversation))
 		.where(Message.id == message_id, Message.role == "assistant", Conversation.user_id == user.id)
 	)
 	if message is None:
@@ -668,6 +690,8 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 	items: list[KnowledgeItem] = []
 	message_title, message_content = split_markdown_title(message.content, "Сохранённый ответ")
 	message_item = db.scalar(select(KnowledgeItem).where(KnowledgeItem.user_id == user.id, KnowledgeItem.source_message_id == message.id))
+	changed = message_item is None or any((message_item.title != message_title[:255],message_item.content != message_content,
+		message_item.rating != rating.score,not message_item.is_active,message_item.deleted_at is not None))
 	if message_item is None:
 		message_item = KnowledgeItem(
 			user_id=user.id,
@@ -691,6 +715,7 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 	for attachment in message.attachments:
 		file_item = db.scalar(select(KnowledgeItem).where(KnowledgeItem.user_id == user.id, KnowledgeItem.source_file_id == attachment.id))
 		if file_item is None:
+			changed = True
 			file_item = KnowledgeItem(
 				user_id=user.id,
 				source_type="uploaded_file",
@@ -704,6 +729,7 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 			)
 			db.add(file_item)
 		else:
+			changed = changed or file_item.rating != rating.score or not file_item.is_active or file_item.deleted_at is not None
 			file_item.rating = rating.score
 			file_item.is_active = True
 			file_item.deleted_at = None
@@ -727,13 +753,15 @@ async def save_rated_message(request: Request, message_id: str, user: User = Dep
 			except Exception:
 				logger.exception("Rated Knowledge cleanup failed: storage_key=%s", storage_key)
 		raise
-	record_activity_event(
-		user_id=user.id,
-		event_type="knowledge.saved_from_message",
-		resource_type="message",
-		resource_id=message.id,
-		correlation_id=getattr(request.state, "request_id", None),
-	)
+	if changed:
+		record_activity_event(
+			user_id=user.id,
+			event_type="knowledge.saved_from_message",
+			resource_type="message",
+			resource_id=message.id,
+			conversation_id=message.conversation_id,project_id=message.conversation.project_id,
+			correlation_id=getattr(request.state, "request_id", None),
+		)
 	return {"items": [knowledge_payload(item) for item in items]}
 
 
@@ -864,6 +892,7 @@ async def empty_knowledge_trash(user: User = Depends(get_current_user), db: Sess
 		item = db.get(KnowledgeItem, item_id)
 		if item is not None:
 			await permanently_delete_knowledge_item(db, item)
+			record_activity_event(user_id=user.id,event_type='knowledge.purged',resource_type='knowledge_item',resource_id=item_id)
 	return Response(status_code=204)
 
 
@@ -877,6 +906,7 @@ async def permanently_delete_knowledge_item_endpoint(
 	if item.deleted_at is None:
 		raise AppError(409, "KNOWLEDGE_NOT_DELETED", "Сначала переместите запись в корзину")
 	await permanently_delete_knowledge_item(db, item)
+	record_activity_event(user_id=user.id,event_type='knowledge.purged',resource_type='knowledge_item',resource_id=item_id)
 	return Response(status_code=204)
 
 
@@ -924,6 +954,7 @@ async def update_knowledge_item(item_id: str, payload: KnowledgeUpdatePayload, u
 			item.approach = optional_owned_approach(db, payload.approach_id, user.id)
 		if "filters" in payload.model_fields_set:
 			item.item_metadata = merge_knowledge_filters(item.item_metadata, payload.filters)
+		changed = db.is_modified(item,include_collections=False)
 		item.updated_at = utc_now()
 		db.commit()
 	except Exception:
@@ -936,6 +967,8 @@ async def update_knowledge_item(item_id: str, payload: KnowledgeUpdatePayload, u
 			except Exception:
 				logger.exception("Knowledge text update cleanup failed: storage_key=%s", storage_key)
 		raise
+	if changed:
+		record_activity_event(user_id=user.id,event_type='knowledge.updated',resource_type='knowledge_item',resource_id=item_id)
 	if updates_file_content and previous_current_key and previous_current_key not in {item.storage_key, created_current_key}:
 		try:
 			await compensate([(storage, previous_current_key)])
@@ -1030,6 +1063,7 @@ async def update_knowledge_file(
 			except Exception:
 				logger.exception("Knowledge file update cleanup failed: storage_key=%s", storage_key)
 		raise
+	record_activity_event(user_id=user.id,event_type='knowledge.file_replaced',resource_type='knowledge_item',resource_id=item_id)
 	if previous_current_key and previous_current_key not in {item.storage_key, new_current_key}:
 		try:
 			await compensate([(storage, previous_current_key)])

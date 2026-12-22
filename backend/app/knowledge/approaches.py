@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.core.models import KnowledgeApproach, KnowledgeItem, User, utc_now
+from app.core.observability import record_activity_event
 
 
 router = APIRouter(prefix=f"{settings.api_prefix}/approaches", tags=["approaches"])
@@ -152,6 +153,7 @@ def create_approach(data: ApproachPayload, user: User = Depends(get_current_user
 	except IntegrityError as error:
 		db.rollback()
 		raise AppError(409, "KNOWLEDGE_APPROACH_EXISTS", "Подход с таким названием уже существует") from error
+	record_activity_event(user_id=user.id,event_type='approach.created',resource_type='approach',resource_id=item.id)
 	db.refresh(item)
 	return {"item": approach_payload(db, item)}
 
@@ -177,12 +179,15 @@ def update_approach(approach_id: str, data: ApproachPatch, user: User = Depends(
 		item.writing_guidelines = changes["writing_guidelines"]
 	if "example_knowledge_item_ids" in changes:
 		item.example_knowledge_item_ids = validate_examples(db, user.id, changes["example_knowledge_item_ids"])
+	changed = db.is_modified(item,include_collections=False)
 	item.updated_at = utc_now()
 	try:
 		db.commit()
 	except IntegrityError as error:
 		db.rollback()
 		raise AppError(409, "KNOWLEDGE_APPROACH_EXISTS", "Подход с таким названием уже существует") from error
+	if changed:
+		record_activity_event(user_id=user.id,event_type='approach.updated',resource_type='approach',resource_id=item.id)
 	return {"item": approach_payload(db, item)}
 
 
@@ -193,10 +198,13 @@ def delete_approach(approach_id: str, user: User = Depends(get_current_user), db
 		KnowledgeItem.user_id == user.id,
 		KnowledgeItem.approach_id == item.id,
 	)) or 0
+	changed = not linked or item.is_active
 	if linked:
 		item.is_active = False
 		item.updated_at = utc_now()
 	else:
 		db.delete(item)
 	db.commit()
+	if changed:
+		record_activity_event(user_id=user.id,event_type='approach.archived' if linked else 'approach.deleted',resource_type='approach',resource_id=approach_id)
 	return Response(status_code=204)
