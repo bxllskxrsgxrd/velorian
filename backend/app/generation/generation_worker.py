@@ -44,6 +44,7 @@ from app.chat.memory_tasks import MemoryJob, memory_task_manager
 from app.chat.memory_extractions import claim_memory_extraction, finish_memory_extraction
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, StructuredMemoryItem, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
+from app.core.diagnostic_context import DiagnosticContext, capture_context, diagnostic_scope
 
 
 logger = logging.getLogger("velorian")
@@ -345,6 +346,7 @@ class ChatGenerationSpec:
 	model: ChatModelSpec
 	task_type: AITaskType
 	prompt_version: str
+	diagnostic_context: DiagnosticContext | None = None
 
 
 @dataclass(frozen=True)
@@ -687,6 +689,14 @@ async def _stream_with_generation_timeouts(
 async def _execute_chat_generation(
 	spec: ChatGenerationSpec,
 	publish: GenerationPublisher,
+	cancel_status: Callable[[], GenerationRunStatus],
+) -> None:
+	with diagnostic_scope(spec.diagnostic_context or capture_context()):
+		await _execute_chat_generation_scoped(spec, publish, cancel_status)
+
+
+async def _execute_chat_generation_scoped(
+	spec: ChatGenerationSpec, publish: GenerationPublisher,
 	cancel_status: Callable[[], GenerationRunStatus],
 ) -> None:
 	try:

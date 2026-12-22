@@ -2,10 +2,11 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.chat.memory import MemorySource, should_extract_memory
 from app.core.observability import log_technical_event
+from app.core.diagnostic_context import DiagnosticContext, capture_context, diagnostic_scope
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class MemoryJob:
     correlation_id: str
     text: str
     source: MemorySource | None = None
+    diagnostic_context: DiagnosticContext | None = None
 
 
 MemoryProcessor = Callable[[MemoryJob], Awaitable[None]]
@@ -33,7 +35,7 @@ class MemoryTaskManager:
 
     @staticmethod
     def _log(event: str, job: MemoryJob, **fields):
-        with suppress(Exception):
+        with suppress(Exception), diagnostic_scope(job.diagnostic_context):
             log_technical_event('warning', event, run_id=job.run_id,
                 correlation_id=job.correlation_id, user_id=job.user_id, **fields)
 
@@ -47,6 +49,8 @@ class MemoryTaskManager:
             for job, _ in [*self._pending, *self._active.values()])
 
     def submit(self, job: MemoryJob, process: MemoryProcessor) -> bool:
+        if job.diagnostic_context is None:
+            job = replace(job, diagnostic_context=capture_context())
         if not should_extract_memory(job.text):
             return False
         if job.run_id in self._active or any(item.run_id == job.run_id for item, _ in self._pending):
@@ -69,6 +73,10 @@ class MemoryTaskManager:
             self._active[job.run_id] = (job, task)
 
     async def _run(self, job: MemoryJob, process: MemoryProcessor):
+        with diagnostic_scope(job.diagnostic_context):
+            await self._run_scoped(job, process)
+
+    async def _run_scoped(self, job: MemoryJob, process: MemoryProcessor):
         try:
             await process(job)
         except asyncio.CancelledError:

@@ -81,6 +81,7 @@ def _log_ai_usage(
 	from app.providers.paid_calls import consume_denied_event
 	if consume_denied_event(event_id):
 		return
+	event_id = event_id or str(uuid4())
 	usage = _normalize_ai_usage(value)
 	reasoning_effort_value = reasoning_effort or "none"
 	if usage is None:
@@ -117,6 +118,7 @@ def _log_ai_usage(
 	log_technical_event(
 		"info" if status == "success" else "warning",
 		"AI_USAGE",
+		usage_event_id=event_id,
 		correlation_id=correlation_id,
 		user_id=user_id,
 		purpose=purpose,
@@ -134,7 +136,7 @@ def _log_ai_usage(
 	persist = defer_ai_usage_event if defer_persistence else record_ai_usage_event
 	try:
 		persist(
-			event_id=event_id or str(uuid4()),
+			event_id=event_id,
 			user_id=user_id,
 			conversation_id=conversation_id,
 			correlation_id=correlation_id,
@@ -154,6 +156,7 @@ def _log_ai_usage(
 		log_technical_event(
 			"error",
 			"AI_USAGE_PERSIST_FAILED",
+			usage_event_id=event_id,
 			correlation_id=correlation_id,
 			user_id=user_id,
 			purpose=purpose,

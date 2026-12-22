@@ -78,15 +78,19 @@ def synthetic_event_policy(monkeypatch):
 	from app.core import observability
 	from app.core import event_catalog as catalog
 	policy_factory = observability._event_policy
+	trusted_identifiers = {"local-correlation", "run", "corr", "same-run", "shared-correlation",
+		"rotation-correlation", "safe-run-id", "log-fault"}
+	def trust(*identifiers):
+		trusted_identifiers.update(identifiers)
 	def policy():
 		original = policy_factory()
 		return replace(original, models=original.models | {"test-model", "provider-model", "usage-model", "unknown-model"},
 			prompt_versions=original.prompt_versions | {"chat:test"},
-			legacy_identifiers=frozenset({"local-correlation", "run", "corr", "same-run", "shared-correlation",
-				"rotation-correlation", "safe-run-id", "log-fault"}))
+			legacy_identifiers=frozenset(trusted_identifiers))
 	monkeypatch.setattr(observability, "_event_policy", policy)
 	# Unknown production events stay rejected; the rotation probe is registered in the test only.
 	spec = catalog.EventSpec("TEST_TECHNICAL_EVENT", "system", frozenset({"ERROR"}), frozenset({"error"}),
 		{"provider": catalog.PROVIDER, "model": catalog.FieldRule("model")}, "best_effort", "synthetic_rotation_probe",
 		error_codes=frozenset(f"E{n}" for n in range(20)))
 	monkeypatch.setattr(catalog, "EVENT_REGISTRY", {**catalog.EVENT_REGISTRY, spec.event_type: spec})
+	return trust

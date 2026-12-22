@@ -41,6 +41,7 @@ from app.generation.generation_tasks import GENERATION_EVENT_QUEUE_SIZE, Generat
 from app.generation.generation_worker import ChatGenerationSpec, _execute_chat_generation, _finalize_generation_in_thread, _run_generation_db
 from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Message, User, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
+from app.core.diagnostic_context import bind_entities, capture_context, contextualize_stream
 from app.knowledge.rag import estimate_tokens
 from app.core.rate_limit import rate_limiter
 from app.projects import locking
@@ -53,6 +54,12 @@ logger = logging.getLogger("velorian")
 
 def _request_id(request: Request) -> str:
 	return getattr(request.state, "request_id", str(uuid4()))
+
+
+def _bind_generation_diagnostics(request: Request | None, run: GenerationRun, project_id: str | None = None) -> None:
+	context = generation_task_manager.bind_diagnostic_context(run.id, run.user_id, run.conversation_id, project_id)
+	if request is not None:
+		request.state.diagnostic_context = context
 
 
 TITLE_PROMPT = """Create a short sidebar-style title for the user's first message.
@@ -247,7 +254,7 @@ def _generation_streaming_response(
 				correlation_id=correlation_id, subscription_type=subscription_type, close_reason=close_reason)
 
 	return StreamingResponse(
-		events(),
+		contextualize_stream(events(), capture_context()),
 		media_type="application/x-ndjson",
 		headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
 	)
@@ -409,6 +416,7 @@ async def reconnect_generation_stream(
 	assistant_message_id: str,
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
+	request: Request = None,
 ):
 	try:
 		run, assistant_message = _generation_scope(db, user_id=user.id, conversation_id=conversation_id,
@@ -420,6 +428,7 @@ async def reconnect_generation_stream(
 		async with generation_task_manager.serialize_request(user_id, key):
 			run, assistant_message = _generation_scope(db, user_id=user_id, conversation_id=conversation_id,
 				run_id=run_id, assistant_message_id=assistant_message_id)
+			_bind_generation_diagnostics(request, run)
 			if run.status in {GenerationRunStatus.QUEUED, GenerationRunStatus.RUNNING} and generation_task_manager.has_task(run.id):
 				queue, snapshot_event = generation_task_manager.subscribe_with_snapshot(run.id)
 				return _generation_streaming_response(run_id=run.id, queue=queue,
@@ -474,7 +483,7 @@ async def reconnect_generation_stream(
 			log_technical_event("info", "GENERATION_SUBSCRIPTION_CLOSED", run_id=run_id,
 				correlation_id=run.correlation_id, subscription_type="reconnect", close_reason=close_reason)
 	return StreamingResponse(
-		terminal_snapshot(),
+		contextualize_stream(terminal_snapshot(), capture_context()),
 		media_type="application/x-ndjson",
 		headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
 	)
@@ -501,6 +510,7 @@ async def stream_chat(
 		async with generation_task_manager.serialize_request(user_id, key):
 			conversation = _owned_conversation(db, conversation_id, user_id)
 			project_id = conversation.project_id
+			request.state.diagnostic_context = bind_entities(user_id=user_id, conversation_id=conversation.id, project_id=project_id)
 			with ExitStack() as preparation:
 				async with locking.project_transaction(db, user_id, project_id):
 					existing = get_generation_run_by_idempotency_key(user_id=user_id, idempotency_key=key)
@@ -547,6 +557,7 @@ async def _start_chat(
 	if existing_run is not None:
 		if existing_run.conversation_id != conversation.id:
 			raise AppError(409, "GENERATION_IDEMPOTENCY_CONFLICT", "Идентификатор запроса уже используется")
+		_bind_generation_diagnostics(request, existing_run, conversation.project_id)
 		return _existing_generation_response(run=existing_run, conversation=conversation, db=db)
 	if web_search and search_mode == "none":
 		search_mode = "web"
@@ -735,6 +746,7 @@ async def _start_chat(
 			db=db,
 		)
 		db.commit()
+	_bind_generation_diagnostics(request, generation_run, conversation.project_id)
 	if not retry_message_id and not edit_message_id and (files or automatic_paste is not None):
 		defer_activity_event(
 			user_id=user.id,
@@ -860,6 +872,7 @@ async def _start_chat(
 		model=chat_model,
 		task_type=task_type,
 		prompt_version=prompt_version,
+		diagnostic_context=capture_context(),
 	)
 	db.expunge_all()
 	db.rollback()
@@ -888,10 +901,12 @@ async def stop_message_generation(
 	message_id: str,
 	user: User = Depends(get_current_user),
 	db: Session = Depends(get_db),
+	request: Request = None,
 ):
 	run = get_generation_run_by_assistant_message(user_id=user.id, assistant_message_id=message_id)
 	if run is None:
 		raise AppError(404, "GENERATION_NOT_FOUND", "Активная генерация не найдена")
+	_bind_generation_diagnostics(request, run)
 	user_id, conversation_id = user.id, run.conversation_id
 	db.rollback()
 	async with generation_task_manager.serialize_conversation(user_id, conversation_id):

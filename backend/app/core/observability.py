@@ -26,6 +26,7 @@ from app.core.event_contracts import (
 	sanitize_legacy_event, serialize_event,
 )
 from app.core.event_catalog import EXCEPTION_NAMES, RUNTIME_LOGGERS
+from app.core import diagnostic_context as diagnostics
 
 
 TECHNICAL_EVENTS = Counter("velorian_technical_events_total", "Structured operational events", ["event", "level"])
@@ -72,6 +73,11 @@ class SafeProductionFormatter(logging.Formatter):
 							{key: value for key, value in data.items() if key not in {"level", "event"}}, policy=policy)
 						if checked is not None:
 							payload.update(checked)
+							if "diagnostic" in data:
+								envelope = parse_event(data["diagnostic"], policy=policy)
+								if envelope.event_type != checked["event"] or envelope.level != checked["level"]:
+									raise ValueError("diagnostic_projection")
+								payload["diagnostic"] = json.loads(serialize_event(envelope, policy=policy))
 							if "correlation_id" in payload:
 								payload["correlation_id"] = diagnostic_id(payload["correlation_id"])
 			if record.exc_info and record.exc_info[0].__name__ in EXCEPTION_NAMES:
@@ -133,8 +139,24 @@ def log_technical_event(level: str, event: str, **fields: object) -> None:
 	try:
 		if type(level) is not str:
 			return
-		payload = sanitize_legacy_event(level.upper(), event, {**fields, "timestamp": utc_now().isoformat()}, policy=_event_policy())
+		policy = _event_policy()
+		payload = sanitize_legacy_event(level.upper(), event, {**fields, "timestamp": utc_now().isoformat()}, policy=policy)
 		if payload is None:
+			return
+		links = diagnostics.event_links()
+		if links is not None:
+			from app.core.event_catalog import EVENT_REGISTRY
+			spec = EVENT_REGISTRY[event]
+			# Existing kwargs/SQL correlation values retain their legacy meaning. Only
+			# the server-owned context supplies operation/request/entity links for v1.
+			if "usage_event_id" in payload:
+				links["usage_event_id"] = payload["usage_event_id"]
+			envelope = build_event(event, level=payload["level"], policy=policy, **links,
+				status=payload.get("status"), error_code=payload.get("error_code"),
+				metadata={key: value for key, value in payload.items() if key in spec.metadata})
+			payload["diagnostic"] = json.loads(serialize_event(envelope, policy=policy))
+		encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+		if len(encoded.encode("utf-8")) > MAX_EVENT_BYTES:
 			return
 		try:
 			# Only the finite registry/level vocabulary reaches Prometheus labels.
@@ -142,7 +164,9 @@ def log_technical_event(level: str, event: str, **fields: object) -> None:
 		except Exception:
 			pass
 		log_method = getattr(structured_logger, payload["level"].lower())
-		log_method(json.dumps(payload, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")))
+		log_method(encoded)
+		if links is not None and structured_logger.isEnabledFor(logging.getLevelName(payload["level"])):
+			diagnostics.event_submitted(envelope.event_id)
 	except Exception:
 		# Diagnostic IO must never replace the generation error or break finalization.
 		pass
@@ -259,6 +283,7 @@ def record_ai_usage_event(
 			log_technical_event(
 				"error",
 				"AI_USAGE_PERSIST_FAILED",
+				usage_event_id=event_id,
 				correlation_id=correlation_id,
 				user_id=user_id,
 				purpose=purpose,
@@ -305,18 +330,24 @@ def record_activity_event(
 
 
 def _defer(callback: Callable[..., object], **kwargs: object) -> None:
+	context = diagnostics.capture_context()
+	def write():
+		with diagnostics.diagnostic_scope(context):
+			return callback(**kwargs)
 	try:
 		loop = asyncio.get_running_loop()
 	except RuntimeError:
-		callback(**kwargs)
+		write()
 		return
-	task = loop.create_task(asyncio.to_thread(callback, **kwargs))
+	task = loop.create_task(asyncio.to_thread(write))
 	_pending_writes.add(task)
 	task.add_done_callback(_pending_writes.discard)
 
 
 def defer_ai_usage_event(**kwargs: object) -> None:
-	_defer(record_ai_usage_event, **kwargs)
+	with diagnostics.diagnostic_scope(diagnostics.capture_context()):
+		diagnostics.bind_entities(usage_event_id=kwargs.get("event_id"))
+		_defer(record_ai_usage_event, **kwargs)
 
 
 def defer_activity_event(**kwargs: object) -> None:

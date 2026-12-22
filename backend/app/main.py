@@ -29,6 +29,7 @@ from app.chat.conversation_routes import router as conversation_router
 from app.chat.conversations import message_payload as _message_payload, permanently_delete_conversation
 from app.auth.csrf import verify_csrf
 from app.core.database import SessionLocal, engine, get_db, init_database
+from app.core.diagnostic_context import DiagnosticContext, diagnostic_scope
 from app.core.errors import AppError
 from app.generation.generation_runs import interrupt_orphaned_generation_runs
 from app.generation.generation_routes import router as generation_router
@@ -175,6 +176,12 @@ app.add_middleware(
 
 @app.middleware("http")
 async def observability_middleware(request: Request, call_next):
+	with diagnostic_scope(DiagnosticContext.for_request()) as context:
+		request.state.diagnostic_context = context
+		return await _observability_http(request, call_next)
+
+
+async def _observability_http(request: Request, call_next):
 	request.state.request_id = request.headers.get("X-Request-ID") or str(uuid4())
 	started = time.perf_counter()
 	status_code = 500
@@ -207,14 +214,15 @@ async def observability_middleware(request: Request, call_next):
 			"statusCode": status_code,
 			"durationMs": duration_ms,
 		}, ensure_ascii=False))
-		log_technical_event(
-			"info" if status_code < 500 else "error",
-			"HTTP_REQUEST",
-			correlation_id=diagnostic_id(_request_id(request)),
-			endpoint=route_path,
-			status=str(status_code),
-			latency_ms=duration_ms,
-		)
+		with diagnostic_scope(request.state.diagnostic_context):
+			log_technical_event(
+				"info" if status_code < 500 else "error",
+				"HTTP_REQUEST",
+				correlation_id=diagnostic_id(_request_id(request)),
+				endpoint=route_path,
+				status=str(status_code),
+				latency_ms=duration_ms,
+			)
 
 
 @app.exception_handler(AppError)
@@ -282,14 +290,15 @@ async def unexpected_error_handler(request: Request, error: Exception):
 	else:
 		diagnostic["cause"] = str(error)
 		logger.exception(json.dumps(diagnostic, ensure_ascii=False))
-	log_technical_event(
-		"error",
-		"UNHANDLED_REQUEST_ERROR",
-		correlation_id=diagnostic_id(_request_id(request)),
-		endpoint=getattr(request.scope.get("route"), "path", "unmatched"),
-		status="error",
-		error_code=type(error).__name__,
-	)
+	with diagnostic_scope(getattr(request.state, "diagnostic_context", None)):
+		log_technical_event(
+			"error",
+			"UNHANDLED_REQUEST_ERROR",
+			correlation_id=diagnostic_id(_request_id(request)),
+			endpoint=getattr(request.scope.get("route"), "path", "unmatched"),
+			status="error",
+			error_code=type(error).__name__,
+		)
 	return JSONResponse(status_code=500, content=_error_payload("INTERNAL_ERROR", "Внутренняя ошибка сервера", _request_id(request)))
 
 

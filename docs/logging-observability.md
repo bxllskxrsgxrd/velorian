@@ -1,8 +1,10 @@
-# Logging & Observability — LOG.0 / LOG.1
+# Logging & Observability — LOG.0 / LOG.1 / LOG.1.1
 
 ## Статус и границы
 
 LOG.0 — диагностика и согласованное направление развития; LOG.1 — контракт и privacy-граница.
+LOG.1.1 добавляет передачу серверного диагностического контекста; исходная ревизия этапа
+`9a35cbb16190814216c3dda3fdda1cecd66daef2`, та же ветка `feat/logging-observability`.
 Исходная ревизия LOG.1: `47b0ca8e3412a75c751d572193c6c49f09b18b38`, ветка `feat/logging-observability`.
 Это основа последующей инструментализации, а не реализация Generation Timeline или полного Security Audit.
 
@@ -101,11 +103,14 @@ correlation_id v1 — серверный ID логической операци�
 generation_run_id идентифицирует генерацию, usage_event_id — конкретную AI usage запись,
 parent_event_id — причинного предшественника, sequence — только локальный порядок.
 Нельзя объединять операции разных пользователей по входному клиентскому заголовку.
-Полноценная передача этих связей через middleware, worker и MemoryJob отложена в LOG.1.1.
+Передача этих связей через middleware, worker и MemoryJob реализована в LOG.1.1; lifecycle и ограничения
+долговременного восстановления описаны ниже.
 
 Существующий `log_technical_event(level, event, **fields)` продолжает выдавать плоскую историческую
 проекцию **v0** (`event`, `timestamp`, `run_id`, остальные прежние поля). Она проверяется тем же registry,
-но не переименовывается в v1 и не получает выдуманный event_id или новые связи.
+но не переименовывается в v1 и не получает выдуманные связи. Начиная с LOG.1.1 при наличии серверного
+контекста к ней добавляется вложенный envelope `diagnostic` v1 с собственным event_id и подтверждёнными
+связями. Одна строка — одно событие с совместимой legacy-проекцией, один logger и прежние handlers.
 Старый timestamp не объявляется recorded_at. Отсутствие значения остаётся отсутствием.
 Никакие старые поля в PostgreSQL, profile/admin projections или роли не переинтерпретируются.
 В частности, user_id старой ActivityEvent admin.role_changed обозначает актёра; это не новый owner/subject.
@@ -215,7 +220,8 @@ metadata содержит только четыре указанных безо�
 
 | Этап | Задача |
 | --- | --- |
-| LOG.1.1 | Передача новых server operation/request/run/usage/parent связей через HTTP, worker, MemoryJob; без изменения idempotency/budget semantics |
+| LOG.1.1 | Реализована передача server operation/request/run/usage/parent связей через HTTP, worker, MemoryJob; без изменения idempotency/budget semantics |
+| LOG.2.1 | Nullable серверные диагностические связи в SQL для долговременного восстановления, без переопределения исторических correlation_id |
 | LOG.2 | User Activity и полный Security Audit, необходимые миграции и атомарность критических изменений |
 | LOG.3 | Agent milestones для context/files/RAG/Memory, bounded instrumentation, без содержимого и лишних AI-вызовов |
 | LOG.4 | Generation Timeline: причинные связи, provider/request TTFT, commit/handoff/terminal; не путать HTTP 200 и успешный stream, publication и receipt |
@@ -223,8 +229,9 @@ metadata содержит только четыре указанных безо�
 | LOG.6 | Bounded writers/batching, учёт потерь и shutdown, retention/cleanup/quotas/rotation; раннюю часть writer делать до массовой инструментализации |
 | LOG.7 | Комплексная приёмка, privacy/failure/performance проверки на изолированном стенде |
 
-Сейчас не выполняются эти этапы, полные backend/PostgreSQL/S3/frontend/Docker/browser/load проверки
-и проверка реальной инфраструктуры. Успех LOG.1 не является разрешением на deployment или допуск Alpha.
+За пределами выполненного LOG.1.1 остаются последующие этапы, полные backend/PostgreSQL/S3/frontend/Docker/
+browser/load проверки и проверка реальной инфраструктуры. Успех LOG не является разрешением на deployment
+или допуск Alpha.
 
 ## Проверки LOG.1
 
@@ -259,4 +266,149 @@ PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q \
 
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
 В рамках LOG.1 блокеров не выявлено; ограничения физической доставки, retention, полного аудита и
-передачи v1-связей остаются границами последующих этапов. Контракт готов для LOG.1.1.
+долговременного хранения v1-связей остаются границами последующих этапов. Результаты LOG.1.1 приведены ниже.
+
+## LOG.1.1 — серверный контекст
+
+`backend/app/core/diagnostic_context.py` содержит frozen DiagnosticContext и два ContextVar: текущие
+неизменяемые связи и локальный immutable cursor. Глобального изменяемого current request нет.
+Контекст содержит только проверенные UUID: operation/request, owner, run/conversation/project, usage,
+parent и instance. Он не содержит HTTP Request, SQLAlchemy Session, содержимого сообщений или ресурсов IO.
+Диагностические ID не участвуют в проверке прав и не используются как ключи бизнес-операций.
+
+| Идентификатор | Создание и передача LOG.1.1 |
+| --- | --- |
+| correlation_id | Новый UUIDv4 middleware для новой логической операции; не X-Request-ID и не его hash |
+| request_id | Отдельный UUIDv4 каждого HTTP-запроса, включая Stop, reconnect и повторную доставку |
+| generation_run_id | Связь добавляется только после существующей проверки/создания GenerationRun; до этого null |
+| usage_event_id | Тот же UUID конкретной существующей платной попытки, который используется AIUsageEvent; отдельный для compact retry |
+| event_id | Новый server UUIDv4 каждого отправленного envelope v1 |
+| parent_event_id | Предыдущее успешно переданное logger событие текущего локального пути или наблюдаемый предшественник при передаче задачи; иначе null |
+| sequence | Локальный счётчик диагностических событий; не NDJSON/delta sequence и не глобальный порядок |
+| instance_id | UUID текущего Python-процесса из контракта LOG.1; после перезапуска другой |
+
+X-Request-ID сохраняет прежнюю генерацию/отражение, остаётся в HTTP/NDJSON и исторических SQL-полях.
+Ключи идемпотентности и бюджетов вычисляются из прежних входов. Ни middleware, ни logger не подставляют
+в них новые diagnostic ID. Даже клиентский UUID не принимается как внутренний operation/request ID.
+Внешняя legacy correlation_id и `diagnostic.correlation_id` имеют разные, явно разделённые значения.
+
+### Lifecycle и границы задач
+
+Middleware входит в diagnostic_scope, сохраняет снимок в request.state только для завершения текущего
+HTTP и всегда сбрасывает ContextVar в finally — при успехе, исключении и cancellation.
+После подтверждённой привязки GenerationRun endpoint обновляет только этот request-scoped снимок.
+HTTP_REQUEST сохраняет прежнюю семантику времени до заголовков, не длительность всей генерации/доставки.
+Обработчик неожиданной ошибки может восстановить безопасный снимок из request.state, затем также его сбрасывает.
+
+При подготовке запроса ContextVar доступен существующим prepare attachments/documents, Context Builder,
+Memory Retrieval, KB/RAG и Branch Summary. AnyIO и asyncio.to_thread копируют его в рабочий поток.
+Новых вызовов этих функций, событий на streaming delta, запросов БД или AI-вызовов ради корреляции нет.
+Branch Summary, title, document/file AI и Memory Extraction получают свой usage ID через существующий
+paid completion boundary. Groq/Gemini streaming получают отдельный ID на каждую попытку. AI_USAGE выводит
+этот же ID, включая вспомогательные вызовы до появления GenerationRun, но SQL correlation_id не меняется.
+Deferred запись AI Usage захватывает именно её usage_event_id, даже когда scope платного completion уже
+завершён; ошибки синхронного/deferred сохранения также сохраняют этот ID в диагностике.
+
+ChatGenerationSpec, GenerationTaskManager и MemoryJob передают неизменяемые снимки явно.
+В GenerationTaskManager worker запускается в собственной области; disconnect лишь закрывает подписку.
+Stop/reconnect не меняют context уже работающего исполнителя. Отдельные deferred SQL writes также
+получают снимок и собственную область; механизм физической записи остался прежним.
+
+MemoryJob захватывает контекст при submit, а не при последующем pump. Каждый запуск/ошибка/shutdown
+использует именно его область. Задание без контекста явно очищает унаследованное значение предыдущего
+задания. Тот же root/request/run сохраняется при извлечении Memory после публикации done; отдельный
+usage ID относится к Memory AI. Существующее ожидание done, FIFO и durable receipt не меняются.
+
+Timeout-драйвер генерации создаёт новую asyncio.Task на каждый anext и отдельную cleanup task.
+Поэтому contextualize_stream устанавливает контекст только на время конкретного anext/aclose,
+сбрасывает его **до yield**, а локальный cursor хранит в самом итераторе. ContextVar token не пересекает
+границы задач. Это действует и для подписки, и для Groq/Gemini, в том числе при отмене/ошибке/закрытии.
+
+Снимок дочерней задачи может ссылаться на наблюдаемое событие родителя. Отправка logger не доказывает
+durable commit: recorded_at остаётся null. Неудачная/отброшенная запись не становится новым parent.
+Независимые дочерние задачи/потоки могут иметь одинаковые sequence; это не total order даже при одинаковом
+request_id. Между перезапусками порядок не восстанавливается. Финансовые и NDJSON sequence не затронуты.
+
+### Повторная доставка, retry/edit, reconnect и Stop
+
+После существующих DB-проверок владельца и scope GenerationTaskManager связывает текущую доставку с run.
+Активный worker хранит собственный context. Для завершённых/preflight runs manager хранит не более
+1024 диагностических снимков с вытеснением старых; это cache, не новый источник истины или механизм очереди.
+Cache не участвует в авторизации, admission, deduplication или принятии решения о запуске AI.
+
+При известном снимке повторная идемпотентная доставка/reconnect/Stop сохраняет root и получает свежий
+request_id текущего HTTP. Новый пользовательский retry/edit с новым существующим idempotency key создаёт
+свою логическую операцию; внутренний compact retry сохраняет root и получает другой usage_event_id.
+Связь run-owner-conversation проверяется до повторного использования root. Контекст другой области не
+заимствуется. HTTP Request и Session не переносятся в worker ради диагностических данных.
+
+После перезапуска, вытеснения cache или для исторического run исходный серверный root **неизвестен**.
+Текущий HTTP получает новый root с подтверждённым generation_run_id и nullable parent; это частичный
+trace текущей доставки, не восстановленная исходная операция. Не выводить root из старого SQL correlation_id,
+клиентского заголовка или бюджетного ключа; не повторять AI для восстановления. Наличие run-связи не
+означает полноту timeline. Никакой root не возвращается в API и не даёт доступ к чужим ресурсам.
+
+### Формат и privacy
+
+В legacy JSONL при наличии контекста появляется `diagnostic` — целый валидированный envelope v1.
+Его metadata повторяет только уже разрешённые для типа безопасные поля; корневые legacy поля сохраняют
+значение и имена. Исторический run_id не считается сам по себе подтверждённой v1-связью: например, при
+ошибке БД до scope validation `diagnostic.generation_run_id` может оставаться null.
+События вне нового контекста сохраняют v0; standalone serialize_event(v1) также поддерживается.
+
+Production formatter проверяет вложенный envelope повторно и сверяет тип/уровень с legacy-проекцией.
+Произвольные поля/секреты нельзя протащить через diagnostic. Сохранены 4 KiB metadata и **8 KiB всей
+итоговой строки**, включая обе проекции. При превышении строка безопасно отбрасывается без усечения,
+исходный payload не выводится. Потери по-прежнему best effort, bounded writers не добавлены.
+Registry остаётся из 67 типов; в Prometheus labels остаются только зарегистрированные event/level пары.
+Нет расширения profile/activity, административных API, OpenAPI или NDJSON.
+
+### Требования LOG.2.1 — без миграций LOG.1.1
+
+- Добавить nullable серверные diagnostic_correlation_id и origin_request_id к GenerationRun, при необходимости
+  origin_instance_id/causal event reference; существующий correlation_id с прежним API-значением сохранить.
+  Новые runs фиксировать вместе с существующей транзакцией; исторические значения не выдумывать.
+- AIUsageEvent связать nullable generation_run_id и серверными diagnostic_correlation_id/request_id,
+  сохранив id как существующий usage_event_id, расчёты стоимости и nullable tokens. Не переносить новые
+  diagnostic ID в ledger identity, уникальные budget keys и idempotency constraints.
+- Для будущих Activity/Security/Agent records предусмотреть versioned envelope links и timestamps с
+  соответствующей гарантией записи. Нужны индексы для ограниченных серверных readers; legacy SQL projections
+  не расширять автоматически и владельца по diagnostic ID не определять.
+- Root после restart восстанавливать только из новых проверенных серверных полей. Parent/sequence и
+  recorded_at восстанавливать только из фактически сохранённых событий, без фиктивного backfill.
+
+### Проверки LOG.1.1
+
+Новые тесты используют синтетические данные, изолированную SQLite и mock providers. Отдельные регрессии
+подтверждены красными до реализации: отсутствие HTTP envelope и ContextVar token, пересекающий anext tasks.
+Проверены preflight/main/auxiliary usage, replay/retry/edit/compact, Stop/reconnect/disconnect, Memory после done,
+параллельные HTTP разных пользователей и диалогов одного владельца, AnyIO/deferred writes, последовательные
+queue jobs, errors/cancellation, eviction/restart fallback, privacy и размер полной строки.
+Итоговый профильный запуск: **376 passed in 14.29s**, exit 0, без предупреждений. Перед ним расширенный
+набор выявил три незарегистрированных synthetic legacy ID в independent generation тестах. Их значения
+разрешены только явно вызываемой тестовой фикстурой; все прежние assertions сохранены, production policy
+не расширялась. Последняя red/green регрессия дополнительно закрыла передачу конкретного usage_event_id
+в deferred SQL write после завершения caller scope. Повторный запуск ниже включает все эти исправления.
+
+```bash
+cd backend
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q --tb=short --show-capture=no \
+  tests/test_diagnostic_context.py tests/test_event_contracts.py tests/test_observability.py \
+  tests/test_runtime_health.py tests/test_groq_diagnostics.py tests/test_generation_diagnostics.py \
+  tests/test_generation_runs.py tests/test_independent_generations.py tests/test_generation_reconnect.py \
+  tests/test_generation_persistence.py tests/test_generation_orphan_recovery.py tests/test_project_generations.py \
+  tests/test_memory_tasks.py tests/test_memory_extraction.py tests/test_memory_io.py \
+  tests/test_memory_concurrency.py tests/test_memory_durable.py tests/test_ai_controls.py tests/test_ai_budget.py \
+  tests/test_backend_contracts.py \
+  tests/test_api.py::test_retries_rejected_history_with_compact_context \
+  tests/test_api.py::test_branch_summary_contains_only_evicted_active_history \
+  tests/test_api.py::test_branch_summary_metrics_follow_server_flags_and_log_completion_details \
+  tests/test_api.py::test_branch_summary_growth_warning_does_not_reject_completed_summary \
+  tests/test_api.py::test_branch_summary_rejects_length_finish_reason_but_keeps_metrics \
+  tests/test_api.py::test_chat_context_builder_logs_context_token_breakdown
+```
+
+`git diff --check` пройден. Это профильный набор, не полный backend suite. PostgreSQL/S3, frontend,
+Docker, browser/load и реальные AI/БД/журналы не использовались. Применены skill-router, Software Architecture,
+TDD и Verification Before Completion. Блокеров LOG.1.1 в проверенном объёме не выявлено. К LOG.1.2 готово;
+этап не начат. Долговременное восстановление исходного root требует LOG.2.1, как описано выше.

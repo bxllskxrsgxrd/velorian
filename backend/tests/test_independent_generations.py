@@ -531,9 +531,10 @@ def test_competing_terminal_finalizations_have_one_winner(
 		assert message.request_id == "winner-request"
 
 
-def test_finalization_failure_is_logged_safely(authenticated_client, monkeypatch, caplog):
+def test_finalization_failure_is_logged_safely(authenticated_client, monkeypatch, caplog, synthetic_event_policy):
 
 	ids = _seed_generation(authenticated_client, title="Finalization diagnostics")
+	synthetic_event_policy("finalization-correlation")
 	caplog.set_level("INFO", logger="velorian.observability")
 
 	def fail_finalization(**_kwargs):
@@ -734,10 +735,11 @@ def test_independent_chats_generate_in_parallel(authenticated_client, monkeypatc
 		assert {run.status for run in runs} == {GenerationRunStatus.COMPLETED}
 
 
-def test_graceful_shutdown_interrupts_managed_task(authenticated_client, monkeypatch, caplog):
+def test_graceful_shutdown_interrupts_managed_task(authenticated_client, monkeypatch, caplog, synthetic_event_policy):
 
 	caplog.set_level("INFO", logger="velorian.observability")
 	ids = _seed_generation(authenticated_client)
+	synthetic_event_policy(_spec(ids).request_id)
 	provider_waiting = asyncio.Event()
 
 	async def blocked_deltas(*_args, **_kwargs):
@@ -850,9 +852,10 @@ def test_reconnect_snapshot_then_new_deltas_supports_multiple_subscribers(authen
 	assert provider_calls == 1
 
 
-def test_queue_overflow_replaces_missing_events_with_fresh_snapshot(monkeypatch, caplog):
+def test_queue_overflow_replaces_missing_events_with_fresh_snapshot(monkeypatch, caplog, synthetic_event_policy):
 
 	monkeypatch.setattr(generation_tasks, "GENERATION_EVENT_QUEUE_SIZE", 2)
+	synthetic_event_policy("overflow-run")
 	manager = generation_tasks.GenerationTaskManager()
 
 	async def worker(publish, _cancel_status):

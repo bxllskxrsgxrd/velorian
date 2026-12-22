@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from app.core.errors import AppError
 from app.core.database import SessionLocal
 from app.core.models import GenerationRun, GenerationRunStatus
 from app.core.observability import log_technical_event
+from app.core.diagnostic_context import DiagnosticContext, bind_entities, capture_context, current_context, diagnostic_scope
 
 
 logger = logging.getLogger("velorian")
@@ -57,6 +59,7 @@ class _ManagedGeneration:
 	error_code: str | None = None
 	request_id: str | None = None
 	overflow_reported: bool = False
+	diagnostic_context: DiagnosticContext | None = None
 
 
 @dataclass(eq=False)
@@ -73,6 +76,32 @@ class GenerationTaskManager:
 		self._admissions: set[_GenerationAdmission] = set()
 		self._request_locks: dict[tuple[str, str], _GenerationRequestLock] = {}
 		self._preparing_conversations: set[tuple[str, str]] = set()
+		# Bounded diagnostic receipts only; never used to authorize, deduplicate or restart work.
+		self._diagnostic_contexts: OrderedDict[str, DiagnosticContext] = OrderedDict()
+
+	def bind_diagnostic_context(self, run_id: str, user_id: str, conversation_id: str,
+		project_id: str | None = None) -> DiagnosticContext | None:
+		"""Call only after the existing DB ownership/scope checks, with confirmed server IDs."""
+		current = current_context()
+		if current is None:
+			return None
+		managed = self._active.get(run_id)
+		previous = (managed.diagnostic_context if managed else None) or self._diagnostic_contexts.get(run_id)
+		same_scope = previous is not None and previous.user_id == user_id and previous.conversation_id in {None, conversation_id}
+		context = bind_entities(correlation_id=previous.correlation_id if same_scope else current.correlation_id,
+			generation_run_id=run_id, user_id=user_id, conversation_id=conversation_id,
+			project_id=project_id if project_id is not None else previous.project_id if same_scope else None)
+		if previous is None or same_scope:
+			self._remember_diagnostic_context(run_id, context)
+		return context
+
+	def _remember_diagnostic_context(self, run_id: str, context: DiagnosticContext | None) -> None:
+		if context is None:
+			return
+		self._diagnostic_contexts[run_id] = context
+		self._diagnostic_contexts.move_to_end(run_id)
+		while len(self._diagnostic_contexts) > 1024:
+			self._diagnostic_contexts.popitem(last=False)
 
 	@contextmanager
 	def admit(self, user_id: str):
@@ -161,9 +190,10 @@ class GenerationTaskManager:
 		if managed.overflow_reported:
 			return
 		managed.overflow_reported = True
-		log_technical_event("warning", "GENERATION_SUBSCRIBER_OVERFLOW", run_id=run_id,
-			correlation_id=managed.request_id, sequence=managed.sequence,
-			partial_chars=len(managed.content))
+		with diagnostic_scope(managed.diagnostic_context):
+			log_technical_event("warning", "GENERATION_SUBSCRIBER_OVERFLOW", run_id=run_id,
+				correlation_id=managed.request_id, sequence=managed.sequence,
+				partial_chars=len(managed.content))
 
 	def _publish(self, run_id: str, event: GenerationEvent) -> None:
 		managed = self._active.get(run_id)
@@ -228,10 +258,17 @@ class GenerationTaskManager:
 		managed = self._active.get(run_id)
 		if managed is not None:
 			return self.subscribe(run_id)
-		managed = _ManagedGeneration(assistant_message_id=assistant_message_id, request_id=request_id)
+		context = capture_context()
+		managed = _ManagedGeneration(assistant_message_id=assistant_message_id, request_id=request_id,
+			diagnostic_context=context)
+		self._remember_diagnostic_context(run_id, context)
 		queue: asyncio.Queue[GenerationEvent] = asyncio.Queue(maxsize=GENERATION_EVENT_QUEUE_SIZE)
 		managed.subscribers.add(queue)
 		self._active[run_id] = managed
+
+		async def run_scoped() -> None:
+			with diagnostic_scope(context):
+				await run()
 
 		async def run() -> None:
 			try:
@@ -245,7 +282,7 @@ class GenerationTaskManager:
 				if not managed.subscribers:
 					self._active.pop(run_id, None)
 
-		managed.task = asyncio.create_task(run(), name=f"generation:{run_id}")
+		managed.task = asyncio.create_task(run_scoped(), name=f"generation:{run_id}")
 		if admission is not None:
 			admission.transferred = True
 			managed.task.add_done_callback(lambda _task: self._admissions.discard(admission))
@@ -295,9 +332,10 @@ class GenerationTaskManager:
 		for run_id, managed in tuple(self._active.items()):
 			if managed.task is None or managed.task.done():
 				continue
-			log_technical_event("warning", "GENERATION_SHUTDOWN_REQUESTED", run_id=run_id,
-				correlation_id=managed.request_id, sequence=managed.sequence,
-				partial_chars=len(managed.content), error_stage="shutdown")
+			with diagnostic_scope(managed.diagnostic_context):
+				log_technical_event("warning", "GENERATION_SHUTDOWN_REQUESTED", run_id=run_id,
+					correlation_id=managed.request_id, sequence=managed.sequence,
+					partial_chars=len(managed.content), error_stage="shutdown")
 			managed.cancel_status = GenerationRunStatus.INTERRUPTED
 			managed.task.cancel()
 			tasks.append(managed.task)

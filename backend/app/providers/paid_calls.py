@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.core.database import engine
 from app.core.observability import estimate_ai_cost_usd
 from app.providers.ai_budget import AIPolicyError, BudgetLedger, money_units
+from app.core.diagnostic_context import diagnostic_completion
 
 _denied_event = ContextVar('ai_denied_usage_event', default=None)
 
@@ -110,6 +111,7 @@ async def finish(permit, usage):
     await budget_db(partial(permit.ledger.finalize, permit.key, cost))
 
 
+@diagnostic_completion
 async def completion(create, options, *, user_id, correlation_id, purpose, event_id, attempt='full'):
     from app.providers.ai_usage import _normalize_ai_usage
     permit = await begin(options=options, user_id=user_id, correlation_id=correlation_id,

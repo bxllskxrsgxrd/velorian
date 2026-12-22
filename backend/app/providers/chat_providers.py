@@ -9,7 +9,6 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
 
 import httpx
 from google import genai
@@ -26,6 +25,7 @@ from app.core.config import settings
 from app.core.errors import AppError
 from app.providers.groq_diagnostics import log_compact_fallback_result, log_groq_api_error, provider_request_id
 from app.core.observability import log_technical_event
+from app.core.diagnostic_context import attempt_usage_id, diagnostic_attempt_stream
 from app.knowledge.rag import estimate_tokens
 
 if TYPE_CHECKING:
@@ -377,6 +377,7 @@ async def _close_groq_response(stream, primary_error: BaseException | None) -> N
 		# Cleanup cannot replace the original provider error, cancellation or exit.
 
 
+@diagnostic_attempt_stream
 async def _stream_groq_deltas(
 	messages: list[dict[str, str]],
 	user_id: str,
@@ -394,7 +395,7 @@ async def _stream_groq_deltas(
 ) -> AsyncIterator[str]:
 	kwargs = providers.chat_completion_options(messages, user_id, web_search, model)
 	started = time.perf_counter()
-	usage_event_id = str(uuid4())
+	usage_event_id = attempt_usage_id()
 	usage = None
 	status: AIInteractionStatus = "error"
 	stream_provider_request_id = None
@@ -547,6 +548,7 @@ def _gemini_usage(value) -> dict[str, int | None] | None:
 	}
 
 
+@diagnostic_attempt_stream
 async def _stream_gemini_deltas(
 	messages: list[dict[str, str]],
 	user_id: str,
@@ -566,7 +568,7 @@ async def _stream_gemini_deltas(
 		raise AppError(503, "AI_MODEL_UNAVAILABLE", "Gemini не настроена на сервере")
 	contents, config = _gemini_request_parts(messages, web_search)
 	started = time.perf_counter()
-	usage_event_id = str(uuid4())
+	usage_event_id = attempt_usage_id()
 	usage = None
 	budget_usage = None
 	status: AIInteractionStatus = "error"
@@ -660,7 +662,7 @@ async def _stream_ai_deltas(
 	run_id: str | None = None,
 ) -> AsyncIterator[str]:
 	if model.provider == "gemini":
-		async for delta in _stream_gemini_deltas(
+		async with aclosing(_stream_gemini_deltas(
 			messages,
 			user_id,
 			conversation_id,
@@ -673,8 +675,9 @@ async def _stream_ai_deltas(
 			usage_state=usage_state,
 			run_id=run_id,
 			attempt=attempt,
-		):
-			yield delta
+		)) as stream:
+			async for delta in stream:
+				yield delta
 		return
 	async with aclosing(_stream_groq_deltas(
 		messages,
