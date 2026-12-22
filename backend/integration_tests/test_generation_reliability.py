@@ -164,7 +164,9 @@ def test_pg_different_request_ids_do_not_start_parallel_same_branch(authenticate
             return await asyncio.wait_for(first, timeout=10), second
     first, second = authenticated_client.portal.call(scenario)
     assert first.status_code == 200 and _events(first)[-1]["type"] == "done"
-    assert second.status_code == 409 and second.json()["error"]["code"] == "GENERATION_ALREADY_ACTIVE"
+    # PR.2 admission is evaluated before the branch conflict; keep the
+    # production per-user limit and require its precise controlled refusal.
+    assert second.status_code == 429 and second.json()["error"]["code"] == "AI_USER_GENERATION_LIMIT"
     assert provider.calls == 1
     authenticated_client.portal.call(drain_observability_writes)
     with SessionLocal() as db:
