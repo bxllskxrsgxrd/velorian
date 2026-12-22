@@ -1,4 +1,4 @@
-# Logging & Observability — LOG.0 / LOG.1 / LOG.1.1
+# Logging & Observability — LOG.0 / LOG.1 / LOG.1.1 / LOG.1.2
 
 ## Статус и границы
 
@@ -10,7 +10,8 @@ LOG.1.1 добавляет передачу серверного диагнос�
 
 Сохранён модульный монолит FastAPI, один существующий `velorian.observability`, JSONL,
 Prometheus и SQL-хранилища. Новых зависимостей, таблиц, миграций, очередей, API и UI нет.
-Синхронный RotatingFileHandler и существующие deferred SQL writes не заменены.
+В LOG.1/LOG.1.1 синхронный RotatingFileHandler и deferred SQL writes ещё не заменялись.
+Их замена и отдельная защита операционного AI Usage описаны в разделе LOG.1.2 ниже.
 Бизнес-операции, NDJSON, бюджетные ключи, платные попытки, X-Request-ID и идемпотентность не меняются.
 
 ## Решения LOG.0 для следующих этапов
@@ -226,7 +227,7 @@ metadata содержит только четыре указанных безо�
 | LOG.3 | Agent milestones для context/files/RAG/Memory, bounded instrumentation, без содержимого и лишних AI-вызовов |
 | LOG.4 | Generation Timeline: причинные связи, provider/request TTFT, commit/handoff/terminal; не путать HTTP 200 и успешный stream, publication и receipt |
 | LOG.5 | RBAC, безопасные SQL-readers/UI и ограниченный owner export с аудитом; никаких raw-файлов |
-| LOG.6 | Bounded writers/batching, учёт потерь и shutdown, retention/cleanup/quotas/rotation; раннюю часть writer делать до массовой инструментализации |
+| LOG.6 | Retention/cleanup/quotas/расширенная rotation; bounded writers/batching и учёт потерь выполнены раньше, в LOG.1.2 |
 | LOG.7 | Комплексная приёмка, privacy/failure/performance проверки на изолированном стенде |
 
 За пределами выполненного LOG.1.1 остаются последующие этапы, полные backend/PostgreSQL/S3/frontend/Docker/
@@ -412,3 +413,190 @@ PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q --tb=short --show-capture
 Docker, browser/load и реальные AI/БД/журналы не использовались. Применены skill-router, Software Architecture,
 TDD и Verification Before Completion. Блокеров LOG.1.1 в проверенном объёме не выявлено. К LOG.1.2 готово;
 этап не начат. Долговременное восстановление исходного root требует LOG.2.1, как описано выше.
+
+## LOG.1.2 — bounded writers и доставка
+
+Исходная ревизия: `0f8bb0e9c3439400023fab1ec6006abe120d9bb1`, ветка `feat/logging-observability`.
+Модульный монолит, один backend-процесс, прежние таблицы, API, NDJSON и финансовые ключи сохранены.
+Новых зависимостей, миграций, брокеров, инфраструктуры и бизнес-событий нет.
+
+### Архитектура и конфигурация
+
+`telemetry_writer.py` — ограниченная потокобезопасная queue.Queue и один поток-владелец для каждого
+из двух независимых sinks. Нет asyncio.Task/callback на каждое событие, unbounded executor backlog или
+синхронного fallback для переполненной очереди. Producer выполняет только проверку, сериализацию и put_nowait.
+В queue находятся immutable JSON-строки, а не Request/Session/ORM/exception/дескриптор или объект пользователя.
+
+| Переменная окружения | По умолчанию | Допустимо |
+| --- | --- | --- |
+| OBSERVABILITY_SQL_QUEUE_CAPACITY | 1024 событий | 1–16384 |
+| OBSERVABILITY_JSONL_QUEUE_CAPACITY | 2048 событий | 1–16384 |
+| OBSERVABILITY_SQL_BATCH_SIZE | 50 | 1–min(SQL capacity, 500) |
+| OBSERVABILITY_SQL_FLUSH_INTERVAL_SECONDS | 0.25 s | конечное число 0.01–10 |
+| OBSERVABILITY_SHUTDOWN_TIMEOUT_SECONDS | 3 s | конечное число 0.01–30 |
+
+Settings.validate_observability проверяет значения до startup; рабочий .env не изменялся.
+Queue capacity ограничивает ожидающие записи. Дополнительно writer владеет максимум одним batch:
+50 SQL-событий или одной JSONL-строкой при настройках по умолчанию. Промежуточных неограниченных буферов нет.
+Metadata остаётся до 4096 байт, полная JSONL-строка/SQL snapshot — до 8192 байт UTF-8 после сериализации.
+
+### Гарантии разных путей
+
+| Данные | Путь LOG.1.2 |
+| --- | --- |
+| ActivityEvent с best_effort из registry | SQL queue → один batch writer, допускается контролируемая потеря |
+| Файловая техническая диагностика | Проверенный снимок → JSONL queue → один файловый writer |
+| AIUsageEvent | Отдельная операционная запись, не loss queue; сохраняются прежние SQL/error/idempotency semantics |
+| Budget ledger, GenerationRun, MemoryExtractionRun | Прежние бизнес-транзакции и владельцы операций, в telemetry queue не направляются |
+| RoleChangeAudit и critical_audit | Прежний транзакционный аудит; даже Activity-проекция admin.role_changed сохраняет немедленный путь |
+
+record_activity_event возвращает **принятие**, не подтверждение commit. Activity видна в profile/admin
+после batch flush, обычно до 250 ms без учёта задержки БД. Формат ответов и ограничения доступа не меняются.
+Чтение этих API не делает дополнительный flush. Тесты, проверяющие сохранение Activity, явно ожидают drain
+вместо ослабления проверок. _defer и его неограниченный _pending_writes удалены.
+
+Async-точки AI Usage используют ожидаемый _log_ai_usage_async в AnyIO с limiter=1. Для title и прежних
+defer_persistence вызовов сохранена необходимость дать caller завершить собственную транзакцию: отдельный
+операционный путь допускает максимум **4** pending задачи, при насыщении producer await-ит admission до
+создания следующей задачи. В задачах остаются нормализованные token scalars и параметры записи, не ответ AI.
+Это не best-effort mailbox: overflow/drop/3-second discard к нему не применяются. Существующий обработчик
+ошибок AI Usage и дедупликация по id сохранены, новая гарантия durable commit поверх старой не заявляется.
+Совместимый синхронный defer_ai_usage_event не создаёт задач и выполняет запись непосредственно;
+application async callsites используют новый ожидаемый путь.
+
+### Снимки, batch и SQL failures
+
+activity_telemetry.py проверяет event_type/guarantee, resource enum, UUID, status и envelope v1 **до** queue.
+Activity id равен сгенерированному event_id; created_at, parent, sequence и все доступные связи фиксируются
+у producer. При принятии обновляется его локальный cursor. Writer не берёт ContextVar случайного запроса.
+БД пока хранит только существующие колонки ActivityEvent: полный diagnostic envelope в SQL не добавлен.
+Поддерживаются прежние nullable поля; неизвестный клиентский legacy correlation_id сохраняется как null,
+а не как выдуманный server root. Валидный UUID/явно доверенный технический идентификатор не переименовывается.
+Новые server correlation/request/run links остаются в снимке; долговременная SQL-корреляция требует LOG.2.1.
+
+Batch отправляется при достижении размера, истечении интервала при непустом batch, explicit flush или stop.
+Все Session acquisition/execute/commit/rollback/close выполняются в одном SQL writer thread. Нормальный batch —
+одна транзакция INSERT ... ON CONFLICT(id) DO NOTHING, используя имеющийся PK SQLite/PostgreSQL.
+Повторная доставка того же снимка не создаёт новую строку. written_total считает новые физические вставки,
+а не уже существующие PK, принятые повторно.
+
+Retry: максимум три попытки, backoff 25/50 ms в writer thread. Только подтверждённые transient codes:
+SQLite BUSY/LOCKED и PostgreSQL 40001/40P01/55P03. Нет retries по тексту исключения, arbitrary exception или
+бесконечного retry backlog. После неоднозначной ошибки commit batch автоматически не повторяется даже
+при стабильных ID; результат отмечается unknown_commit и может требовать сверки. Это не доказанная потеря.
+
+При IntegrityError batch откатывается, затем соседние валидные строки сохраняются ограниченным fallback:
+не более batch_size отдельных транзакций после первоначальной неудачной. Неизвестный/повреждённый snapshot
+отклоняется отдельно, ошибки FK не останавливают последующие batches. Частичные подтверждённые вставки
+учитываются отдельно от оставшихся неподтверждённых. Никаких raw SQL/exception payload в ошибочных логах нет.
+
+### JSONL, переполнение и независимость
+
+jsonl_telemetry.py получает уже отформатированный SafeProductionFormatter снимок. Legacy-проекция и
+diagnostic v1 сохраняются вместе в одной строке; timestamp/created_at не заменяются временем physical write.
+Тот же размерный RotatingFileHandler открывается/ротируется/закрывается только writer thread.
+Старый синхронный file handler заменяется, повторная регистрация одинаковой конфигурации не создаёт дублей.
+Прежняя конфигурация console/root logger не является новым file sink; её инфраструктура не менялась.
+
+Запись одной ограниченной UTF-8 строки выполняется последовательно. При частичном failed append writer
+пытается откатить только этот незавершённый append к известному offset. Если откат невозможен, descriptor
+помечается неисправным: последующие append не продолжают повреждённую строку. fsync/durable filesystem
+гарантия не добавлялась. ENOSPC и прочие FS-ошибки учитываются метриками без logging.handleError/stderr
+с исходным payload. Ошибка writer не логируется в собственную очередь.
+
+При full/closed очереди новое событие отклоняется немедленно, счётчик reason растёт; retry-задач и blocking
+fallback нет. SQL и JSONL имеют разные очереди/потоки: отказ PostgreSQL не мешает файлу, отказ диска не
+останавливает SQL. Некритичные очереди не обещают durable delivery при crash/kill.
+Retention, time rotation, gzip, quotas и автоматическая очистка не менялись — это LOG.6.
+
+### Startup, drain и shutdown
+
+Lifecycle запускает writers до recovery/ready diagnostics. Ошибка дальнейшего startup также закрывает их.
+После APPLICATION_SHUTDOWN завершаются generation producers, включая физическую finalization после grace
+timeout, затем Memory и cleanup, клиент провайдера и операционный AI Usage. До этого очереди принимают
+финальные события. После stop обе очереди закрыты для producers и дренируются параллельно.
+
+Три секунды — предел **ожидания некритичного drain**, не обещание общего shutdown. После deadline
+необработанная очередь отбрасывается с reason=drain_timeout. Уже выполняющийся OS/DB вызов не считается
+успешным или завершённым и не прерывается закрытием чужого ресурса. Writer остаётся draining/inflight,
+завершает текущую физическую операцию и сам закрывает ресурс, когда вызов вернётся. Даже logging.shutdown
+не закрывает живой file descriptor из main thread. Повторный owner для ещё живого sink не запускается.
+
+Нормальный drain завершает потоки и Session. Отмена async-ожидания не означает остановку worker thread;
+lifecycle-координаторы используют существующий cancellation drain. Ожидание операционных producers/AI Usage
+может быть больше трёх секунд: их корректность не приносится в жертву telemetry timeout. Зависший kernel/
+driver вызов нельзя безопасно остановить средствами thread; daemon-поток не обещает flush при kill процесса.
+
+### Метрики
+
+telemetry_metrics.py использует существующий Prometheus registry. Labels только sink=sql/jsonl и фиксированный
+reason: overflow, closed, invalid, write_error, unknown_commit, drain_timeout. Идентификаторов или exception text нет.
+Отказ метрик перехватывается, не вызывает сбой приложения или повторное логирование.
+
+| Метрика | Значение |
+| --- | --- |
+| velorian_logging_queue_size / queue_capacity | Ожидающие события / вместимость |
+| velorian_logging_inflight | Batch, которым сейчас владеет writer |
+| velorian_logging_writer_state | 0 stopped, 1 running, 2 draining |
+| velorian_logging_accepted_total | Принятые в очередь события |
+| velorian_logging_written_total | Подтверждённые физические inserts/line writes |
+| velorian_logging_dropped_total{sink,reason} | Отказы до принятия, потерянные или неподтверждённые записи; unknown_commit не доказывает отсутствие данных |
+| velorian_logging_write_errors_total{sink,reason} | Ошибки writer |
+| velorian_logging_write_seconds | Длительность физической операции batch |
+| velorian_logging_sql_batch_size | Фактический размер SQL batch |
+
+Прежний velorian_technical_events_total не дублируется и не превращается в счётчик успешных file writes.
+
+### Проверки и ограничения
+
+Новые тесты используют изолированную SQLite, tmp_path, synthetic providers, управляемые threading.Event и
+имитации SQL/FS failures. Не заполняют диск, не используют реальный AI, рабочую БД/.env/backend/data или S3.
+Проверены queue bounds для обоих sinks, отсутствие per-event task growth, flush по всем условиям,
+stable-ID replay, FK poison isolation, rollback, ambiguous commit, finite retry, cross-thread producers,
+privacy/context snapshots, независимость sinks, startup/shutdown и producer grace timeout.
+Существующие проверки Activity/JSONL дополнены только ожиданием физического flush и регистрацией synthetic
+legacy IDs, assertions не ослаблены. Аудит ролей, AI accounting, бюджетные guards и API входят в профильный набор.
+
+Итоговый профильный запуск: **431 passed in 17.20s**, exit 0, без предупреждений.
+
+| Синтетический сценарий | Измеренный результат |
+| --- | --- |
+| Оба writer callbacks удерживаются threading.Event; 5 heartbeat sleep(10 ms) | Максимальная дополнительная задержка event loop **1.090 ms** |
+| После освобождения callbacks — shutdown обеих тестовых очередей | Drain **2.438 ms** |
+| 120 реальных Activity INSERT в изолированной SQLite, batch 50/50/20 | **3 commit-транзакции**, 120 вставок |
+| Capacity=2, один in-flight, ещё два ожидают; 1000 новых submit | 1000 немедленных отказов overflow на каждый проверенный sink; новых asyncio.Task нет |
+| Неопределённый ответ commit, который реально применился | 1 commit, автоматического повтора нет; явная сверка/replay фиксированного PK не создаёт дубля |
+
+Замеры воспроизводятся test_synthetic_measurements_no_loop_stall_and_batched_transactions; контролируемое
+блокирование callbacks не является тестом производительности реального диска/PostgreSQL или production-нагрузки.
+
+```bash
+cd backend
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q -s --tb=short --show-capture=no \
+  tests/test_admin_analytics.py tests/test_admin_users.py tests/test_telemetry_writers.py \
+  tests/test_observability.py tests/test_diagnostic_context.py tests/test_event_contracts.py \
+  tests/test_runtime_health.py tests/test_groq_diagnostics.py tests/test_generation_diagnostics.py \
+  tests/test_generation_runs.py tests/test_independent_generations.py tests/test_generation_reconnect.py \
+  tests/test_generation_persistence.py tests/test_generation_orphan_recovery.py tests/test_project_generations.py \
+  tests/test_memory_tasks.py tests/test_memory_extraction.py tests/test_memory_io.py \
+  tests/test_memory_concurrency.py tests/test_memory_durable.py tests/test_ai_controls.py tests/test_ai_budget.py \
+  tests/test_backend_contracts.py tests/test_projects_api.py tests/test_profile.py \
+  tests/test_api.py::test_retries_rejected_history_with_compact_context \
+  tests/test_api.py::test_branch_summary_contains_only_evicted_active_history \
+  tests/test_api.py::test_branch_summary_metrics_follow_server_flags_and_log_completion_details \
+  tests/test_api.py::test_branch_summary_growth_warning_does_not_reject_completed_summary \
+  tests/test_api.py::test_branch_summary_rejects_length_finish_reason_but_keeps_metrics \
+  tests/test_api.py::test_chat_context_builder_logs_context_token_breakdown
+```
+
+Порядок admin analytics/users соответствует обычной начальной collection: эти существующие тесты имеют
+общие seed-данные/единственного owner и очистку роли, поэтому перестановка после profile/projects загрязняла
+их исходные предположения. Assertions и бизнес-код аналитики не менялись ради прохождения.
+Регрессия title usage внутри незавершённой caller-транзакции сохранена и проходит в операционном пути.
+Наличие bounded writer предварительно проверено красным тестом. `git diff --check` пройден.
+Это профильная приёмка, не полный backend/production load test. Полный PostgreSQL/S3, frontend, Docker и
+браузер не запускались. Локальные SQL-операции/retry/ambiguous acknowledgement проверяются SQLite и controlled
+faults; vendor-specific PostgreSQL integration не заявляется. Новых схемных гарантий, требующих PG migration,
+этот этап не вводит. Расширенные SQL links/envelope persistence — LOG.2.1, retention/quota — LOG.6.
+Блокеров LOG.1.2 в проверенном объёме не выявлено. К LOG.2.1 готово, этап не начат.
+Применены skill-router, Software Architecture, TDD и Verification Before Completion.

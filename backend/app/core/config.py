@@ -1,4 +1,5 @@
 import os
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -51,6 +52,11 @@ class Settings:
 	))
 	observability_log_max_bytes: int = int(os.getenv("OBSERVABILITY_LOG_MAX_BYTES", str(10 * 1024 * 1024)))
 	observability_log_backup_count: int = int(os.getenv("OBSERVABILITY_LOG_BACKUP_COUNT", "5"))
+	observability_sql_queue_capacity: int = int(os.getenv("OBSERVABILITY_SQL_QUEUE_CAPACITY", "1024"))
+	observability_jsonl_queue_capacity: int = int(os.getenv("OBSERVABILITY_JSONL_QUEUE_CAPACITY", "2048"))
+	observability_sql_batch_size: int = int(os.getenv("OBSERVABILITY_SQL_BATCH_SIZE", "50"))
+	observability_sql_flush_interval_seconds: float = float(os.getenv("OBSERVABILITY_SQL_FLUSH_INTERVAL_SECONDS", ".25"))
+	observability_shutdown_timeout_seconds: float = float(os.getenv("OBSERVABILITY_SHUTDOWN_TIMEOUT_SECONDS", "3"))
 	gemini_api_key: str | None = os.getenv("GEMINI_API_KEY")
 	gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 	default_chat_model: str = os.getenv("DEFAULT_CHAT_MODEL", "gpt-oss-120b")
@@ -111,6 +117,16 @@ class Settings:
 	@property
 	def is_production(self) -> bool:
 		return self.app_env == "production"
+
+	def validate_observability(self) -> None:
+		for value in (self.observability_sql_queue_capacity, self.observability_jsonl_queue_capacity):
+			if type(value) is not int or not 1 <= value <= 16384:
+				raise ValueError("Invalid observability queue capacity")
+		if type(self.observability_sql_batch_size) is not int or not 1 <= self.observability_sql_batch_size <= min(500, self.observability_sql_queue_capacity):
+			raise ValueError("Invalid observability batch size")
+		for value, maximum in ((self.observability_sql_flush_interval_seconds, 10), (self.observability_shutdown_timeout_seconds, 30)):
+			if type(value) not in (int, float) or not math.isfinite(value) or not .01 <= value <= maximum:
+				raise ValueError("Invalid observability timeout")
 
 	@property
 	def recovery_hold_active(self) -> bool:

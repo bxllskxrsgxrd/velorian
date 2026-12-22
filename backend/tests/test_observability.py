@@ -437,7 +437,9 @@ def test_branch_summary_retry_records_each_provider_call(client):
 	assert (events[1].input_tokens, events[1].output_tokens) == (50, 15)
 
 
-def test_activity_events_cover_auth_chat_and_knowledge(authenticated_client):
+def test_activity_events_cover_auth_chat_and_knowledge(authenticated_client, synthetic_event_policy):
+	synthetic_event_policy("activity-chat-create", "activity-chat-delete", "activity-knowledge-create",
+		"activity-knowledge-delete", "activity-knowledge-upload", "activity-logout", "activity-login")
 	current = authenticated_client.get("/api/auth/me").json()["user"]
 	created = authenticated_client.post(
 		"/api/conversations",
@@ -481,6 +483,7 @@ def test_activity_events_cover_auth_chat_and_knowledge(authenticated_client):
 	)
 	assert login.status_code == 200
 	authenticated_client.headers.update({"X-CSRF-Token": login.json()["csrfToken"]})
+	authenticated_client.portal.call(drain_observability_writes)
 
 	with SessionLocal() as db:
 		events = list(db.scalars(select(ActivityEvent).where(ActivityEvent.user_id == current["id"])))

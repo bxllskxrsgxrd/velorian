@@ -354,6 +354,19 @@ class GenerationTaskManager:
 				return
 		self._active.clear()
 
+	async def drain(self) -> None:
+		"""Lifecycle barrier: final diagnostics must precede telemetry writer shutdown.
+
+		A grace timeout is not completion of an owned SQL/SDK operation. Do not cancel
+		its finalization again or close its resources while waiting for the real exit.
+		"""
+		from app.documents.io_tasks import drain_task
+		tasks = tuple(managed.task for managed in self._active.values() if managed.task is not None)
+		if tasks:
+			async def wait():
+				await asyncio.gather(*tasks, return_exceptions=True)
+			await drain_task(asyncio.create_task(wait()))
+
 
 generation_task_manager = GenerationTaskManager()
 

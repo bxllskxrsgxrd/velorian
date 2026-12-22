@@ -1,8 +1,30 @@
 import logging
+import asyncio
+from functools import partial
+import anyio
 from typing import Literal
 from uuid import uuid4
 
 from app.core.observability import defer_ai_usage_event, log_technical_event, record_ai_usage_event
+from app.documents.io_tasks import drain_task
+
+_USAGE_WRITES = anyio.CapacityLimiter(1)
+
+
+async def _log_ai_usage_async(*args, **kwargs) -> None:
+	"""Operational accounting: awaited, cancellation-drained, never dropped on telemetry overflow."""
+	from app.core.operational_usage import submit_usage
+	deferred = kwargs.get("defer_persistence", False)
+	kwargs["defer_persistence"] = False
+	# Pending operational tasks retain token scalars, never the provider response/content.
+	value = _normalize_ai_usage(args[0]) if args else _normalize_ai_usage(kwargs.pop("value", None))
+	async def write():
+		await drain_task(asyncio.create_task(anyio.to_thread.run_sync(
+			partial(_log_ai_usage, value, **kwargs), limiter=_USAGE_WRITES)))
+	if deferred:
+		await submit_usage(write)
+	else:
+		await write()
 
 
 ai_usage_logger = logging.getLogger("uvicorn.error")

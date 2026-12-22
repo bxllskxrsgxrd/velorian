@@ -18,7 +18,7 @@ from groq import APIConnectionError, APIStatusError, APITimeoutError, AsyncGroq,
 
 from app.providers import paid_calls
 from app.documents.io_tasks import drain_task
-from app.providers.ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage, _normalize_ai_usage, _safe_usage_log, ai_usage_logger
+from app.providers.ai_usage import AIInteractionStatus, AITaskType, _first_token_value, _log_ai_usage_async as _log_ai_usage, _normalize_ai_usage, _safe_usage_log, ai_usage_logger
 from app.chat.branch_summaries import BRANCH_SUMMARY_CONTEXT_PREFIX
 from app.chat.chat_context import STRUCTURED_MEMORY_CONTEXT_PREFIX
 from app.core.config import settings
@@ -487,7 +487,7 @@ async def _stream_groq_deltas(
 					output_limit=kwargs["max_completion_tokens"], finish_raw=finish_raw,
 					finish_reason=finish_normalized, usage_event_id=usage_event_id,
 					latency_ms=latency_ms, error_type=error_type, usage_state=usage_state)
-				_log_ai_usage(
+				await _log_ai_usage(
 					usage,
 					purpose="chat",
 					task_type=task_type,
@@ -628,7 +628,7 @@ async def _stream_gemini_deltas(
 				finish_reason=finish_normalized, usage_event_id=usage_event_id,
 				latency_ms=latency_ms, error_type=error_type, usage_state=usage_state,
 				prompt_block_raw=prompt_block_raw, prompt_block_reason=prompt_block_normalized)
-			_log_ai_usage(
+			await _log_ai_usage(
 				usage,
 				purpose="chat",
 				task_type=task_type,

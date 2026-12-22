@@ -219,6 +219,8 @@ def test_production_logger_writes_both_formats_and_retains_safe_provider_diagnos
             output_tokens=7, latency_ms=2, prompt="SYNTHETIC_PRIVATE")
         event = c.build_event("APPLICATION_READY", level="INFO")
         observability.structured_logger.info(c.serialize_event(event))
+        for handler in observability.structured_logger.handlers:
+            handler.flush()
         lines = path.read_text().splitlines()
         old, new = map(json.loads, lines)
         assert old["run_id"] == run and old["usage_event_id"] == usage

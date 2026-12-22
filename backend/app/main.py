@@ -42,11 +42,12 @@ from app.knowledge.knowledge import (
 	router as knowledge_router,
 )
 from app.core.models import Conversation, Message, User, utc_now
-from app.core.observability import configure_observability_logging, drain_observability_writes, log_technical_event, diagnostic_id
+from app.core.observability import configure_observability_logging, shutdown_observability_writers, log_technical_event, diagnostic_id
 from app.auth.profile import router as profile_router
 from app.projects.routes import router as projects_router
 from app.chat.ratings import router as ratings_router
 from app.documents.storage import get_file_storage
+from app.documents.io_tasks import drain_task
 
 
 logger = logging.getLogger("velorian")
@@ -102,6 +103,16 @@ async def _trash_cleanup_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+	settings.validate_observability()
+	try:
+		async with _application_lifespan(_app):
+			yield
+	finally:
+		await drain_task(asyncio.create_task(shutdown_observability_writers()))
+
+
+@asynccontextmanager
+async def _application_lifespan(_app: FastAPI):
 	_app.state.initialized = False
 	settings.validate_file_limits()
 	settings.validate_ai_controls()
@@ -109,7 +120,7 @@ async def lifespan(_app: FastAPI):
 	settings.validate_production()
 	try:
 		configure_observability_logging()
-	except OSError as error:
+	except (OSError, RuntimeError) as error:
 		logger.warning(
 			"Observability JSONL logging unavailable: error_type=%s",
 			type(error).__name__,
@@ -145,15 +156,19 @@ async def lifespan(_app: FastAPI):
 		_app.state.initialized = False
 		health.INITIALIZED.set(0)
 		log_technical_event("info", "APPLICATION_SHUTDOWN")
-		await generation_task_manager.shutdown(grace_seconds=25)
-		await memory_task_manager.shutdown()
-		cleanup_task.cancel()
-		with suppress(asyncio.CancelledError):
-			await cleanup_task
-		await drain_observability_writes()
-		close_gemini = getattr(chat_providers.gemini_client, "aclose", None)
-		if close_gemini is not None:
-			await close_gemini()
+		await drain_task(asyncio.create_task(_stop_producers(cleanup_task)))
+
+
+async def _stop_producers(cleanup_task):
+	await generation_task_manager.shutdown(grace_seconds=25)
+	await generation_task_manager.drain()
+	await memory_task_manager.shutdown()
+	cleanup_task.cancel()
+	with suppress(asyncio.CancelledError):
+		await cleanup_task
+	close_gemini = getattr(chat_providers.gemini_client, "aclose", None)
+	if close_gemini is not None:
+		await close_gemini()
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)

@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.providers.paid_calls import completion as paid_completion
-from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
+from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage_async as _log_ai_usage
 from app.auth.auth import get_current_user
 from app.core.config import settings
 from app.chat.conversations import EMOJI_PATTERN, attachment_payload
@@ -175,7 +175,7 @@ async def _extract_file(
 			)
 			raise
 		finally:
-			_log_ai_usage(
+			await _log_ai_usage(
 				completion,
 				purpose="vision",
 				task_type=task_type,

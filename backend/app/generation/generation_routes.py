@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.providers import chat_providers
 from app.providers.paid_calls import completion as paid_completion
-from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, ai_usage_logger
+from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage_async as _log_ai_usage, ai_usage_logger
 from app.auth.auth import get_current_user
 from app.chat.branch_summaries import _update_branch_summary
 from app.chat.chat_attachments import FILE_REQUEST_PATTERN, copy_message_attachments, pending_message_attachments, prepare_message_attachments, prepare_project_attachments, store_message_attachments
@@ -178,7 +178,7 @@ async def _generate_chat_title(
 			)
 			raise
 		finally:
-			_log_ai_usage(
+			await _log_ai_usage(
 				completion,
 				purpose="title",
 				task_type=task_type,

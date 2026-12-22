@@ -21,7 +21,7 @@ from app.documents.consistency import compensate
 from app.documents.io_tasks import drain_task
 from app.documents.storage import get_file_storage
 from app.providers.paid_calls import completion as paid_completion
-from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage
+from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage_async as _log_ai_usage
 from app.chat.chat_attachments import delete_generated_files, extract_generated_files, store_generated_files
 from app.providers.chat_providers import (
 	ChatModelSpec,
@@ -173,7 +173,7 @@ async def _extract_memory_patch(
 		logger.warning("Memory extraction failed: error_type=%s", type(error).__name__)
 		return None
 	finally:
-		_log_ai_usage(
+		await _log_ai_usage(
 			completion,
 			purpose="memory_extraction",
 			task_type=task_type,

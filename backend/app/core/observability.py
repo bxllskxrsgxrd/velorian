@@ -6,10 +6,9 @@ import logging
 import hashlib
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +26,10 @@ from app.core.event_contracts import (
 )
 from app.core.event_catalog import EXCEPTION_NAMES, RUNTIME_LOGGERS
 from app.core import diagnostic_context as diagnostics
+from app.core.activity_telemetry import activity_snapshot, persist_activity_batch
+from app.core.telemetry_metrics import METRICS
+from app.core.telemetry_writer import BoundedWriter
+from app.core.jsonl_telemetry import JsonlFile, SnapshotQueueHandler
 
 
 TECHNICAL_EVENTS = Counter("velorian_technical_events_total", "Structured operational events", ["event", "level"])
@@ -35,7 +38,8 @@ structured_logger = logging.getLogger("velorian.observability")
 structured_logger.setLevel(logging.INFO)
 
 _HANDLER_MARKER = "_velorian_observability_handler"
-_pending_writes: set[asyncio.Task[Any]] = set()
+_sql_writer: BoundedWriter | None = None
+_jsonl_writer: BoundedWriter | None = None
 
 
 def _event_policy() -> EventPolicy:
@@ -57,6 +61,9 @@ def diagnostic_id(value: str) -> str:
 
 class SafeProductionFormatter(logging.Formatter):
 	"""No raw library errors, SQL parameters, URLs, request bodies or tracebacks."""
+	def __init__(self, *, pseudonymize_legacy=True):
+		super().__init__()
+		self.pseudonymize_legacy = pseudonymize_legacy
 	def format(self, record):
 		level = {10: "DEBUG", 20: "INFO", 30: "WARNING", 40: "ERROR", 50: "CRITICAL"}.get(record.levelno, "ERROR")
 		name = record.name if type(record.name) is str and record.name in RUNTIME_LOGGERS else "runtime"
@@ -78,7 +85,7 @@ class SafeProductionFormatter(logging.Formatter):
 								if envelope.event_type != checked["event"] or envelope.level != checked["level"]:
 									raise ValueError("diagnostic_projection")
 								payload["diagnostic"] = json.loads(serialize_event(envelope, policy=policy))
-							if "correlation_id" in payload:
+							if "correlation_id" in payload and self.pseudonymize_legacy:
 								payload["correlation_id"] = diagnostic_id(payload["correlation_id"])
 			if record.exc_info and record.exc_info[0].__name__ in EXCEPTION_NAMES:
 				payload["exception_type"] = record.exc_info[0].__name__
@@ -117,20 +124,31 @@ def configure_observability_logging(
 	max_bytes: int | None = None,
 	backup_count: int | None = None,
 ) -> Path:
+	global _sql_writer, _jsonl_writer
+	settings.validate_observability()
 	log_path = Path(path or settings.observability_log_path)
-	log_path.parent.mkdir(parents=True, exist_ok=True)
-	handler = RotatingFileHandler(
-		log_path,
-		maxBytes=max(1, max_bytes if max_bytes is not None else settings.observability_log_max_bytes),
-		backupCount=max(0, backup_count if backup_count is not None else settings.observability_log_backup_count),
-		encoding="utf-8",
-	)
-	setattr(handler, _HANDLER_MARKER, True)
-	handler.setFormatter(SafeProductionFormatter() if settings.is_production else logging.Formatter("%(message)s"))
+	options = (log_path, max(1, max_bytes if max_bytes is not None else settings.observability_log_max_bytes),
+		max(0, backup_count if backup_count is not None else settings.observability_log_backup_count), settings.is_production)
 	for current_handler in list(structured_logger.handlers):
 		if getattr(current_handler, _HANDLER_MARKER, False):
-			structured_logger.removeHandler(current_handler)
+			if current_handler.writer.alive and getattr(current_handler, "options", None) == options:
+				return log_path
 			current_handler.close()
+			if current_handler.writer.alive:
+				raise RuntimeError("Previous JSONL writer is still closing")
+			structured_logger.removeHandler(current_handler)
+	if _sql_writer is None or not _sql_writer.alive:
+		_sql_writer = BoundedWriter("sql", capacity=settings.observability_sql_queue_capacity,
+			batch_size=settings.observability_sql_batch_size, flush_interval=settings.observability_sql_flush_interval_seconds,
+			consume=lambda batch: _activity_batch(batch))
+		_sql_writer.start()
+	file = JsonlFile(log_path, options[1], options[2])
+	_jsonl_writer = BoundedWriter("jsonl", capacity=settings.observability_jsonl_queue_capacity,
+		batch_size=1, flush_interval=.01, consume=file.write, close=file.close)
+	_jsonl_writer.start()
+	handler = SnapshotQueueHandler(_jsonl_writer, SafeProductionFormatter(pseudonymize_legacy=settings.is_production), settings.observability_shutdown_timeout_seconds)
+	handler.options = options
+	setattr(handler, _HANDLER_MARKER, True)
 	structured_logger.addHandler(handler)
 	return log_path
 
@@ -295,7 +313,7 @@ def record_ai_usage_event(
 			return False
 
 
-def record_activity_event(
+def _record_activity_immediate(
 	*,
 	user_id: str | None,
 	event_type: str,
@@ -329,34 +347,58 @@ def record_activity_event(
 			return False
 
 
-def _defer(callback: Callable[..., object], **kwargs: object) -> None:
-	context = diagnostics.capture_context()
-	def write():
-		with diagnostics.diagnostic_scope(context):
-			return callback(**kwargs)
+def _activity_batch(batch: list[str]) -> int:
+	return persist_activity_batch(batch, SessionLocal)
+
+
+def record_activity_event(**kwargs: object) -> bool:
+	from app.core.event_catalog import EVENT_REGISTRY
+	name = kwargs.get("event_type")
+	spec = EVENT_REGISTRY.get(name) if type(name) is str else None
+	if spec is not None and spec.guarantee == "critical_audit":
+		# Preserve the existing synchronous critical path and canonical RoleChangeAudit transaction.
+		return _record_activity_immediate(**kwargs)
 	try:
-		loop = asyncio.get_running_loop()
-	except RuntimeError:
-		write()
-		return
-	task = loop.create_task(asyncio.to_thread(write))
-	_pending_writes.add(task)
-	task.add_done_callback(_pending_writes.discard)
+		snapshot = activity_snapshot(**kwargs, policy=_event_policy())
+		if _sql_writer is None:
+			METRICS.call("dropped", "sql", "inc", 1, "closed")
+			return False
+		accepted = _sql_writer.submit(snapshot)
+		if accepted and diagnostics.current_context() is not None:
+			diagnostics.event_submitted(json.loads(snapshot)["row"]["id"])
+		return accepted
+	except Exception:
+		METRICS.call("dropped", "sql", "inc", 1, "invalid")
+		return False
 
 
 def defer_ai_usage_event(**kwargs: object) -> None:
 	with diagnostics.diagnostic_scope(diagnostics.capture_context()):
 		diagnostics.bind_entities(usage_event_id=kwargs.get("event_id"))
-		_defer(record_ai_usage_event, **kwargs)
+		# Compatibility entrypoint, deliberately NOT a lossy telemetry mailbox.
+		# Async application callsites await _log_ai_usage_async in an owned worker thread.
+		record_ai_usage_event(**kwargs)
 
 
 def defer_activity_event(**kwargs: object) -> None:
-	_defer(record_activity_event, **kwargs)
+	record_activity_event(**kwargs)
 
 
-async def drain_observability_writes() -> None:
-	if _pending_writes:
-		await asyncio.gather(*tuple(_pending_writes), return_exceptions=True)
+async def drain_observability_writes() -> bool:
+	from app.core.operational_usage import drain_usage
+	await drain_usage()
+	results = await asyncio.gather(*(writer.flush(settings.observability_shutdown_timeout_seconds)
+		for writer in (_sql_writer, _jsonl_writer) if writer is not None))
+	return all(results)
+
+
+async def shutdown_observability_writers() -> bool:
+	from app.core.operational_usage import drain_usage
+	await drain_usage()
+	writers = [writer for writer in (_sql_writer, _jsonl_writer) if writer is not None]
+	for writer in writers:
+		writer.stop()
+	return all(await asyncio.gather(*(writer.shutdown(settings.observability_shutdown_timeout_seconds) for writer in writers)))
 
 
 def summarize_ai_usage(

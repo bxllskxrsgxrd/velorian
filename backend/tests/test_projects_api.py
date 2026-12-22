@@ -122,6 +122,8 @@ def test_archive_restore_are_idempotent_and_preserve_related_data(client):
 	assert restored.status_code == 200 and restored.json()["project"]["archivedAt"] is None
 	assert client.post(url + "/restore").json() == restored.json()
 	assert client.patch(url, json={"name": "Renamed"}).json()["project"]["name"] == "Renamed"
+	from app.core.observability import drain_observability_writes
+	client.portal.call(drain_observability_writes)
 	with SessionLocal() as db:
 		assert db.scalar(select(Conversation).where(Conversation.project_id == project["id"])) is not None
 		assert db.scalar(select(StructuredMemoryItem).where(StructuredMemoryItem.project_id == project["id"])) is not None

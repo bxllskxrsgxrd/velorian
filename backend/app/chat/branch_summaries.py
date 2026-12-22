@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.providers.paid_calls import completion as paid_completion
-from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage, _normalize_ai_usage, _usage_value, ai_usage_logger
+from app.providers.ai_usage import AIInteractionStatus, AITaskType, _log_ai_usage_async as _log_ai_usage, _normalize_ai_usage, _usage_value, ai_usage_logger
 from app.chat.chat_branches import _message_path
 from app.core.config import settings
 from app.providers.groq_diagnostics import log_groq_api_error
@@ -827,7 +827,7 @@ async def _generate_branch_summary(
 				retry_count = 1
 				retry_wait_seconds = retry_after
 			finally:
-				_log_ai_usage(
+				await _log_ai_usage(
 					attempt_completion,
 					purpose="branch_summary",
 					task_type=task_type,

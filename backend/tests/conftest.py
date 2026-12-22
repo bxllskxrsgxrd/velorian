@@ -47,6 +47,9 @@ from app.core.database import engine
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_test_files():
 	yield
+	import asyncio
+	from app.core.observability import shutdown_observability_writers
+	asyncio.run(shutdown_observability_writers())
 	engine.dispose()
 	shutil.rmtree(TEST_DIR, ignore_errors=True)
 
