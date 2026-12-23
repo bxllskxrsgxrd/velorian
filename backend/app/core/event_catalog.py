@@ -43,6 +43,7 @@ EXCEPTION = FieldRule("enum", EXCEPTION_NAMES)
 APP_ERROR_CODES = frozenset("""
 TIMELINE_CURSOR_INVALID TIMELINE_CHANGED TIMELINE_UNAVAILABLE
 OBSERVABILITY_FILTER_INVALID
+DIAGNOSTICS_EXPORT_UNAVAILABLE
 AI_EMPTY_RESPONSE AI_FIRST_CHUNK_TIMEOUT AI_GENERATION_LIMIT AI_GENERATION_TIMEOUT AI_MODEL_INVALID
 AI_MODEL_UNAVAILABLE AI_RESPONSE_TOO_LARGE AI_SERVICE_ERROR AI_STREAM_IDLE_TIMEOUT AI_USER_GENERATION_LIMIT
 ATTACHMENTS_TOTAL_SIZE_LIMIT_EXCEEDED ATTACHMENT_COUNT_LIMIT_EXCEEDED ATTACHMENT_MISSING ATTACHMENT_NOT_FOUND
@@ -254,11 +255,19 @@ _register("admin.role_changed", "security", "INFO", statuses=frozenset({"success
           guarantee="critical_audit", destination="transactional_role_change_audit")
 
 # Durable security facts have a separate destination; legacy Activity specs are unchanged.
-SECURITY_TYPES = frozenset({"security.authentication", "security.account_created", "security.session_ended",
+LEGACY_SECURITY_TYPES = frozenset({"security.authentication", "security.account_created", "security.session_ended",
     "security.access_denied", "security.csrf_rejected", "security.owner_assigned", "security.account_purged"})
-for _name in sorted(SECURITY_TYPES):
+EXPORT_PREPARED = 'security.diagnostics_export_prepared'
+SECURITY_TYPES = LEGACY_SECURITY_TYPES | {EXPORT_PREPARED}
+for _name in sorted(LEGACY_SECURITY_TYPES):
     _register(_name, "security", "INFO WARNING", statuses=frozenset({"success", "denied"}),
         actor="anonymous", fields={"source": choices("http", "cli")}, errors=APP_ERROR_CODES,
         guarantee="critical_audit", destination="security_audit_store")
+
+_register(EXPORT_PREPARED, 'security', 'INFO', statuses=frozenset({'success'}), actor='user',
+    fields={'source': choices('http', required=True), 'result': choices('prepared', required=True),
+            'resource_type': choices('generation_run', required=True),
+            'export_bytes': FieldRule('integer', required=True, maximum=512 * 1024)},
+    guarantee='critical_audit', destination='security_audit_store')
 
 EVENT_REGISTRY: Mapping[str, EventSpec] = MappingProxyType(_specs)

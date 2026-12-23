@@ -323,6 +323,7 @@ from app.core.budget_migration import create_ai_budgets
 
 from app.core.diagnostic_migration import migrate_diagnostics
 from app.core.security_migration import migrate_security
+from app.core.export_audit_migration import migrate_export_audit
 
 
 MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
@@ -351,6 +352,7 @@ MIGRATIONS: tuple[tuple[str, Callable[[Connection], None]], ...] = (
 	("20261221_01_ai_budgets", create_ai_budgets),
 	("20261224_01_diagnostic_links", migrate_diagnostics),
 	("20261224_02_security_audit", migrate_security),
+	("20261228_01_diagnostics_export_audit", migrate_export_audit),
 )
 
 

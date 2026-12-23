@@ -11,7 +11,7 @@ from app.core.models import SecurityAuditEvent, User
 from app.core.errors import AppError
 from app.core import diagnostic_context as diagnostics
 from app.core.event_contracts import build_event, parse_event, serialize_event
-from app.core.event_catalog import SECURITY_TYPES
+from app.core.event_catalog import EXPORT_PREPARED, SECURITY_TYPES
 
 DENIAL_SLOTS = BoundedSemaphore(2)
 FAILURES = Counter('velorian_security_audit_failures_total', 'Audit failures, not proof of absent commit', ['reason'])
@@ -43,7 +43,12 @@ def make_event(kind, *, status, actor_type='anonymous', actor_user_id=None, subj
 
 def _values(event):
     encoded = serialize_event(event)
-    if event.event_type not in SECURITY_TYPES or event.recorded_at is not None or any(getattr(event,k) is not None for k in ('user_id','generation_run_id','conversation_id','project_id','usage_event_id','parent_event_id','sequence')):
+    forbidden = ('user_id','conversation_id','project_id','usage_event_id','parent_event_id','sequence')
+    if event.event_type != EXPORT_PREPARED: forbidden += ('generation_run_id',)
+    elif (event.generation_run_id is None or event.actor_type != 'user' or event.actor_user_id is None
+          or event.subject_user_id is not None or not 0 < event.metadata['export_bytes'] <= 512 * 1024):
+        raise SecurityAuditError()
+    if event.event_type not in SECURITY_TYPES or event.recorded_at is not None or any(getattr(event,k) is not None for k in forbidden):
         raise SecurityAuditError()
     return dict(id=event.event_id, event_type=event.event_type, schema_version=event.schema_version,
         actor_type=event.actor_type, actor_user_id=event.actor_user_id, subject_user_id=event.subject_user_id,

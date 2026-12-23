@@ -1,4 +1,5 @@
 export const DIAGNOSTIC_LABELS: Record<string, string> = {
+	'security.diagnostics_export_prepared': 'Диагностика подготовлена к экспорту',
 	CONTEXT_BUILD_STARTED: 'Сборка контекста начата', CONTEXT_BUILD_FINISHED: 'Сборка контекста завершена',
 	CONTEXT_PROTECTED_FACTS: 'Защищённые факты контекста', CONTEXT_COMPACT_RETRY: 'Повтор с компактным контекстом',
 	AI_FINAL_CONTEXT: 'Контекст подготовлен', AI_CALL_STARTED: 'AI-вызов начат', AI_FIRST_CONTENT: 'Первый контент AI',

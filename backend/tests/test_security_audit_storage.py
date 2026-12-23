@@ -123,13 +123,16 @@ def test_utf8_byte_limit_and_failed_migration_marker(store):
         with store.begin() as c:c.execute(SecurityAuditEvent.__table__.insert().values(values))
     with store.begin() as c:
         SCHEMA_MIGRATIONS.create(c)
-        for version,_ in MIGRATIONS[:-1]:
+        # Exercise LOG.2.2 itself even when later migrations have been appended.
+        position = next(i for i, (version, _) in enumerate(MIGRATIONS) if version == '20261224_02_security_audit')
+        preceding = MIGRATIONS[:position]
+        for version,_ in preceding:
             c.execute(SCHEMA_MIGRATIONS.insert().values(version=version,applied_at=datetime.now(timezone.utc)))
         c.execute(text('DROP INDEX ix_security_root_created'))
         c.execute(text('CREATE UNIQUE INDEX ix_security_root_created ON security_audit_events (request_id)'))
     with pytest.raises(RuntimeError):
         with store.begin() as c:run_migrations(c)
-    with store.connect() as c:assert c.scalar(text('SELECT count(*) FROM schema_migrations'))==len(MIGRATIONS)-1
+    with store.connect() as c:assert c.scalar(text('SELECT count(*) FROM schema_migrations'))==len(preceding)
 
 
 def test_http_critical_transactions_and_canonical_role_audit(store,monkeypatch):

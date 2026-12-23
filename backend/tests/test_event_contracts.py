@@ -26,6 +26,8 @@ def test_every_registered_event_has_a_serializable_safe_minimum(name):
     spec = EVENT_REGISTRY[name]
     level = next(level for level in ("INFO", "WARNING", "ERROR", "DEBUG", "CRITICAL") if level in spec.levels)
     metadata = {"old_role": "user", "new_role": "admin"} if name == "admin.role_changed" else {}
+    if name == 'security.diagnostics_export_prepared':
+        metadata = {'source': 'http', 'result': 'prepared', 'resource_type': 'generation_run', 'export_bytes': 512}
     payload = json.loads(c.serialize_event(c.build_event(name, level=level, metadata=metadata)))
     assert payload["event_type"] == name and payload["schema_version"] == 1
     assert payload["metadata"] == metadata

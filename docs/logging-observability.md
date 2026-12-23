@@ -1,10 +1,10 @@
-# Logging & Observability — LOG.0–LOG.5.1
+# Logging & Observability — LOG.0–LOG.5.2
 
 ## Статус и границы
 
-Текущий этап: LOG.5.1, административные read-only интерфейсы и Generation Timeline.
+Текущий этап: LOG.5.2, безопасный OWNER-only экспорт диагностики GenerationRun.
 Исторические разделы ниже сохраняют фактические границы прежних этапов; контракт Timeline
-описан в LOG.4, новые readers, UI и актуальные ограничения — в последнем разделе LOG.5.1.
+описан в LOG.4, readers/UI — в LOG.5.1, экспорт и разрешённое исключение для миграции — в LOG.5.2.
 
 LOG.0 — диагностика и согласованное направление развития; LOG.1 — контракт и privacy-граница.
 LOG.1.1 добавляет передачу серверного диагностического контекста; исходная ревизия этапа
@@ -1546,3 +1546,166 @@ git diff --check пройден. Это профильная приёмка, н�
 рабочая БД, пользовательский .env и реальные AI-вызовы не использовались. Блокеров LOG.4 в проверенном
 объёме не выявлено. К контракту интерфейса LOG.5.1 готово, сам этап и последующие работы не начаты.
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+
+## LOG.5.2 — безопасный экспорт диагностики GenerationRun
+
+Исходная ревизия `da1d195d2e73fd8dbd8d1c0f2cdc990c55a72a08`, та же ветка.
+По отдельному разрешению пользователя добавлена ровно одна миграция расширения `ck_security_type`.
+Новых таблиц/колонок в итоговой схеме нет; AI/GenerationRun/Memory, финансовый учёт и механизм
+доставки событий не изменены. LOG.6, retention/rotation/cleanup и массовый экспорт не реализованы.
+
+### HTTP и обязательный аудит
+
+`POST /api/admin/generation-runs/{run_id}/diagnostics/export`, без тела/настроек/путей к файлам.
+Только OWNER через прежний `require_owner`; штатный CSRF middleware обязателен. ADMIN/USER — 403,
+без сессии с валидным CSRF — 401; отсутствие/ошибка CSRF — 403, отсутствующий run — 404.
+После bounded подготовки роль повторно проверяется под identity lock перед аудитом.
+
+Успешный ответ: JSON attachment, постоянное имя `velorian-diagnostics.json` без UUID/PII,
+`Content-Disposition: attachment`, `Cache-Control: no-store`, `Pragma: no-cache`,
+`X-Content-Type-Options: nosniff`. Файл готовится в памяти, не сохраняется на сервере и не отправляется
+внешним сервисам. Ошибки подготовки дают безопасный `DIAGNOSTICS_EXPORT_UNAVAILABLE` (503),
+ошибки обязательного аудита/commit — прежний `SECURITY_AUDIT_UNAVAILABLE` (503), без attachment.
+
+Registry расширен типом `security.diagnostics_export_prepared`: category=security,
+guarantee=critical_audit, status=success, actor=user, destination=security_audit_store.
+В envelope разрешены реальный actor_user_id, целевой generation_run_id, время и штатные
+root/request/instance корреляции. Строгая metadata-схема: только `source=http`, `result=prepared`,
+`resource_type=generation_run`, `export_bytes=1..524288`. Для этого типа writer допускает только
+данную ресурсную ссылку; для семи прежних типов запрет generation_run_id сохранён.
+Имена пользователей, содержимое файла, псевдонимы, raw payload и сообщения исключений в аудит не входят.
+Ресурс хранится в envelope существующей таблицы; новая SQL-колонка не нужна.
+
+Используются прежние `require_event`, identity locks, INSERT/replay и append-only защита.
+Commit аудита выполняется **до создания attachment Response** и проверен отдельным подключением в тесте.
+При потере acknowledgement commit файл не выдаётся, хотя аудит уже мог сохраниться.
+Запись доказывает успешную подготовку сервером, а не получение/сохранение файла браузером.
+Обычная обработка 401/403/CSRF сохраняет прежнюю семантику отказов Security Audit.
+
+### Единственная миграция
+
+`20261228_01_diagnostics_export_audit` допускает только два исходных состояния CHECK: ровно семь
+прежних типов либо уже обновлённые восемь, с точным регистром строковых литералов.
+Другие/отсутствующие CHECK отвергаются, не заменяются
+расширенным разрешением. Историческая миграция LOG.2.2 не переписана.
+
+- PostgreSQL: ACCESS EXCLUSIVE lock и один транзакционный ALTER CHECK, с проверкой существующих строк.
+- SQLite: BEGIN IMMEDIATE и транзакционное пересоздание существующей таблицы с заменой ровно
+  одного CHECK. Исходные столбцы, остальные CHECK, PK, строки, индексы и триггеры сохраняются.
+  Промежуточная таблица исчезает при успехе/rollback; входящие FK вне согласованной схемы отклоняются.
+- Повторное применение к восьми типам — no-op; migration marker не ставится при ошибке.
+
+Применять существующим механизмом migrations в согласованном окне обслуживания: изменение CHECK
+требует блокировок и проверки истории, время на больших БД здесь не измерялось.
+Схема и сборка приложения должны обновляться согласованно. Откат только кода не удаляет аудит
+экспорта; возврат CHECK к семи типам при наличии новых записей невозможен без отдельного решения
+о сохранении аудита. Автоматический destructive downgrade не реализован.
+
+### Формат и граница конфиденциальности
+
+Версии `export_schema_version=1`, `event_schema_version=1`. Экспорт содержит:
+
+- `application`: Velorian и nullable версия, если в выбранных валидированных событиях есть одна
+  допустимая semver-версия из доверенной policy. Версия приложения сейчас не задана централизованно;
+  неизвестная/неоднозначная версия остаётся NULL, версия frontend package за неё не выдаётся.
+- `run`: безопасное состояние, nullable модель/провайдер/error_code и псевдонимы подтверждённых связей.
+- `entries`: серверный порядок LOG.4, kind/sources/link/ordering_evidence и безопасная проекция v1.
+  Сохранены parent links, отдельные usage_event_id попыток, локальный sequence, retry, Stop,
+  Context/Memory/RAG, измеренные duration/TTFT и нормализованный finish_reason. Несуществующие
+  tool-этапы не добавляются; будущий тип должен пройти review registry и export allowlist.
+- `receipts`: до 100 канонических AIUsageEvent, только для наблюдаемых usage IDs выбранной страницы,
+  с одновременно совпадающими run и user и временем не позже cutoff. Токены и nullable
+  `estimated_cost_usd` — факты зарегистрированных квитанций, не полный ledger/счёт провайдера.
+  Никакого суммирования дублей или вывода нулевого расхода из отсутствия квитанции.
+- `completeness`, `sources`, `causal_order`, `truncated`, `limitations`: наблюдаемые ограничения,
+  unknown/partial и nullable подтверждение потерь. Полнота и отсутствие потерь не заявляются.
+
+Для каждого документа строится новая локальная карта `UUID → id-N`, единая для всех ID-полей
+run/events/receipts. Повторный исходный ID получает тот же алиас независимо от роли поля.
+Entry IDs пересобираются из kind и алиаса. Карта соответствий, исходные UUID, курсоры и view digest
+не выдаются. `parent_in_export` показывает наличие предка именно в итоговом файле;
+отсутствующая строка не превращает подтверждённую ссылку в выдуманное событие.
+
+Вместо абсолютных created/started/finished/recorded/snapshot времён используются смещения в мс
+от создания run, `time_basis=run_created_at`. Отрицательное смещение возможно при clock skew;
+смещения не являются измерениями продолжительности. duration/TTFT берутся только из событий.
+`estimated_tokens` (включая legacy AI_FINAL_CONTEXT input_tokens) отделены от `provider_usage`.
+Явные NULL сохраняются; неизвестные значения не превращаются в нули.
+
+Экспортная сериализация не копирует произвольные структуры: повторно валидирует v1 и создаёт
+собственные фиксированные поля, числовой allowlist, разрешённые enum и проверенные model/provider.
+Exception types/raw reasons/URLs/paths/prompts/Memory/documents/credentials в проекцию не входят.
+Неизвестные вложенные metadata отвергаются вместе с записью, с `export_invalid_record` и partial.
+Прочие дополнительные поля источника не рендерятся. Это **псевдонимизация, не полная анонимность**:
+модель, структура связей, численные показатели и относительное время могут позволить сопоставление
+с другими данными. Файл остаётся чувствительной диагностикой; автоматической внешней отправки нет.
+
+### Лимиты и интерфейс
+
+Ровно один `read_timeline(page_size=100)`, без обхода cursor/pages. Сохранены лимиты LOG.4:
+6 файлов × 128 KiB, 4096 строк, LIMIT 257 / до 256 сохранённых строк на SQL direct/root branch; максимум 6 диагностических
+SELECT Timeline плюс одна ограниченная receipt-выборка по PK/owner/run, сверх авторизации и аудита.
+`receipts_scope=bounded_direct_run_attempts`; это независимые подтверждённые квитанции выбранного
+bounded чтения, не полный usage run. При дальнейшей обрезке события этих попыток могут не войти в файл.
+
+Итоговый UTF-8 JSON не более 512 KiB. При превышении удаляются целые записи с конца,
+пересчитываются служебные признаки и выполняется повторная сериализация. Байты строки не обрезаются:
+JSON всегда валиден. `export_size_limit` / `timeline_page_limit` переводят историю в partial;
+ограничения источников и parent outside также явно сохраняются. Растущий журнал не дочитывается.
+
+На `/admin/generations/:runId` только OWNER видит «Экспорт диагностики» и пояснение о псевдонимизации.
+Используются прежние Button/loading и CSRF transport. In-flight guard блокирует повторные клики,
+ошибки показываются безопасным текстом; возможен только явный повтор пользователем.
+Ответы прежнего run/аккаунта/размонтированного экрана не запускают скачивание.
+Object URL отзывается после запуска скачивания; браузерное имя также постоянное, не из недоверенного header.
+
+### Приёмка LOG.5.2
+
+- Профильный backend: **258 passed / 5.87s** (8 модулей); после уточнения очистки собственных
+  synthetic receipts — **12 passed / 0.88s** адресно. Проверены OWNER/admin/user/anonymous,
+  CSRF, 404, отзыв роли до/во время подготовки, псевдонимы/причинные связи, вложенные секреты,
+  неизвестные значения, 512 KiB и валидная обрезка, заголовки, commit до Response и отказ без аудита.
+- Финальная адресная storage-матрица: **14 passed SQLite / 1.83s**, **14 passed PostgreSQL / 3.20s**:
+  пять сценариев новой миграции и девять прежних storage/append-only/replay/rollback/
+  critical transaction сценарии. Старые строки, все семь типов, строгие CHECK, индексы/триггеры,
+  повтор и rollback проверены. Первая PG-попытка исправила только новую историческую фикстуру:
+  `to_metadata` не переносит ddl_if; ограничения обоих диалектов теперь выбираются явно.
+  Финальная перепроверка выполнена после отдельной red/green регрессии сравнения литералов CHECK:
+  приведение SQL-синтаксиса к нижнему регистру не должно скрывать несовместимый словарь типов.
+- PostgreSQL 17 — одноразовый `velorian-log52-postgres`, существующий локальный образ,
+  tmpfs, синтетические credentials, localhost:55439 и disposable схемы. Контейнер удалён после тестов.
+- Frontend: **60 passed / 2.46s**, 5 профильных модулей; скачивание, busy/retry, 401/403/404/503,
+  смена run/аккаунта, отсутствие кнопки у admin/user и совместимость Timeline/аналитики.
+  Ожидаемые error logs негативных API-тестов есть; unhandled errors/act warnings нет.
+- Адресный ESLint затронутых TS/TSX и `tsc -b` пройдены; production build через прежний
+  `e2e/observability.vite.config.ts` (envDir=false, без application proxy) — exit 0.
+- Браузер: **2 passed / 3.5s**, production preview и mock API, desktop/light и mobile/dark:
+  реальный download с ожидаемыми именем/JSON, CSRF, ручной retry после 503, без page errors/
+  неожиданных API. Использован установленный проектный Playwright, зависимости не устанавливались.
+- `git diff --check` пройден; перед единственным коммитом этапа проверен staged-состав: только
+  реализация LOG.5.2, одна разрешённая миграция, профильные тесты и эта документация.
+
+Воспроизведение профильных проверок:
+
+```bash
+# backend (SQLite API и storage)
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q --tb=short --show-capture=no \
+  tests/test_security_audit.py tests/test_security_audit_storage.py tests/test_diagnostics_export.py \
+  tests/test_export_audit_migration.py tests/test_generation_timeline.py tests/test_backend_contracts.py \
+  tests/test_event_contracts.py tests/test_admin_observability.py
+# только disposable PostgreSQL на localhost:55439, не DATABASE_URL приложения
+PYTHON_DOTENV_DISABLED=1 LOG21_TEST_PG=1 .venv/bin/python -m pytest -q \
+  tests/test_export_audit_migration.py tests/test_security_audit_storage.py
+
+# frontend
+npm test -- src/components/Analytics/OwnerDiagnosticsExport.test.tsx src/api/diagnosticsExportApi.test.ts \
+  src/pages/AdminObservability.test.tsx src/api/adminApi.test.ts src/pages/AdminAnalyticsPages.test.tsx
+npm run build -- --config e2e/observability.vite.config.ts
+./node_modules/.bin/playwright test --config playwright.export.config.ts
+```
+
+Полные frontend/backend регрессы, S3 и нагрузочные проверки не запускались. Рабочие БД/журналы,
+backend/data, пользовательские данные и реальные AI не использовались. Гарантия доставки файла,
+полная анонимность, полный архив и неизвестные метрики не заявляются. В проверенном объёме блокеров
+LOG.5.2 нет; готово к LOG.6, сам этап не начат.
+Применены skill-router, Software Architecture, TDD, Webapp Testing и Verification Before Completion.

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { getAdminGenerations, getGenerationTimeline } from '../api/adminApi';
 import { ApiError } from '../api/httpClient';
+import { OwnerDiagnosticsExport } from '../components/Analytics/OwnerDiagnosticsExport';
 import { AdminShell } from '../components/Admin/AdminShell';
 import { AnalyticsState, StatCard } from '../components/Analytics/AnalyticsUi';
 import { CursorPagination, DiagnosticEventContent, DiagnosticEventLinks, DiagnosticState, RunStatusBadge } from '../components/Analytics/DiagnosticUi';
@@ -41,6 +42,7 @@ function TimelineView({ runId }: { runId: string }) {
 		<div className="profile-analytics admin-analytics observability">
 			<div className="observability__toolbar"><Link to="/admin/generations">Все генерации</Link><Button variant="outline" onClick={refresh}>Обновить</Button></div>
 			<DiagnosticState state={visibleState} retry={refresh}>{(data) => <>
+				<OwnerDiagnosticsExport runId={runId} />
 				<dl className="profile-analytics__account-grid">
 					<div><dt>GenerationRun</dt><dd><code>{data.run.id}</code></dd></div>
 					<div><dt>Пользователь</dt><dd>{usage?.user?.login ?? data.run.user_id}</dd></div>
