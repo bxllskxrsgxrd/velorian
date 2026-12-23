@@ -15,7 +15,7 @@ def test_openapi_matches_stage_1():
 	baseline = json.loads((BASELINE / "openapi.json").read_text(encoding="utf-8"))
 	current = app.openapi()
 	admin_additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity",
-		"/api/admin/generation-runs/{run_id}/timeline"}
+		"/api/admin/generation-runs/{run_id}/timeline", "/api/admin/generation-runs", "/api/admin/agent-activity", "/api/admin/security"}
 	project_additions = {
 		"/api/projects": {"get", "post"},
 		"/api/projects/{project_id}": {"get", "patch", "delete"},
@@ -29,6 +29,7 @@ def test_openapi_matches_stage_1():
 		assert set(current["paths"][path]) == methods
 	new_schemas = {"ProjectNamePayload", "ConversationCreatePayload", "ConversationProjectPayload"}
 	new_schemas |= {"TimelineResponse", "RunSnapshot", "TimelineEntry", "EventEnvelope", "SourceInfo", "Completeness"}
+	new_schemas.add("GenerationRunStatus")
 	assert set(current["components"]["schemas"]) - set(baseline["components"]["schemas"]) == new_schemas
 	current = deepcopy(current)
 	create_schema = current["components"]["schemas"]["ConversationCreatePayload"]

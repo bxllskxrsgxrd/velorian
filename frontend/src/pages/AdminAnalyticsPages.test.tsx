@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/httpClient';
 import { RequireAdmin } from '../components/RoleGuard/RequireAdmin';
 import type { AuthUser } from '../types/chat';
 import { AdminUsagePage, AdminActivityPage } from './AdminAnalyticsPages';
+import { useAuthStore } from '../stores/authStore';
 
 const api = vi.hoisted(() => ({ getAdminUsage: vi.fn(), getAdminUsageUsers: vi.fn(), getAdminUsageEvents: vi.fn(), getAdminActivity: vi.fn() }));
 vi.mock('../api/adminApi', () => api);
@@ -138,4 +139,13 @@ it('shows an empty selected account without fetching other users', async () => {
 	expect(await screen.findByText('Вызовов нет.')).toBeInTheDocument();
 	expect(screen.getByText('AI-запросы не найдены.')).toBeInTheDocument();
 	expect(api.getAdminUsageUsers).not.toHaveBeenCalled();
+});
+
+it('clears reused user activity when the signed-in account changes', async () => {
+	useAuthStore.getState().setUser({ ...user, id: 'admin-a', role: 'admin' });
+	mount('/admin/activity');
+	await screen.findByText('Выполнен вход');
+	api.getAdminActivity.mockReturnValue(new Promise(() => {}));
+	act(() => useAuthStore.getState().setUser({ ...user, id: 'admin-b', role: 'admin' }));
+	expect(screen.queryByText('Выполнен вход')).not.toBeInTheDocument();
 });

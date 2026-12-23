@@ -30,4 +30,11 @@ describe('AdminPage access', () => {
 
 		expect(screen.getByRole('main', { name: 'Администрирование' })).toBeInTheDocument();
 	});
+
+	it('exposes all observability sections without replacing AI Usage', () => {
+		renderAdmin('admin');
+		for (const name of ['Действия пользователей', 'Действия агента', 'Генерации', 'Безопасность', 'Использование AI']) {
+			expect(screen.getByRole('button', { name })).toBeInTheDocument();
+		}
+	});
 });

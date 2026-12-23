@@ -18,6 +18,11 @@ import { ProfileActivityPage } from './pages/ProfileActivityPage';
 import { ProfileSecurityPage } from './pages/ProfileSecurityPage';
 import { AdminUsagePage, AdminActivityPage } from './pages/AdminAnalyticsPages';
 
+const AdminGenerationsPage = lazy(() => import('./pages/AdminObservabilityPages').then((module) => ({ default: module.AdminGenerationsPage })));
+const AdminAgentActivityPage = lazy(() => import('./pages/AdminObservabilityPages').then((module) => ({ default: module.AdminAgentActivityPage })));
+const AdminSecurityPage = lazy(() => import('./pages/AdminObservabilityPages').then((module) => ({ default: module.AdminSecurityPage })));
+const AdminGenerationTimelinePage = lazy(() => import('./pages/AdminGenerationTimelinePage').then((module) => ({ default: module.AdminGenerationTimelinePage })));
+
 const KnowledgePage = lazy(() => import('./pages/KnowledgePage'));
 const ProjectPage = lazy(() => import('./pages/ProjectPage').then((module) => ({ default: module.ProjectPage })));
 const KnowledgeEditorPage = lazy(() => import('./pages/KnowledgeEditorPage').then((module) => ({ default: module.KnowledgeEditorPage })));
@@ -85,6 +90,10 @@ function App() {
 		<Route path="/admin/users" element={<RequireAdmin user={user}><AdminUsersPage currentUser={user} /></RequireAdmin>} />
 		<Route path="/admin/usage" element={<RequireAdmin user={user}><AdminUsagePage /></RequireAdmin>} />
 		<Route path="/admin/activity" element={<RequireAdmin user={user}><AdminActivityPage /></RequireAdmin>} />
+		<Route path="/admin/agent-activity" element={<RequireAdmin user={user}><AdminAgentActivityPage /></RequireAdmin>} />
+		<Route path="/admin/generations" element={<RequireAdmin user={user}><AdminGenerationsPage /></RequireAdmin>} />
+		<Route path="/admin/generations/:runId" element={<RequireAdmin user={user}><AdminGenerationTimelinePage /></RequireAdmin>} />
+		<Route path="/admin/security" element={<RequireAdmin user={user}><AdminSecurityPage /></RequireAdmin>} />
 		<Route path="/admin/users/:userId/usage" element={<RequireAdmin user={user}><AdminUsagePage /></RequireAdmin>} />
 		<Route path="/admin/users/:userId/activity" element={<RequireAdmin user={user}><AdminActivityPage /></RequireAdmin>} />
 		<Route path="*" element={<Navigate to="/chat/new" replace />} />

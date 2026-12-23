@@ -1,9 +1,10 @@
-# Logging & Observability — LOG.0–LOG.4
+# Logging & Observability — LOG.0–LOG.5.1
 
 ## Статус и границы
 
-Текущий этап: LOG.4, read-only Generation Timeline. Исторические разделы ниже сохраняют фактические
-границы прежних этапов; актуальный API и ограничения чтения описаны в последнем разделе LOG.4.
+Текущий этап: LOG.5.1, административные read-only интерфейсы и Generation Timeline.
+Исторические разделы ниже сохраняют фактические границы прежних этапов; контракт Timeline
+описан в LOG.4, новые readers, UI и актуальные ограничения — в последнем разделе LOG.5.1.
 
 LOG.0 — диагностика и согласованное направление развития; LOG.1 — контракт и privacy-граница.
 LOG.1.1 добавляет передачу серверного диагностического контекста; исходная ревизия этапа
@@ -269,6 +270,171 @@ PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q \
 Файл backend/Dockerfile copy на исходной проверке отсутствовал; действий с ним не выполнялось.
 
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+
+## LOG.5.1 — административные интерфейсы
+
+Исходная ревизия `aaaa2598c523fb9991a18c076a8415995ba4e06a`, ветка `feat/logging-observability`.
+Переиспользованы AdminShell, AnalyticsUi, CustomSelect, Button, существующие SCSS и темы Velorian.
+Новые страницы загружаются через существующий React lazy/Suspense. Остальная админка не переработана.
+Схема, индексы, writers, бизнес-логика AI/GenerationRun/Memory и финансовый ledger не изменены.
+Экспорт LOG.5.2, retention/ротация/очистка и новые сервисы не реализованы.
+
+### Страницы и источники
+
+| Страница | Источник и назначение |
+| --- | --- |
+| `/admin/activity` | Прежний общий журнал действий пользователей и прежний API; сохранены scoped user-страницы |
+| `/admin/agent-activity` | Ограниченное окно валидированных v1 agent-событий JSONL: Context Builder, Memory, RAG, AI/lifecycle |
+| `/admin/generations` | Серверный список GenerationRun, безопасная идентичность пользователя и прямые канонические usage-квитанции |
+| `/admin/generations/:runId` | Прежний Timeline API LOG.4, без изменения его контракта; отдельная текущая SQL-сводка квитанций выбранного run |
+| `/admin/security` | Канонические SecurityAuditEvent и RoleChangeAudit; без повторной Activity-проекции смены роли |
+
+Прежние `/admin`, `/admin/users`, `/admin/usage`, `/admin/users/:userId/{usage,activity}`,
+`/profile/activity`, `/profile/usage` и `/profile/security` сохранены.
+
+### Добавочные read-only API
+
+Все три маршрута используют `require_admin`, синхронные worker handlers и `Cache-Control: no-store` /
+`Pragma: no-cache`. Ни один из них не принимает путь к файлу. Изменяемых методов нет.
+
+| GET | Поддерживаемые параметры | Результат |
+| --- | --- | --- |
+| `/api/admin/generation-runs` | `period`, `userId`, `runId`, `provider`, `model`, `status`, `page`, `pageSize` | `runs`, `page`, `pageSize`, `total`, `totalPages` |
+| `/api/admin/agent-activity` | `period`, `userId`, `eventType`, `status`, `pageSize`, `cursor` | `events` (канонические v1), `source`, `completeness`, `conflicts`, `snapshot_at`, `next_cursor`, `has_more` |
+| `/api/admin/security` | `period`, `actorUserId`, `subjectUserId`, `eventType`, `status`, `page`, `pageSize` | `events`, `page`, `pageSize`, `total`, `totalPages` |
+
+`period=7d|30d|90d|all`, по умолчанию 30d; `pageSize=1..100`, по умолчанию 20.
+SQL `page=1..100000`; UUID проверяются backend. Строковые фильтры ограничены длиной и используют
+точное SQL-сравнение с bound parameters. Неподдерживаемые статусы/типы возвращают 422, безопасный код
+для неизвестного типа — `OBSERVABILITY_FILTER_INVALID`. UI предлагает только поддерживаемые фильтры.
+
+GenerationRun сортируется сервером по `(created_at DESC, id DESC)`. Страница требует COUNT,
+ограниченный SELECT запуска, один bounded lookup `{id,login}` и одну GROUP BY выборку AIUsageEvent
+по ID страницы. Нет чтения сообщений, N+1, загрузки всех квитанций в Python или JSONL-сканирования
+для списка генераций. Пустая страница не запрашивает users/usage.
+
+Поля запуска: `id`, `user`, `createdAt`, `startedAt`, `finishedAt`, `provider`, `model`, `status`,
+`durationMs`, `errorCode`, `usage`. Модель/провайдер проходят текущую policy, errorCode — allowlist.
+`usage` содержит `requestCount`, nullable `inputTokens/outputTokens/cachedTokens/totalTokens/knownCostUsd`,
+`unknownCostCount`, `unknownTokenCount`. Суммы — только AIUsageEvent с одновременно совпадающими
+`generation_run_id` и `user_id`. Legacy correlation/root не превращается в прямую финансовую связь.
+`knownCostUsd` — известная часть прежней ориентировочной стоимости из квитанций, не счёт провайдера.
+Unknown tokens/cost не заменяются нулём; `requestCount=0` означает лишь отсутствие таких квитанций.
+`unknownTokenCount` сохраняет прежнюю семантику аналитики: число квитанций без total_tokens.
+
+GenerationRun не хранит durable monotonic duration, поэтому `durationMs` списка пока NULL даже
+при наличии UTC started/finished. Интерфейс не восстанавливает измерение из wall clock и не выдаёт
+сумму latency AI-вызовов за длительность run. Timeline показывает измеренные длительности событий,
+TTFT отдельных попыток и `run_elapsed_ms` из GENERATION_STATE_CHANGED. Верхняя длительность
+доступна только при согласованном терминальном измерении текущей страницы того же run/user/status;
+без него — «Нет данных». На другой странице измерение может быть недоступно.
+Токены AI_FINAL_CONTEXT и `estimated_*` обозначены как оценки, отдельно от provider usage.
+
+Security API делает COUNT и ограниченный SELECT над UNION ALL двух канонических SQL-проекций,
+с серверными фильтрами и порядком `(createdAt DESC,id DESC)`. Возвращает `id`, `eventType`,
+`actorType`, nullable `actorUserId/subjectUserId`, `status`, nullable safe `errorCode`, `createdAt`,
+`source=security_audit|role_change_audit`, nullable `oldRole/newRole`.
+Envelope, metadata, legacy correlation и произвольные исключения вообще не выбираются.
+Исторические RoleChangeAudit остаются проекциями реальных записей; v1 envelope и связи им не выдумываются.
+Actor и subject не смешиваются; anonymous/неизвестная идентичность явно отображается.
+
+### Ограниченное окно Agent Activity
+
+Переиспользуется LOG.4 `timeline_jsonl.read_window`: только настроенный сервером файл и известные
+архивы, максимум 6 файлов × 128 KiB, 4096 строк, 1024 совпадения. Все v1 проходят registry/policy,
+v0, malformed/незавершённые строки учитываются как ограничения и не выдаются raw. Произвольный
+JSONL не становится API. Нет filesystem IO в event loop; symlink/non-regular ограничения LOG.4 сохранены.
+
+Выдаются только category=agent и совпадения серверных фильтров. Идентичные event_id дедуплицируются;
+противоречивые копии одного ID исключаются, их число показывается как conflicts.
+Список упорядочен по `(created_at DESC,event_id DESC)`; это порядок представления, не доказательство
+причинности и не глобальный sequence. Страница до 100 событий и 480 KiB сериализованных entries
+плюс небольшая служебная часть, всё окно ограничено 1024 совпадениями reader.
+
+Курсор использует bounded snapshot-механику LOG.4, привязан к фильтрам и cutoff; digest — идентификатор
+представления, не полномочие доступа. При изменении видимого набора/ротации возвращается 409
+`TIMELINE_CHANGED`, при некорректном курсоре — 422 `TIMELINE_CURSOR_INVALID`.
+Полнота всегда `unknown` либо `partial`, включая отсутствующий файл и достигнутые лимиты.
+`has_more=false` означает конец доступного окна, а не конец всей истории. Полного поиска JSONL/архива нет.
+
+### Timeline, загрузка и права
+
+Порядок `entries` LOG.4 сохраняется без сортировки на frontend. Отображаются sources, direct_run /
+operation_root, parent_event_id, local sequence с явной оговоркой, usage_event_id отдельных full/compact
+попыток. Причинный предок на странице — ссылка; вне страницы — идентификатор с пояснением.
+Из observed событий видны Context/Memory/RAG, retry, Stop, reconnect и фоновые задачи.
+Новых tool-событий текущий registry не добавляет; отсутствующие этапы UI не выдумывает.
+Конфликт causal order, причины unknown/partial и сведения об источниках показаны явно;
+неизвестность потерь не превращается в подтверждённое отсутствие потерь.
+
+Timeline запрашивает одну первую страницу LOG.4 и одну точную SQL-сводку через
+`generation-runs?period=all&runId=...&page=1&pageSize=1`. Сводка usage — отдельное текущее чтение,
+а не атомарный финансовый snapshot с cutoff Timeline. При переходе между страницами она не перезапрашивается;
+ручное обновление перечитывает оба источника. TTFT/durations разных попыток не складываются.
+
+Есть loading/empty/error, ручное обновление и серверная пагинация. При 409 прежняя цепочка страниц
+становится недоступной: показано предложение повторить чтение с первой страницы. «Повторить»/
+«Обновить» сбрасывают курсоры; автоматических повторов и polling нет. 403 скрывает результаты,
+404 отображает отсутствие генерации, 422 предлагает проверить фильтры, 401 завершает локальную сессию.
+403 от параллельной сводки также закрывает Timeline. Новые запросы и отображение привязаны к run,
+фильтрам, странице, refresh и объекту текущего аккаунта. Поздние success/error другого контекста
+игнорируются, включая старый 401; быстрый A → B → A сбрасывает цепочку курсоров.
+Такая же изоляция аккаунтов добавлена в переиспользуемое административное чтение Activity/AI Usage.
+
+| Роль | Общие списки и Timeline | Персональные Activity / AI Usage | Изменение ролей |
+| --- | --- | --- | --- |
+| Без сессии | Backend 401, интерфейс входа | Backend 401 | Backend 401 |
+| user | Backend 403, frontend guard | Только свои данные, прежний контракт | Backend 403 |
+| admin | Безопасное read-only представление | Только свои данные, прежний контракт | Backend 403 |
+| owner | То же read-only представление | Только свои данные, прежний контракт | Прежние owner-only ограничения |
+
+Frontend guards дополняют backend RBAC; роль проверяется заново на каждом запросе, отзыв проверен тестами.
+Новые ответы не содержат email/password hash, текстов переписки/документов/Memory, idempotency keys,
+серверных путей или произвольных exception messages. Frontend не рендерит raw JSON/envelope:
+для метрик используется явный display allowlist. Доступ к экспорту из read-only роли не следует.
+
+### Проверки LOG.5.1 и остаточные ограничения
+
+- Полный frontend-прогон: **36 файлов, 246 passed / 10.40s**, exit 0. Включает 26 сценариев новых
+  интерфейсов, существующие AdminShell/users/analytics, профильные страницы и остальную frontend-регрессию.
+  В негативных тестах есть ожидаемые error logs; unhandled errors и предупреждений act не обнаружено.
+- Профильный backend: **250 passed / 9.60s**, exit 0. Роли и отзыв, server filters/границы/пагинация,
+  прямые usage-связи, nullable метрики без UTC inference, canonical security, privacy, Timeline,
+  OpenAPI и прежние admin/profile endpoints. Новые синтетические usage-квитанции очищаются фикстурой,
+  чтобы не загрязнять существующие тесты глобальной аналитики.
+- ESLint: `npm run lint`, exit 0. Production: `npm run build -- --config e2e/observability.vite.config.ts`,
+  включая `tsc -b`, exit 0. Тестовый Vite config сохраняет production build-настройки, отключает .env
+  и application proxy; зависимости не устанавливались.
+- Браузер: **4 passed / 9.3s**, Chromium headless, production preview с полностью перехваченным mock API;
+  1440×1000 / 390×844 × light/dark. Проверены все новые разделы, cursor/SQL pagination, empty filter,
+  TTFT/attempts, ручной restart после 409 и переходы к прежним Activity/AI Usage. Нет page errors,
+  неожиданных API-запросов и горизонтального overflow. Скриншоты просмотрены.
+  Python Playwright отсутствует; использован установленный проектный `@playwright/test`, без установки.
+- `git diff --check` пройден; перед отдельным коммитом проверен staged-состав LOG.5.1: 24 файла,
+  только реализация, профильные тесты/браузерные фикстуры и эта документация.
+
+Команды воспроизведения (из соответствующей директории):
+
+```bash
+# frontend
+npm test -- --reporter=dot
+npm run lint
+npm run build -- --config e2e/observability.vite.config.ts
+./node_modules/.bin/playwright test --config playwright.observability.config.ts
+
+# backend
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q --tb=short --show-capture=no \
+  tests/test_admin_analytics.py tests/test_admin_users.py tests/test_security_audit.py \
+  tests/test_profile.py tests/test_admin_observability.py tests/test_generation_timeline.py \
+  tests/test_backend_contracts.py tests/test_event_contracts.py
+```
+
+Это полный frontend-прогон и профильная backend-приёмка; полный backend/PostgreSQL/S3,
+нагрузочные проверки, реальные AI, рабочая БД и пользовательские данные не использовались.
+Ограничения best effort/окна/unknown и отдельного времени чтения сводки сохраняются.
+SQL offset/COUNT могут дорожать на больших историях; performance-инфраструктура/индексы этим этапом
+не менялись. Блокеров LOG.5.1 в проверенном объёме нет; готово к LOG.5.2, который не начат.
+Применены skill-router, Frontend Design, TDD, Webapp Testing и Verification Before Completion.
 В рамках LOG.1 блокеров не выявлено; ограничения физической доставки, retention, полного аудита и
 долговременного хранения v1-связей остаются границами последующих этапов. Результаты LOG.1.1 приведены ниже.
 

@@ -22,17 +22,20 @@ const STATUS_OPTIONS = [{ value: '', label: 'Все статусы' }, { value: 
 
 function useAdminRead<T>(key: string, load: () => Promise<T>, reload: number) {
 	const navigate = useNavigate();
-	const [state, setState] = useState<{ key: string; value?: T; error?: unknown } | null>(null);
-	const requestKey = `${key}:${reload}`;
+	const actor = useAuthStore((state) => state.user);
+	const [state, setState] = useState<{ key: string; actor: typeof actor; value?: T; error?: unknown } | null>(null);
+	const requestKey = JSON.stringify([key, reload, actor?.id, actor?.role]);
 	useEffect(() => {
 		let active = true;
-		load().then((value) => { if (active) setState({ key: requestKey, value }); }).catch((error: unknown) => {
-			if (!active) return;
-			setState({ key: requestKey, error });
+		const current = () => active && useAuthStore.getState().user === actor;
+		load().then((value) => { if (current()) setState({ key: requestKey, actor, value }); }).catch((error: unknown) => {
+			if (!current()) return;
+			setState({ key: requestKey, actor, error });
 			if (error instanceof ApiError && error.status === 401) {
 				useAuthStore.getState().setUser(null);
 			} else if (error instanceof ApiError && error.status === 403) {
-				void getCurrentUser().then((user) => useAuthStore.getState().setUser(user)).catch(() => useAuthStore.getState().setUser(null));
+				void getCurrentUser().then((user) => { if (useAuthStore.getState().user === actor) useAuthStore.getState().setUser(user); })
+					.catch(() => { if (useAuthStore.getState().user === actor) useAuthStore.getState().setUser(null); });
 				navigate('/chat/new', { replace: true });
 			} else if (!(error instanceof ApiError && error.status === 404)) {
 				reportError('ADMIN_ANALYTICS_LOAD_FAILED', error);
@@ -41,8 +44,8 @@ function useAdminRead<T>(key: string, load: () => Promise<T>, reload: number) {
 		return () => { active = false; };
 	// A canonical key represents every server-side filter and page; old responses cannot match it.
 	// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [requestKey]);
-	return state?.key === requestKey ? state : null;
+	}, [requestKey, actor]);
+	return state?.key === requestKey && state.actor === actor ? state : null;
 }
 
 function ViewState<T>({ state, retry, empty, children }: {
