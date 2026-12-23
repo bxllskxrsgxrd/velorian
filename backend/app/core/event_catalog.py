@@ -24,7 +24,7 @@ COUNT = FieldRule("integer")
 DURATION = FieldRule("number", maximum=31_536_000_000)
 PROVIDER = choices("groq", "gemini")
 TASK = choices("chat", "title", "summary", "memory", "knowledge", "file_generation")
-PURPOSE = choices("chat", "title", "summary", "branch_summary", "memory", "memory_extraction", "knowledge", "file_generation")
+PURPOSE = choices("chat", "title", "summary", "branch_summary", "memory", "memory_extraction", "knowledge", "file_generation", "vision")
 ATTEMPT = choices("full", "compact", "initial", "retry")
 STAGE = choices("start", "provider_stream", "response_processing", "finalization", "post_completion",
                 "persistence_exhausted", "draft", "shutdown", "cancellation", "timeout", "state_recovery")
@@ -127,8 +127,17 @@ _register("GROQ_API_ERROR", "agent", "ERROR", statuses=HTTP_STATUSES | {"error"}
 _register("AI_FINAL_CONTEXT", "agent", "INFO", statuses=frozenset({"prepared"}), actor="agent",
           fields={**AI_FIELDS, "task_type": TASK, "attempt": ATTEMPT, "output_limit": COUNT, "message_count": COUNT,
                   **{name: COUNT for name in ("system_tokens", "summary_tokens", "memory_tokens", "history_tokens", "user_tokens", "input_tokens")}})
-_register("AI_PROVIDER_ATTEMPT_FINISHED", "agent", "INFO WARNING", statuses=AI_STATUSES, actor="agent",
-          fields={**AI_FIELDS, **TOKENS, "task_type": TASK, "attempt": ATTEMPT, "output_limit": COUNT,
+_CALL_TIMES = {key:DURATION for key in ('admission_ms','ttft_ms','provider_elapsed_ms','call_elapsed_ms')}
+_CALL_FIELDS = {**AI_FIELDS,**_CALL_TIMES,'attempt':ATTEMPT,'retry_index':COUNT,
+    'dispatch_state':choices('not_started','unconfirmed','confirmed'),
+    'evidence':choices('http_response','sdk_chunk','sdk_result','error_response'),
+    'budget_mode':choices('enforced','isolated','unknown'),
+    'reserved_units':FieldRule('integer',maximum=9_000_000_000_000_000_000)}
+for _call_event in ('AI_ADMISSION_DECISION','AI_CALL_STARTED','AI_PROVIDER_INTERACTION_CONFIRMED','AI_FIRST_CONTENT'):
+    _register(_call_event,'agent','INFO WARNING ERROR',statuses=frozenset({'granted','denied','started','success','error','cancelled'}),
+        actor='agent',fields=_CALL_FIELDS,errors=APP_ERROR_CODES)
+_register("AI_PROVIDER_ATTEMPT_FINISHED", "agent", "INFO WARNING ERROR", statuses=AI_STATUSES, actor="agent", errors=APP_ERROR_CODES,
+          fields={**_CALL_FIELDS, **TOKENS, "task_type": TASK, "attempt": ATTEMPT, "output_limit": COUNT,
                   "latency_ms": DURATION, "exception_type": EXCEPTION,
                   "finish_reason": choices("stop", "output_limit", "safety", "tool_call", "other", "unknown"),
                   "finish_reason_raw": choices("stop", "length", "content_filter", "tool_calls", "function_call",
@@ -138,7 +147,18 @@ _register("AI_PROVIDER_ATTEMPT_FINISHED", "agent", "INFO WARNING", statuses=AI_S
                       "MALFORMED_RESPONSE", "FINISH_REASON_UNSPECIFIED"),
                   "prompt_block_reason": choices("safety", "other"),
                   "prompt_block_reason_raw": choices("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "MODEL_ARMOR", "JAILBREAK", "OTHER")})
-_register("AI_BUDGET_RESERVATION_EXCEEDED", "system", "WARNING")  # The ledger remains operational, never telemetry.
+_MONEY = FieldRule('integer',maximum=9_000_000_000_000_000_000)
+_register('AI_BUDGET_FINALIZATION','agent','INFO WARNING ERROR',statuses=AI_STATUSES,actor='agent',errors=APP_ERROR_CODES,
+    fields={**AI_FIELDS,'actual_units':_MONEY,'reserved_units':_MONEY,'cost_state':choices('known','unknown'),
+        'commit_ack':choices('confirmed','unconfirmed')})
+_register("AI_BUDGET_RESERVATION_EXCEEDED", "system", "WARNING",fields={'actual_units':_MONEY,'reserved_units':_MONEY})
+_register('AI_USAGE_RECORDED','agent','INFO WARNING ERROR',statuses=AI_STATUSES,actor='agent',fields={**AI_FIELDS,**TOKENS,
+    'task_type':TASK,'cost_state':choices('known','unknown'),'usage_state':choices('known','partial','unknown'),'cost_units':_MONEY})
+_register('GENERATION_STATE_CHANGED','agent','INFO WARNING ERROR',statuses=RUN_STATUSES,actor='agent',errors=APP_ERROR_CODES,
+    fields={'previous_status':choices('queued','running','completed','failed','stopped','interrupted'),
+        'run_elapsed_ms':DURATION,'recovery':choices('none','orphan')})
+_register('GENERATION_ADMISSION','agent','INFO WARNING ERROR',statuses=frozenset({'granted','denied'}),actor='agent',errors=APP_ERROR_CODES,
+    fields={'admission_ms':DURATION})
 _register("BRANCH_SUMMARY_METRICS", "agent", "INFO WARNING", statuses=AI_STATUSES, actor="agent",
           fields={**AI_FIELDS, **TOKENS, "phase": choices("generation", "persistence"),
                   "result": choices("accepted", "persisted", "error", "provider_error", "cancelled", "input_too_large", "persistence_error",

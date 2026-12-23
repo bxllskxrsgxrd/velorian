@@ -1087,3 +1087,131 @@ overflow/ошибка sink без изменения основного резу
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
 Ограничения: best-effort JSONL, NULL неподтверждённых links/чисел, прежний debug-only summary trace,
 неизменённый известный дефект rated-response KB из LOG.2.3. LOG.3.2 не начат.
+
+## LOG.3.2 — AI-вызовы, TTFT и GenerationRun
+
+Диагностика добавлена в существующие streaming Groq/Gemini и общий paid completion
+(Groq title, branch summary, memory extraction, vision). Retry/edit используют прежний
+chat worker; compact и самостоятельные вспомогательные попытки сохраняют разные usage_event_id.
+Схема БД, алгоритмы резервирования/settlement, AIUsageEvent, публичный API и NDJSON не менялись.
+
+### События и границы подтверждения
+
+Все новые события проходят registry/v1 и прежний bounded JSONL writer. Прежние
+AI_FINAL_CONTEXT, AI_PROVIDER_ATTEMPT_FINISHED, AI_USAGE, CONTEXT_COMPACT_RETRY,
+GENERATION_STARTED/COMPLETED/FAILED/STOPPED/INTERRUPTED и subscriber/reconnect events сохранены.
+
+| Событие | Наблюдаемый факт |
+| --- | --- |
+| GENERATION_ADMISSION | Результат существующей проверки глобального/per-user слота; granted/denied |
+| GENERATION_STATE_CHANGED | Уже закоммиченный переход queued/running/completed/stopped/failed/interrupted, previous_status, recovery |
+| AI_ADMISSION_DECISION | Завершение прежнего budget begin: granted/denied/error/cancelled, admission_ms, известный резерв |
+| AI_CALL_STARTED | Вход в SDK после успешного допуска; это ещё не доказательство отправки |
+| AI_PROVIDER_INTERACTION_CONFIRMED | Первое наблюдение внешнего взаимодействия: http_response, sdk_chunk, sdk_result или error_response |
+| AI_FIRST_CONTENT | Первый непустой после strip decoded content фрагмент конкретной попытки, один раз |
+| AI_PROVIDER_ATTEMPT_FINISHED | Provider outcome, разрешённый finish reason/error code, usage и отдельные monotonic длительности |
+| AI_USAGE_RECORDED | После успешного commit канонического AIUsageEvent; повторная запись не создаёт повторную проекцию |
+| AI_BUDGET_FINALIZATION | Завершение прежнего ledger.finalize: запрошенная стоимость и подтверждение/неподтверждение возврата из commit |
+| AI_BUDGET_RESERVATION_EXCEEDED | Прежний ledger event теперь сохраняет полные actual_units/reserved_units и подтверждённый usage_event_id |
+
+dispatch_state=not_started/unconfirmed/confirmed описывает только наблюдение. Успешный резерв
+и ledger dispatch intent не доказывают отправку. Groq подтверждается наличием HTTPX response
+либо SDK chunk; Gemini — первым chunk (создание async iterator может быть ленивым).
+Для non-stream completion подтверждением служит возвращённый SDK result. Структурированное
+SDK error.response также подтверждает взаимодействие. Точного времени отправки пакета здесь нет;
+вход в SDK может включать прежние SDK internal retries. Их настройки не менялись.
+При бюджетном отказе или AI-off provider STARTED/FINISHED не создаются. Отмена допуска
+не объявляется policy denial и не утверждает отсутствие уже удержанного резерва.
+
+### Временные показатели
+
+| Поле | Начало → конец, по monotonic clock |
+| --- | --- |
+| CONTEXT_* duration_ms | Прежняя длительность Context Builder; отдельно от SDK и TTFT |
+| GENERATION_ADMISSION admission_ms | Только синхронная проверка слотов; без ожидания request locks/контекста |
+| AI_* admission_ms | Вход → возврат/ошибка прежнего budget begin, включая ожидание ledger thread |
+| ttft_ms | Непосредственно перед SDK create → первый decoded непустой/непробельный content до yield |
+| provider_elapsed_ms | Вход в SDK → терминальное завершение чтения/SDK, до явного owned cleanup и settlement |
+| call_elapsed_ms | Вход в SDK → финальное диагностическое наблюдение после cleanup и budget finish; без последующей записи AIUsageEvent |
+| run_elapsed_ms | Локально наблюдённый commit создания GenerationRun → commit перехода; терминальный переход заканчивает измерение |
+
+TTFT — время до первого содержательного фрагмента, не точное время первого model token
+или network byte. Служебные, usage-only, пустые и whitespace chunks не запускают TTFT;
+выдача пользователю прежняя, включая whitespace. Non-stream completion не даёт TTFT.
+Ошибка/Stop/timeout до content сохраняют unknown. Unknown представлен NULL либо отсутствующим
+полем в прежнем legacy→v1 адаптере, никогда искусственным нулём. Старый latency_ms
+AIUsageEvent/analytics сохранён с прежними границами, включая admission.
+Встроенный в SDK/HTTPX EOF-close может уже входить в provider_elapsed_ms;
+отдельное время network/model compute из этого показателя не выводится.
+
+Generation clocks ограничены 1024 локальными запусками; терминальные записи удаляются.
+После restart, orphan recovery, отсутствующего creation clock или eviction run_elapsed_ms
+неизвестен. Wall-clock timestamps не используются для восстановления duration; прежний
+GENERATION_INTERRUPTED теперь также не выдаёт вычисленный из UTC latency_ms.
+Reconnect/отключение HTTP subscriber не завершают GenerationRun и не создают новую попытку/TTFT.
+Stop и timeout используют прежнюю owned cleanup: слот удерживается до закрытия response.
+
+### Корреляция, финансы и защита данных
+
+LOG.1.1/LOG.2.1 scope сохраняет correlation_id/request_id/user/run и отдельный usage_event_id
+конкретной попытки. Main/full, compact и standalone completion не смешиваются. Summary retry-N
+нормализуется для диагностики в initial/retry + retry_index; финансовый ключ/attempt не меняется.
+Lifecycle использует только подтверждённые ORM run/user/conversation и persisted diagnostic root;
+чужой текущий scope очищается. У вспомогательного вызова до создания run или без origin
+generation_run_id/request_id остаются неизвестными; связи задним числом не изобретаются.
+
+AIUsageEvent остаётся источником записанного usage/стоимости, ledger — бюджета. Это проекции,
+не дополнительные финансовые receipts. Оценочные context tokens отделены от provider usage;
+status=success у AI_USAGE_RECORDED означает успешную запись receipt, а не успешную генерацию;
+исходный outcome сохраняется в AIUsageEvent и AI_PROVIDER_ATTEMPT_FINISHED.
+usage_state=known/partial/unknown, cost_state=known/unknown. Денежные metadata — точные целые
+units по 10^-8 USD, полученные прежним money_units из существующей стоимости. Unknown cost
+не становится нулём; консервативный резерв остаётся у ledger. Превышение записывается полностью.
+AI_BUDGET_FINALIZATION отражает аргумент finalize и commit_ack, **не подтверждает новое списание
+или текущее состояние receipt при идемпотентном повторе**. Отмена ожидания commit даёт
+unconfirmed даже если поток мог завершить commit; сверка остаётся задачей ledger.
+
+Новых SQL-запросов, таблиц, финансовых writes, фоновых задач и зависимостей ради диагностики нет.
+На попытку ограниченное число milestones, без события на delta. Используются прежние
+TECHNICAL_EVENTS и bounded writer/drop/flush/shutdown метрики, без новых высококардинальных labels.
+Ошибка/overflow writer не меняют SDK результат, исходное исключение, отмену или response cleanup.
+Delivery best effort; benchmark влияния на production latency этим этапом не выполнялся.
+
+Новые metadata строго allowlisted: без prompts, AI replies, сообщений, Memory/RAG content,
+сырых SDK objects, headers, credentials и raw exception text. Сохраняются лимиты 4 KiB/8 KiB.
+Прежние development-only Groq/summary debug flags не расширялись.
+Timeline API, UI, export, расширенный retention и LOG.4 не реализованы;
+известный несвязанный KB-дефект остаётся вне объёма этапа.
+
+### Проверки LOG.3.2
+
+Исходный HEAD: `9bd41a15ae97c283820a4929432122c71bf06c92`, ветка feat/logging-observability.
+Синтетические данные, изолированный SQLite из test fixture, mock Groq/Gemini и установленный
+Groq SDK с локальным HTTPX transport; реальные AI-вызовы, dotenv, рабочая БД и backend/data не использовались.
+
+- Расширенная профильная матрица: **644 passed / 30.53s**, без предупреждений. Покрыты AI,
+  GenerationRun/Stop/timeouts/reconnect/persistence, budgets/analytics, корреляция/registry/writers,
+  Context/Memory/summary, Projects, Security Audit, API/OpenAPI.
+- После переиспользования существующего safe provider error classifier и дополнительной проверки
+  границ owned cleanup: **409 passed / 10.47s**, без предупреждений. Это адресный повтор
+  затронутых компонентов и прямых зависимостей; наборы пересекаются и не суммируются.
+- Финальная проверка выявила возможность смешать persisted root восстановления с request_id
+  другого запроса того же пользователя. После воспроизведения новой регрессией scope ограничен
+  совпадающим root; при recovery без origin текущий request не заимствуется. Адресная матрица
+  GenerationRun/корреляции/Stop/reconnect/Projects/Activity: **100 passed / 7.11s**, без предупреждений.
+  Остальной исполняемый код после набора 409 не менялся; эти наборы также пересекаются.
+
+Новые регрессии проверяют deterministic TTFT Groq/Gemini (service/whitespace → content), неизвестный
+TTFT при non-stream/error/timeout/Stop до content, отдельные compact usage/TTFT, параллельную
+user/root изоляцию, admission cancellation/AI-off без dispatch, reconnect без нового AI,
+committed lifecycle/orphan unknown duration, канонический usage replay, неизвестную стоимость,
+полный reserve overrun и консервативную unknown finalization. Локальный SDK проверяет закрытие
+response при отмене до/после content, first-chunk timeout, writer exception/overflow и ошибке
+обработки chunk. Управляемый clock подтверждает: provider interval 3s, call interval с cleanup 10s.
+Исходные test_release_provider_cleanup.py (H1) и test_groq_stream_cleanup.py не изменены и прошли.
+
+git diff --check пройден. Миграций и изменений SQL нет, поэтому новый PostgreSQL-прогон не требовался;
+Docker/S3/frontend/full backend/deployment не запускались. Новые пропуски предварительно
+воспроизведены падающими тестами, старые проверки не ослаблялись.
+Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+Ограничения доставки и unknown-показателей описаны выше; этап готов к LOG.4, который не начат.

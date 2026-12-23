@@ -12,10 +12,12 @@ from app.core.event_contracts import build_event,serialize_event
 _CURRENT = ContextVar('agent_measurements',default=None)
 
 
-def emit(kind, *, status='success', error_code=None, duration_ms=None, **metadata):
+def emit(kind, *, status='success', error_code=None, duration_ms=None, usage_event_id=None, entity_links=None, **metadata):
     try:
         from app.core.observability import structured_logger,TECHNICAL_EVENTS,_event_policy
         links=dc.event_links() or {}
+        if entity_links:links.update(entity_links)
+        if usage_event_id is not None:links['usage_event_id']=usage_event_id
         policy=_event_policy()
         event=build_event(kind,level='ERROR' if status=='error' else 'WARNING' if status in {'cancelled','skipped'} else 'INFO',
             status=status,error_code=error_code,duration_ms=duration_ms,subject_user_id=links.get('user_id'),

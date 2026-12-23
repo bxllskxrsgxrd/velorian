@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
 from app.core.models import Conversation, GenerationRun, GenerationRunStatus, Message, utc_now
+from app.generation import diagnostic_timing
 
 
 TERMINAL_GENERATION_STATUSES = frozenset({
@@ -242,6 +243,7 @@ def create_generation_run(
 				correlation_id=correlation_id,
 			)
 			db.commit()
+			diagnostic_timing.changed(run,created=True)
 			return _detach(db, run)
 		except IntegrityError as error:
 			db.rollback()
@@ -396,6 +398,7 @@ def interrupt_orphaned_generation_runs(
 			return []
 		now = utc_now()
 		run_ids = [run.id for run in runs]
+		previous_statuses = {run.id:run.status for run in runs}
 		changed_ids = list(db.scalars(
 			update(GenerationRun)
 			.where(GenerationRun.id.in_(run_ids), *filters)
@@ -415,6 +418,8 @@ def interrupt_orphaned_generation_runs(
 				.values(status="cancelled", error_code=None)
 			)
 		db.commit()
+		for run in runs:
+			if run.id in changed_ids:diagnostic_timing.changed(run,previous_statuses[run.id],recovered=True)
 		return changed_ids
 
 
@@ -452,6 +457,7 @@ def transition_generation_run(
 		if target in TERMINAL_GENERATION_STATUSES:
 			values["finished_at"] = now
 			values["error_code"] = safe_error_code
+		previous_status = current.status
 
 		result = db.execute(
 			update(GenerationRun)
@@ -467,6 +473,7 @@ def transition_generation_run(
 			updated = db.scalar(select(GenerationRun).where(GenerationRun.id == run_id))
 			if updated is None:
 				raise GenerationRunNotFound("GenerationRun disappeared after transition")
+			diagnostic_timing.changed(updated,previous_status)
 			return _detach(db, updated), True
 
 		db.rollback()
@@ -552,6 +559,7 @@ def _finalize_generation_run_in_session(
 		db.rollback()
 		raise GenerationRunScopeError("GenerationRun assistant message is unavailable")
 
+	previous_status = current.status
 	now = utc_now()
 	result = db.execute(
 		update(GenerationRun)
@@ -595,6 +603,7 @@ def _finalize_generation_run_in_session(
 	updated = db.scalar(select(GenerationRun).where(GenerationRun.id == run_id))
 	if updated is None:
 		raise GenerationRunNotFound("GenerationRun disappeared after finalization")
+	diagnostic_timing.changed(updated,previous_status)
 	return _detach(db, updated), True
 
 

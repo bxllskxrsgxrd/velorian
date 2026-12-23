@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -14,6 +15,7 @@ from app.core.database import SessionLocal
 from app.core.models import GenerationRun, GenerationRunStatus
 from app.core.observability import log_technical_event
 from app.core.diagnostic_context import DiagnosticContext, bind_entities, capture_context, current_context, diagnostic_scope
+from app.core.agent_diagnostics import emit
 
 
 logger = logging.getLogger("velorian")
@@ -31,13 +33,10 @@ def _log_interrupted_generation_runs(run_ids: list[str]) -> None:
 	with SessionLocal() as db:
 		runs = list(db.scalars(select(GenerationRun).where(GenerationRun.id.in_(run_ids))))
 	for run in runs:
-		started_at = run.started_at or run.created_at
-		finished_at = run.finished_at or run.updated_at
-		latency_ms = max(0.0, (finished_at - started_at).total_seconds() * 1000)
 		log_technical_event(
 			"warning", "GENERATION_INTERRUPTED", correlation_id=run.correlation_id,
 			run_id=run.id, provider=run.provider, model=run.model,
-			status=run.status.value, latency_ms=round(latency_ms, 2),
+			status=run.status.value, latency_ms=None,
 		)
 
 
@@ -119,12 +118,16 @@ class GenerationTaskManager:
 
 	@contextmanager
 	def admit(self, user_id: str):
+		started=time.perf_counter()
 		if len(self._admissions) >= settings.max_active_generations:
+			emit('GENERATION_ADMISSION',status='denied',error_code='AI_GENERATION_LIMIT',admission_ms=(time.perf_counter()-started)*1000)
 			raise AppError(429, "AI_GENERATION_LIMIT", "Все слоты генерации заняты; повторите позже")
 		if sum(slot.user_id == user_id for slot in self._admissions) >= settings.max_active_generations_per_user:
+			emit('GENERATION_ADMISSION',status='denied',error_code='AI_USER_GENERATION_LIMIT',admission_ms=(time.perf_counter()-started)*1000)
 			raise AppError(429, "AI_USER_GENERATION_LIMIT", "У вас уже выполняется генерация")
 		slot = _GenerationAdmission(user_id)
 		self._admissions.add(slot)
+		emit('GENERATION_ADMISSION',status='granted',admission_ms=(time.perf_counter()-started)*1000)
 		try:
 			yield slot
 		finally:

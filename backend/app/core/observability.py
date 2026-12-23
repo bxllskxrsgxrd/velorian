@@ -32,6 +32,7 @@ from app.core.activity_telemetry import activity_snapshot, persist_activity_batc
 from app.core.telemetry_metrics import METRICS
 from app.core.telemetry_writer import BoundedWriter
 from app.core.jsonl_telemetry import JsonlFile, SnapshotQueueHandler
+from app.providers.call_diagnostics import usage_recorded
 
 
 TECHNICAL_EVENTS = Counter("velorian_technical_events_total", "Structured operational events", ["event", "level"])
@@ -295,6 +296,7 @@ def record_ai_usage_event(
 				estimated_cost_usd=cost,
 			))
 			db.commit()
+			usage_recorded(event_id,provider,model,purpose,task_type,input_tokens,output_tokens,cached_tokens,total_tokens,cost)
 			return True
 		except IntegrityError:
 			db.rollback()

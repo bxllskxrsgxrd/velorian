@@ -12,6 +12,7 @@ from app.core.database import engine
 from app.core.observability import estimate_ai_cost_usd
 from app.providers.ai_budget import AIPolicyError, BudgetLedger, money_units
 from app.core.diagnostic_context import diagnostic_completion
+from app.providers import call_diagnostics
 
 _denied_event = ContextVar('ai_denied_usage_event', default=None)
 
@@ -42,6 +43,7 @@ class PaidPermit:
     provider: str
     model: str
     pricing: dict
+    reserved_units: int | None = None
 
 
 async def begin(*, options, user_id, correlation_id, purpose, event_id, provider='groq', attempt='full'):
@@ -76,7 +78,7 @@ async def begin(*, options, user_id, correlation_id, purpose, event_id, provider
                 + Decimal(output_limit) * Decimal(str(rates['output_per_million_usd']))) / Decimal(1000000)).quantize(Decimal('0.00000001'), rounding=ROUND_CEILING)
             if amount <= 0:
                 raise ValueError('Zero reserve cannot cover uncertain spend')
-            money_units(amount)
+            reserved_units = money_units(amount)
         except (KeyError, TypeError, ValueError, InvalidOperation) as error:
             raise AIPolicyError(503, 'AI_PRICING_UNAVAILABLE', 'Стоимость выбранной AI-модели неизвестна') from error
         # Logical input distinguishes fragments/files, while a changed model,
@@ -91,7 +93,7 @@ async def begin(*, options, user_id, correlation_id, purpose, event_id, provider
         if not claimed:
             raise AIPolicyError(409, 'AI_ATTEMPT_ALREADY_CLAIMED', 'Эта попытка AI уже обработана; повторная отправка запрещена')
         await budget_db(partial(ledger.mark_dispatched, key))
-        return PaidPermit(ledger, key, provider, model, pricing)
+        return PaidPermit(ledger, key, provider, model, pricing, reserved_units)
     except AIPolicyError:
         _denied_event.set(event_id)
         raise
@@ -108,20 +110,45 @@ async def finish(permit, usage):
         cost = estimate_ai_cost_usd(provider=permit.provider, model=permit.model,
             input_tokens=usage['input_tokens'], output_tokens=usage['output_tokens'],
             cached_tokens=usage.get('cached_tokens'), pricing=permit.pricing)
-    await budget_db(partial(permit.ledger.finalize, permit.key, cost))
+    try:await budget_db(partial(permit.ledger.finalize, permit.key, cost))
+    except BaseException as error:
+        call_diagnostics.budget_finalized(permit,cost,error);raise
+    call_diagnostics.budget_finalized(permit,cost)
+
+
+async def admitted(*,options,user_id,correlation_id,purpose,event_id,provider='groq',attempt='full'):
+    observation=call_diagnostics.Attempt(provider,options.get('model'),purpose,attempt,event_id)
+    try:
+        permit=await begin(options=options,user_id=user_id,correlation_id=correlation_id,purpose=purpose,
+            event_id=event_id,provider=provider,attempt=attempt)
+    except BaseException as error:
+        observation.admission(None,error);raise
+    observation.admission(permit)
+    return permit,observation
 
 
 @diagnostic_completion
 async def completion(create, options, *, user_id, correlation_id, purpose, event_id, attempt='full'):
     from app.providers.ai_usage import _normalize_ai_usage
-    permit = await begin(options=options, user_id=user_id, correlation_id=correlation_id,
+    permit, observation = await admitted(options=options, user_id=user_id, correlation_id=correlation_id,
         purpose=purpose, event_id=event_id, attempt=attempt)
     usage = None
+    result = None
+    status = 'error'
+    observation.start()
     try:
         result = await create(**options)
+        if result is not None:observation.confirmed('sdk_result')
+        observation.terminal('success')
         if permit is not None:
             await budget_db(partial(permit.ledger.mark_sent, permit.key))
         usage = _normalize_ai_usage(result)
+        status = 'success'
         return result
+    except BaseException as error:
+        status = 'cancelled' if isinstance(error,(asyncio.CancelledError,GeneratorExit)) else 'error'
+        observation.terminal(status,error)
+        raise
     finally:
-        await finish(permit, usage)
+        try:await finish(permit, usage)
+        finally:observation.completion_finished(status,result,usage)

@@ -116,4 +116,4 @@ class BudgetLedger:
         if overrun:
             from app.core.observability import log_technical_event
             log_technical_event('warning', 'AI_BUDGET_RESERVATION_EXCEEDED',
-                reservation_key=key, actual_units=actual, reserved_units=info.reserved_units)
+                usage_event_id=info.usage_event_id, actual_units=actual, reserved_units=info.reserved_units)

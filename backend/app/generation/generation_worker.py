@@ -46,6 +46,7 @@ from app.core.models import Attachment, Conversation, GenerationRun, GenerationR
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 from app.core.diagnostic_context import DiagnosticContext, capture_context, diagnostic_scope
 from app.core import agent_diagnostics as diagnostic
+from app.providers.call_diagnostics import error_code as diagnostic_error_code
 
 
 logger = logging.getLogger("velorian")
@@ -678,6 +679,7 @@ async def _stream_with_generation_timeouts(
 
 	except BaseException as error:
 		stream_error = error
+		usage_state.diagnostic_error_code = diagnostic_error_code(error)
 		raise
 	finally:
 		async def cleanup():

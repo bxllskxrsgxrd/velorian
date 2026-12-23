@@ -45,6 +45,7 @@ from app.core.diagnostic_context import bind_entities, capture_context, contextu
 from app.knowledge.rag import estimate_tokens
 from app.core.rate_limit import rate_limiter
 from app.projects import locking
+from app.generation import diagnostic_timing
 from app.projects.service import owned_project
 
 
@@ -748,6 +749,7 @@ async def _start_chat(
 		db.commit()
 	_bind_generation_diagnostics(request, generation_run, conversation.project_id)
 	if _created:
+		diagnostic_timing.changed(generation_run,created=True)
 		defer_activity_event(user_id=user.id,
 			event_type='message.edited' if edit_message_id else 'message.retried' if retry_message_id else 'message.sent',
 			resource_type='message',resource_id=user_message.id,conversation_id=conversation.id,
