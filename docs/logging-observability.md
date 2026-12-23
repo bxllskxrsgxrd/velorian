@@ -1,8 +1,8 @@
-# Logging & Observability — LOG.0–LOG.5.2
+# Logging & Observability — LOG.0–LOG.6
 
 ## Статус и границы
 
-Текущий этап: LOG.5.2, безопасный OWNER-only экспорт диагностики GenerationRun.
+Текущий этап: LOG.6, retention, ротация, ограничение места и мониторинг обслуживания журналов.
 Исторические разделы ниже сохраняют фактические границы прежних этапов; контракт Timeline
 описан в LOG.4, readers/UI — в LOG.5.1, экспорт и разрешённое исключение для миграции — в LOG.5.2.
 
@@ -1709,3 +1709,153 @@ backend/data, пользовательские данные и реальные 
 полная анонимность, полный архив и неизвестные метрики не заявляются. В проверенном объёме блокеров
 LOG.5.2 нет; готово к LOG.6, сам этап не начат.
 Применены skill-router, Software Architecture, TDD, Webapp Testing и Verification Before Completion.
+
+## LOG.6 — retention, ротация и мониторинг места
+
+Исходный HEAD `33e1dc077b72efc3dca0340612a4e329cab1d50e`, feat/logging-observability.
+Сохранены один backend worker, bounded SQL/JSONL writers, registry v1, Timeline и OWNER-only экспорт.
+Новых таблиц, миграций, зависимостей, сервисов и публичных API нет.
+
+### Политика и настройки
+
+Все имена ниже имеют префикс `OBSERVABILITY_`; переменные передаются через существующий Compose.
+Обновлены только backend/.env.example, .env.production.example и шаблон docker-compose.yml.
+Рабочие dotenv/БД/журналы не читались и не очищались.
+
+| Суффикс настройки | По умолчанию / смысл |
+| --- | --- |
+| USER_RETENTION_DAYS | 90; известные user-типы ActivityEvent |
+| AGENT_RETENTION_DAYS | 30; известные agent-типы в ActivityEvent, если такие строки существуют |
+| SECURITY_RETENTION_DAYS | 180; SecurityAuditEvent, включая export-prepared audit |
+| JSONL_RETENTION_DAYS | 14; общий диагностический поток, включая его agent-события |
+| ERROR_RETENTION_DAYS | 30, резерв политики; отдельного error-файла нет, Uvicorn пишет в stdout |
+| AI_USAGE_RETENTION_DAYS | 365, резерв политики; автоматическое удаление AIUsageEvent **отложено** |
+| CLEANUP_BATCH_SIZE / CLEANUP_MAX_BATCHES | 100 строк / 6 batches на категорию за цикл |
+| MAINTENANCE_INTERVAL_SECONDS | 300; между SQL-циклами и между idle JSONL ticks |
+| LOG_MAX_BYTES / LOG_BACKUP_COUNT | 52428800 (50 MiB) / 40 завершённых архивов |
+| LOG_ROTATION_SECONDS | 86400; смена UTC-интервала либо достижение размера |
+| LOG_QUOTA_BYTES | 2147483648 (2 GiB), общая мягкая квота принадлежащих приложению JSONL-файлов |
+| LOG_WARNING_FRACTION / LOG_CRITICAL_FRACTION | 0.75 / 0.90 |
+| FILE_MAINTENANCE_OPERATIONS | 32 удаления/сжатия за один файловый проход; до четырёх сжатий |
+| COMPRESSION_TIMEOUT_SECONDS | 5 на архив; проверяется между блоками 64 KiB |
+
+При старте валидируются положительные целые дни/размеры, batch ≤1000, число batches ≤100,
+архивов ≤512, файловых операций ≤512, конечные интервалы (1..86400 s для цикла,
+1..31536000 s для ротации, 0.01..30 s для сжатия), 0<warning<critical≤1 и quota≥active cap.
+Дни ограничены 36500, active cap — 1 GiB, quota — 1 TiB. Недопустимая конфигурация не запускает cleanup.
+
+Agent milestones сейчас преимущественно находятся в общем JSONL, а не в SQL ActivityEvent;
+для них действует общий 14-дневный предел. Отдельный 30-дневный agent/error файл не создан.
+Названия/содержимое неизвестных исторических SQL-событий не классифицируются догадкой и сохраняются.
+Критические role receipts (включая legacy admin.role_changed) исключены из Activity retention;
+RoleChangeAudit не является целью очистки. Уменьшение сроков применится при следующем цикле:
+оператор должен согласовать такую потерю истории до изменения production-конфигурации.
+
+AIUsageEvent — каноническая история usage/стоимости и источник существующей аналитики. Удаление даже
+settled-строк меняло бы исторические итоги и могло лишить сверку исходного финансового свидетельства.
+Поэтому нет переключателя автоматического удаления usage, а 365 дней не обещают фактическую очистку.
+AIBudgetDay/Reservation, GenerationRun, MemoryExtractionRun, пользователи, сообщения, проекты,
+документы и файлы не удаляются. Прежняя процедура purge/anonymization пользователей не менялась.
+
+### SQL и lifecycle
+
+Один фиксированный daemon-поток retention запускается после init_database в FastAPI lifecycle.
+Циклы выполняются последовательно, без per-event задач и общего executor backlog. Каждая категория
+имеет конечный batch budget, чтобы User Activity не вытесняла Security Audit. В текущем registry
+до 18 коротких транзакций / 1800 удалений за цикл по умолчанию; пустая категория заканчивается раньше.
+Cutoff = aware UTC now − N дней; удаляется строго created_at < cutoff, граница сохраняется.
+Используются прежние created/type-created индексы, без OFFSET и полного чтения envelopes.
+PostgreSQL SELECT FOR UPDATE SKIP LOCKED и DELETE выполняются в одной транзакции:
+statement_timeout=2000ms, lock_timeout=250ms, соединение освобождается после batch.
+Ошибка откатывает текущий batch; ранее подтверждённые batches остаются удалёнными.
+Следующий цикл повторяем и безопасен после restart. SQLite использует тот же ограниченный DELETE.
+
+SQL retention — явно разрешённый внутренний Core-DELETE старого SecurityAuditEvent, не новый
+публичный способ менять аудит. ORM append-only guards, обязательный аудит бизнес-транзакций и
+неизменяемый RoleChangeAudit сохранены. Старые security envelopes больше не являются бессрочными.
+
+Shutdown выставляет stop, не запускает следующий SQL batch/цикл и асинхронно ждёт ограниченное время.
+Зависший драйвер/OS syscall нельзя принудительно остановить безопасно: единственный владелец остаётся
+до завершения, счётчик lifecycle ошибок растёт, второй поток не создаётся. При таком редком отказе
+нужны проверка backend/БД/host и контролируемый перезапуск, а не параллельный cleanup вручную.
+
+### Файлы, сжатие и квота
+
+JsonlFile остаётся физическим ресурсом существующего bounded JSONL writer. Тот же поток выполняет
+append, time/size rotation, gzip, expiry и quota cleanup, в том числе при отсутствии новых событий.
+Новый архив: `<active>.r-<20 цифр UTC ns>-<UUID hex>`, после сжатия `.gz`.
+Старые числовые `.1`..`.999` и `.gz` также распознаются. Другие имена/подкаталоги не обходятся.
+Сканирование ограничено 4096 directory entries; неполный inventory считается ошибкой, а не доказательством места.
+
+Сначала закрытый активный файл переименовывается, создаётся новый active, затем выполняется
+bounded обслуживание: удаление истёкших архивов/одного stale compression temp, ограничение числа
+архивов и квоты, сжатие с консервативным scratch headroom. Gzip публикуется atomic rename только
+после flush/fsync; исходник удаляется после публикации. Его mtime сохраняется, сжатие не продлевает TTL.
+Ошибка/отмена оставляет исходник и удаляет незавершённый temp. Единственное временное имя
+`<active>.compress.tmp` не накапливается и не является источником Timeline.
+После аварии между gzip publication и unlink могут остаться обе копии: они не перезаписываются,
+не объявляются подтверждённо одинаковыми и не блокируют новые записи; обычные TTL/quota удалят их позднее.
+Oversized legacy-архивы не сжимаются неограниченно; oversized active ротируется без truncate.
+
+Директория должна принадлежать UID приложения и не быть доступной на запись группе/остальным.
+Рекомендуемый режим 0700 (допустим owned 0755), новые файлы 0600. Операции используют directory FD,
+точные имена, O_NOFOLLOW/O_NONBLOCK, проверку regular file/UID/link count/inode; symlink, hardlink,
+чужие файлы и изменившиеся пути не удаляются. Активный файл никогда не является целью unlink/expiry.
+Нельзя давать другим процессам право писать в эту директорию или запускать второй backend writer.
+
+В квоте/метриках учитываются логические размеры active, raw/gzip archives и временного gzip одновременно.
+Перед append освобождается место и под следующую запись. Если места нет или FS отказала,
+некритичная запись теряется через прежний writer dropped/error counter без синхронного fallback
+или рекурсивного логирования. При backlog/ошибке cleanup квота может оставаться превышенной.
+Это **не filesystem quota**: kernel IO, allocation overhead, external actors и transient compression
+не позволяют обещать абсолютные 2 GiB. Физический диск отдельно контролирует прежний host DISK alert.
+PostgreSQL/WAL/backups и Docker stdout/Nginx logs не входят в эту квоту; их прежние volumes,
+Docker max-size/max-file и резервные процедуры сохранены. SQL DELETE сам по себе не возвращает
+место ОС: autovacuum/DB capacity остаются эксплуатационной обязанностью.
+
+### Чтение и мониторинг
+
+Timeline/readers/export сохраняют права и wire contracts. Открытый FD остаётся читаемым после
+rename/unlink; гонка до open, corrupt gzip или недоступный файл дают missing/unavailable/partial.
+Не читаются temp, symlinks и посторонние файлы. До шести файлов, 128 KiB compressed input и до
+128 KiB decompressed data (+1 байт определения truncation) на gzip, 4096 строк / 1024 matches всего.
+Для plain файлов по-прежнему читается tail. Распакованное окно gzip — начало архива, без поиска
+по всей истории. Directory discovery также ограничен. Unknown/partial и отсутствие доказанной
+доставки сохраняются; удаление событий меняет authorized view hash, старый cursor получает 409.
+Никакого обещания полного архива или отсутствия потерь после retention нет.
+
+Новые Prometheus families: velorian_logging_storage_bytes, storage_quota_fraction, storage_state;
+archives_deleted_total, archives_compressed_total, retention_deleted_total{category};
+maintenance_seconds{stage}, maintenance_errors_total{operation}, maintenance_success_timestamp_seconds{stage}.
+Каждое сокращённое имя после первого имеет префикс `velorian_logging_`.
+Labels только user/agent/security, sql/jsonl и фиксированные sql/rotation/compression/cleanup/lifecycle.
+Существующие logging_dropped_total и queue/writer/error/flush метрики сохранены.
+alpha-check.py предупреждает LOG_QUOTA_WARNING/CRITICAL по 75%/90% (конфигурируемый storage_state),
+LOG_MAINTENANCE_STALE после max(900s, 3×interval) без успешного цикла с startup grace.
+Новые ошибки обслуживания и потери добавлены в прежний NEW_ERRORS delta alert/локальный notify hook.
+Метрики не содержат user IDs, путей или текста исключений; мониторинг не логирует ошибки обратно в sink.
+
+### Проверки и ограничения приёмки
+
+- Один итоговый профильный backend-прогон: **435 passed, 2 skipped / 13.02s**, без предупреждений.
+  Пропуски — новые PostgreSQL row-lock semantics и прежний user_activity_storage row-lock тест в SQLite.
+  Покрыты writers/overflow/drop/shutdown, Activity/Security Audit/purge, бюджеты/usage, Groq cleanup H1,
+  Timeline/экспорт/ACL/пагинация, API contracts и операторский monitor.
+- Изолированный PostgreSQL (tmpfs, отдельные случайные schemas): **11 passed / 1.20s**.
+  Проверены UTC-границы User/Agent/Security, batch/idempotence, реальные DELETE trigger rollback,
+  SKIP LOCKED и последующая очистка, сохранение GenerationRun/MemoryExtractionRun/messages/users,
+  canonical AIUsageEvent/cost и ledger/receipt, неизвестных legacy/критических role receipts.
+- Финальная проверка выявила crash publication→unlink и oversized legacy active. После новых падающих
+  регрессий исправлены только эти файловые ветви; адресный повтор writer/rotation/lifecycle/Timeline/
+  readers/экспорта: **92 passed / 4.07s**, без предупреждений. Наборы пересекаются и не суммируются.
+- Также проверены corrupt deflate, bounded gzip expansion, symlink/hardlink/shared directory rejection,
+  квота с incoming record, scratch peak gauge, ошибка/прерывание сжатия, stale temp, конкурентный FD reader,
+  неизвестная/partial история и 409 после expiry. Старые Groq cleanup гарантии не ослаблены.
+- Compose `config --quiet` пройден с синтетическими environment values и `--env-file /dev/null`;
+  git diff --check пройден. Тестовые PostgreSQL контейнер и сеть velorian-log6 удалены, S3 не запускался.
+
+Использованы только временные директории и синтетические данные. Полный regression/load, frontend,
+реальные AI/рабочие ресурсы и deployment не запускались. LOG.7 не начат; полный регресс и нагрузка
+остаются его задачей. Эксплуатационные ограничения: soft quota, best-effort JSONL, finite read window,
+нельзя прервать зависший kernel IO, нет отдельного agent/error файла, usage retention отложен.
+Применены skill-router, Software Architecture, TDD и Verification Before Completion.

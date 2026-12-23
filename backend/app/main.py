@@ -46,6 +46,7 @@ from app.knowledge.knowledge import (
 )
 from app.core.models import Conversation, Message, User, utc_now
 from app.core.observability import configure_observability_logging, shutdown_observability_writers, log_technical_event, diagnostic_id
+from app.core.telemetry_maintenance import start_maintenance, stop_maintenance
 from app.auth.profile import router as profile_router
 from app.projects.routes import router as projects_router
 from app.chat.ratings import router as ratings_router
@@ -111,7 +112,10 @@ async def lifespan(_app: FastAPI):
 		async with _application_lifespan(_app):
 			yield
 	finally:
-		await drain_task(asyncio.create_task(shutdown_observability_writers()))
+		try:
+			await drain_task(asyncio.create_task(stop_maintenance(settings.observability_shutdown_timeout_seconds)))
+		finally:
+			await drain_task(asyncio.create_task(shutdown_observability_writers()))
 
 
 @asynccontextmanager
@@ -136,6 +140,7 @@ async def _application_lifespan(_app: FastAPI):
 	if settings.is_production and settings.auth_secret == "velorian-development-secret-change-me":
 		raise RuntimeError("AUTH_SECRET must be changed in production")
 	init_database()
+	start_maintenance(engine,settings)
 	interrupted_run_ids = interrupt_orphaned_generation_runs()
 	if interrupted_run_ids:
 		_log_interrupted_generation_runs(interrupted_run_ids)

@@ -25,6 +25,12 @@ def test_monitor_accepts_healthy_snapshot():
         'cpu_percent': 2, 'ram_percent': 10}) == []
 
 
+def test_monitor_reports_log_quota_and_stale_maintenance():
+    alerts=load_monitor().assess({'ready':True,'hold':0,'unknown':0,'budget_fraction':0,'disk_fraction':0,
+        'memory_queued':0,'cpu_percent':0,'ram_percent':0,'log_storage_state':2,'log_maintenance_stale':True})
+    assert set(alerts)=={'LOG_QUOTA_CRITICAL','LOG_MAINTENANCE_STALE'}
+
+
 def test_notification_hook_receives_only_safe_report(tmp_path):
     import json
     module = load_monitor()

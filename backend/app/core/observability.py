@@ -131,7 +131,10 @@ def configure_observability_logging(
 	settings.validate_observability()
 	log_path = Path(path or settings.observability_log_path)
 	options = (log_path, max(1, max_bytes if max_bytes is not None else settings.observability_log_max_bytes),
-		max(0, backup_count if backup_count is not None else settings.observability_log_backup_count), settings.is_production)
+		max(0, backup_count if backup_count is not None else settings.observability_log_backup_count), settings.is_production,
+		settings.observability_log_rotation_seconds,settings.observability_jsonl_retention_days,settings.observability_log_quota_bytes,
+		settings.observability_log_warning_fraction,settings.observability_log_critical_fraction,settings.observability_maintenance_interval_seconds,
+		settings.observability_file_maintenance_operations,settings.observability_compression_timeout_seconds)
 	for current_handler in list(structured_logger.handlers):
 		if getattr(current_handler, _HANDLER_MARKER, False):
 			if current_handler.writer.alive and getattr(current_handler, "options", None) == options:
@@ -145,9 +148,13 @@ def configure_observability_logging(
 			batch_size=settings.observability_sql_batch_size, flush_interval=settings.observability_sql_flush_interval_seconds,
 			consume=lambda batch: _activity_batch(batch))
 		_sql_writer.start()
-	file = JsonlFile(log_path, options[1], options[2])
+	file = JsonlFile(log_path, options[1], options[2],rotation_seconds=settings.observability_log_rotation_seconds,
+		retention_days=settings.observability_jsonl_retention_days,quota_bytes=settings.observability_log_quota_bytes,
+		warning=settings.observability_log_warning_fraction,critical=settings.observability_log_critical_fraction,
+		max_operations=settings.observability_file_maintenance_operations,compression_timeout=settings.observability_compression_timeout_seconds)
 	_jsonl_writer = BoundedWriter("jsonl", capacity=settings.observability_jsonl_queue_capacity,
-		batch_size=1, flush_interval=.01, consume=file.write, close=file.close)
+		batch_size=1, flush_interval=.01, consume=file.write, close=file.close,maintain=file.maintain,
+		maintenance_interval=settings.observability_maintenance_interval_seconds,interrupt=file.stop.set)
 	_jsonl_writer.start()
 	handler = SnapshotQueueHandler(_jsonl_writer, SafeProductionFormatter(pseudonymize_legacy=settings.is_production), settings.observability_shutdown_timeout_seconds)
 	handler.options = options
@@ -624,16 +631,16 @@ def technical_events_by_correlation_id(
 	log_path = Path(path or settings.observability_log_path)
 	archives = max(0, backup_count if backup_count is not None else settings.observability_log_backup_count)
 	result: list[dict[str, Any]] = []
-	for candidate in [log_path, *(Path(f"{log_path}.{index}") for index in range(1, archives + 1))]:
-		if not candidate.exists():
+	from app.generation.timeline_jsonl import _read_chunks, MAX_LINES
+	from itertools import chain, islice
+	chunks,_ = _read_chunks(log_path,archives)
+	for line in islice(chain.from_iterable(chunk.splitlines() for chunk in chunks),MAX_LINES):
+		try:
+			payload = json.loads(line)
+		except (ValueError,UnicodeError,RecursionError):
 			continue
-		for line in candidate.read_text(encoding="utf-8").splitlines():
-			try:
-				payload = json.loads(line)
-			except json.JSONDecodeError:
-				continue
-			if isinstance(payload, dict) and payload.get("correlation_id") == correlation_id:
-				result.append(payload)
+		if isinstance(payload, dict) and payload.get("correlation_id") == correlation_id:
+			result.append(payload)
 	return result
 
 

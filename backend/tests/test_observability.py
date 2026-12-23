@@ -552,9 +552,10 @@ def test_jsonl_logging_rotates_and_excludes_sensitive_fields(tmp_path):
 			)
 		for handler in observability.structured_logger.handlers:
 			handler.flush()
-		files = [candidate for candidate in (path, tmp_path / "observability.jsonl.1", tmp_path / "observability.jsonl.2") if candidate.exists()]
+		import gzip
+		files = [path,*tmp_path.glob('observability.jsonl.r-*.gz')]
 		assert 2 <= len(files) <= 3
-		combined = "\n".join(candidate.read_text(encoding="utf-8") for candidate in files)
+		combined = "\n".join(gzip.decompress(candidate.read_bytes()).decode('utf-8') if candidate.suffix=='.gz' else candidate.read_text(encoding="utf-8") for candidate in files)
 		assert "super-secret-token" not in combined
 		assert "session-secret" not in combined
 		assert "private user content" not in combined

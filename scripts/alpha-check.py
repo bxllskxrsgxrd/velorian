@@ -10,7 +10,7 @@ import sys
 
 # Executed only in the selected backend container. Output contains no users/keys/paths.
 SNAPSHOT = '''
-import json, shutil, urllib.request
+import json, shutil, time, urllib.request
 from decimal import Decimal
 from app.core.config import settings
 from prometheus_client.parser import text_string_to_metric_families
@@ -23,13 +23,18 @@ samples = [s for f in text_string_to_metric_families(raw) for s in f.samples]
 def value(name, **labels):
     return sum(s.value for s in samples if s.name == name and all(s.labels.get(k) == v for k,v in labels.items()))
 limit = Decimal(settings.ai_app_daily_budget_usd)
+grace = max(900,settings.observability_maintenance_interval_seconds*3)
+process_start = value('process_start_time_seconds')
+maintenance_stale = time.time()-process_start>grace and any(value('velorian_logging_maintenance_success_timestamp_seconds',stage=stage)<max(process_start,time.time()-grace) for stage in ('sql','jsonl'))
 disks = [shutil.disk_usage(p) for p in ('/app/logs', '/tmp', '/app/recovery')]
 print(json.dumps(dict(process_start=value('process_start_time_seconds'), ready=ready, hold=value('velorian_recovery_hold'),
     unknown=value('velorian_ai_reservations', state='unknown') + value('velorian_ai_budget_unknown'),
     budget_fraction=float(Decimal(str(value('velorian_ai_spent_units') + value('velorian_ai_reserved_units'))) / Decimal(100000000) / limit),
     disk_fraction=max(d.used/d.total for d in disks),
     memory_queued=value('velorian_active_operations', operation='memory_queued'),
-    errors=value('velorian_technical_events_total', level='ERROR') + value('velorian_technical_events_total', level='WARNING'))))
+    log_storage_state=value('velorian_logging_storage_state'),
+    log_maintenance_stale=maintenance_stale,
+    errors=value('velorian_technical_events_total', level='ERROR') + value('velorian_technical_events_total', level='WARNING') + value('velorian_logging_maintenance_errors_total') + value('velorian_logging_dropped_total'))))
 '''
 
 
@@ -45,6 +50,9 @@ def assess(snapshot):
         'RAM': snapshot['ram_percent'] >= 80,
         'NEW_ERRORS': snapshot.get('error_delta', 0) > 0,
         'CONTAINER_UNHEALTHY': snapshot.get('unhealthy', False),
+        'LOG_QUOTA_WARNING': snapshot.get('log_storage_state',0)==1,
+        'LOG_QUOTA_CRITICAL': snapshot.get('log_storage_state',0)>=2,
+        'LOG_MAINTENANCE_STALE': snapshot.get('log_maintenance_stale',False),
     }
     return [name for name, active in checks.items() if active]
 

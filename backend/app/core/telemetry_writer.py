@@ -17,12 +17,15 @@ class WriteFailure(Exception):
 
 class BoundedWriter:
     def __init__(self, sink: str, *, capacity: int, batch_size: int, flush_interval: float,
-                 consume: Callable[[list[str]], int], close: Callable[[], None] = lambda: None, metrics=METRICS):
+                 consume: Callable[[list[str]], int], close: Callable[[], None] = lambda: None, metrics=METRICS,
+                 maintain=None, maintenance_interval=300, interrupt=lambda:None):
         if sink not in SINKS or capacity < 1 or not 1 <= batch_size <= capacity or flush_interval <= 0:
             raise ValueError("writer_configuration")
         self.sink, self.capacity = sink, capacity
         self.batch_size, self.flush_interval = batch_size, flush_interval
         self.consume, self.close_resource, self.metrics = consume, close, metrics
+        if maintenance_interval<=0:raise ValueError('maintenance_interval')
+        self.maintain,self.maintenance_interval,self.interrupt=maintain,maintenance_interval,interrupt
         self._queue = queue.Queue(maxsize=capacity)
         self._lock = threading.Condition(threading.RLock())
         self._wake = threading.Event()
@@ -116,9 +119,14 @@ class BoundedWriter:
 
     def _run(self):
         batch, due = [], None
+        maintenance_due=time.monotonic()
         try:
             while True:
                 self._wake.clear()
+                if self.maintain is not None and not self._stopping and time.monotonic()>=maintenance_due:
+                    try:self.maintain()
+                    except Exception:self._metric('errors','inc',1,'write_error')
+                    maintenance_due=time.monotonic()+self.maintenance_interval
                 self._take(batch)
                 if batch and due is None:
                     due = time.monotonic() + self.flush_interval
@@ -135,7 +143,8 @@ class BoundedWriter:
                     continue
                 if self._stopping and not batch and self.depth == 0:
                     break
-                self._wake.wait(max(0, due - time.monotonic()) if due is not None else None)
+                deadlines=[value for value in (due,maintenance_due if self.maintain is not None and not self._stopping else None) if value is not None]
+                self._wake.wait(max(0,min(deadlines)-time.monotonic()) if deadlines else None)
         finally:
             try:
                 self.close_resource()  # The physical owner alone closes its live resources.
@@ -172,6 +181,8 @@ class BoundedWriter:
         return True
 
     def stop(self):
+        try:self.interrupt()
+        except Exception:pass
         with self._lock:
             self._accepting = False
             self._stopping = True

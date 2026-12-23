@@ -50,8 +50,23 @@ class Settings:
 		"OBSERVABILITY_LOG_PATH",
 		str(BASE_DIR / "data" / "logs" / "observability.jsonl"),
 	))
-	observability_log_max_bytes: int = int(os.getenv("OBSERVABILITY_LOG_MAX_BYTES", str(10 * 1024 * 1024)))
-	observability_log_backup_count: int = int(os.getenv("OBSERVABILITY_LOG_BACKUP_COUNT", "5"))
+	observability_log_max_bytes: int = int(os.getenv("OBSERVABILITY_LOG_MAX_BYTES", str(50 * 1024 * 1024)))
+	observability_log_backup_count: int = int(os.getenv("OBSERVABILITY_LOG_BACKUP_COUNT", "40"))
+	observability_user_retention_days: int = int(os.getenv('OBSERVABILITY_USER_RETENTION_DAYS','90'))
+	observability_agent_retention_days: int = int(os.getenv('OBSERVABILITY_AGENT_RETENTION_DAYS','30'))
+	observability_security_retention_days: int = int(os.getenv('OBSERVABILITY_SECURITY_RETENTION_DAYS','180'))
+	observability_jsonl_retention_days: int = int(os.getenv('OBSERVABILITY_JSONL_RETENTION_DAYS','14'))
+	observability_error_retention_days: int = int(os.getenv('OBSERVABILITY_ERROR_RETENTION_DAYS','30'))
+	observability_ai_usage_retention_days: int = int(os.getenv('OBSERVABILITY_AI_USAGE_RETENTION_DAYS','365'))
+	observability_cleanup_batch_size: int = int(os.getenv('OBSERVABILITY_CLEANUP_BATCH_SIZE','100'))
+	observability_cleanup_max_batches: int = int(os.getenv('OBSERVABILITY_CLEANUP_MAX_BATCHES','6'))
+	observability_maintenance_interval_seconds: float = float(os.getenv('OBSERVABILITY_MAINTENANCE_INTERVAL_SECONDS','300'))
+	observability_log_rotation_seconds: float = float(os.getenv('OBSERVABILITY_LOG_ROTATION_SECONDS','86400'))
+	observability_log_quota_bytes: int = int(os.getenv('OBSERVABILITY_LOG_QUOTA_BYTES',str(2 * 1024**3)))
+	observability_log_warning_fraction: float = float(os.getenv('OBSERVABILITY_LOG_WARNING_FRACTION','.75'))
+	observability_log_critical_fraction: float = float(os.getenv('OBSERVABILITY_LOG_CRITICAL_FRACTION','.90'))
+	observability_file_maintenance_operations: int = int(os.getenv('OBSERVABILITY_FILE_MAINTENANCE_OPERATIONS','32'))
+	observability_compression_timeout_seconds: float = float(os.getenv('OBSERVABILITY_COMPRESSION_TIMEOUT_SECONDS','5'))
 	observability_sql_queue_capacity: int = int(os.getenv("OBSERVABILITY_SQL_QUEUE_CAPACITY", "1024"))
 	observability_jsonl_queue_capacity: int = int(os.getenv("OBSERVABILITY_JSONL_QUEUE_CAPACITY", "2048"))
 	observability_sql_batch_size: int = int(os.getenv("OBSERVABILITY_SQL_BATCH_SIZE", "50"))
@@ -119,6 +134,8 @@ class Settings:
 		return self.app_env == "production"
 
 	def validate_observability(self) -> None:
+		from app.core.telemetry_retention import validate_settings
+		validate_settings(self)
 		for value in (self.observability_sql_queue_capacity, self.observability_jsonl_queue_capacity):
 			if type(value) is not int or not 1 <= value <= 16384:
 				raise ValueError("Invalid observability queue capacity")
