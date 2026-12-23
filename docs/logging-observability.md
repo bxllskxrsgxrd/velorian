@@ -1,6 +1,9 @@
-# Logging & Observability — LOG.0 / LOG.1 / LOG.1.1 / LOG.1.2
+# Logging & Observability — LOG.0–LOG.4
 
 ## Статус и границы
+
+Текущий этап: LOG.4, read-only Generation Timeline. Исторические разделы ниже сохраняют фактические
+границы прежних этапов; актуальный API и ограничения чтения описаны в последнем разделе LOG.4.
 
 LOG.0 — диагностика и согласованное направление развития; LOG.1 — контракт и privacy-граница.
 LOG.1.1 добавляет передачу серверного диагностического контекста; исходная ревизия этапа
@@ -1215,3 +1218,165 @@ Docker/S3/frontend/full backend/deployment не запускались. Новы
 воспроизведены падающими тестами, старые проверки не ослаблялись.
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
 Ограничения доставки и unknown-показателей описаны выше; этап готов к LOG.4, который не начат.
+
+## LOG.4 — Generation Timeline
+
+Исходный HEAD `a96c7ab8f05ae7714e2528d4c100b8c3a04f5815`, ветка `feat/logging-observability`.
+Добавлен диагностический read model над существующими источниками, без новых таблиц, миграций,
+долговременного индекса, writers, бизнес-событий и зависимостей. Алгоритмы генерации, Context Builder,
+Memory/RAG, бюджетный ledger, AI Usage и гарантии записи не меняются. LOG.5.1 не реализован.
+
+### Источники и стоимость чтения
+
+| Источник | Наблюдаемый факт / ограничения |
+| --- | --- |
+| GenerationRun | Текущая SQL-проекция статуса, времён и persisted origin. Это не реконструированные переходы состояний |
+| ActivityEvent | Только v1 diagnostic_envelope с совпадающими SQL id/user/type/status/time/root/request/run/schema; legacy resource поля не возвращаются |
+| AIUsageEvent | Канонический receipt с существующими UUID, recorded usage, nullable diagnostic links и временем SQL-записи; не дополнительный вызов AI |
+| JSONL | Валидные v1 или вложенный diagnostic v1: HTTP, creation/state, Context/Summary/protected facts, Memory/RAG, admission, SDK/TTFT/stream/compact, Stop/reconnect, budget/usage milestones |
+
+Run возвращается отдельной структурой. Из его created_at/started_at/finished_at не генерируются события
+GENERATION_STATE_CHANGED и не вычисляются длительности. Если стадии отсутствуют в источниках, пустоты
+не заполняются. TTFT/durations возвращаются только как фактически записанные поля envelope/metadata.
+SQL AI Usage сохраняет старую семантику latency_ms; из неё не выводится TTFT.
+
+SQL использует существующие индексы LOG.2.1: прямой generation_run_id и diagnostic_correlation_id,
+каждый отдельной ORDER BY(created_at,id) LIMIT 257 веткой, без OR/COUNT/N+1. Возвращаются максимум
+256 строк каждой ветки (до 1024 прочитанных строк на два источника, плюс bounded probes).
+Дополнительно — PK lookup Run и LIMIT 2 probe уникальности root: не более шести SELECT самого reader
+при известном root. Авторизация использует прежние dependencies отдельно. Envelope ограничивается
+в SQL substr(...,1,8193), затем повторно проверяется полный UTF-8/v1 контракт.
+
+JSONL reader читает только settings.observability_log_path и числовые архивы .1–.5, максимум **6 файлов**,
+по **128 KiB хвоста**: до **768 KiB** на запрос, **4096 строк**, **1024** подходящих файловых событий.
+Никакого полного сканирования журналов при API-запросе нет. Ограничения фиксированы сервером.
+Используются O_NOFOLLOW/O_NONBLOCK, fstat regular-file check и ограниченный pread; symlink/device/FIFO
+не становятся источником данных. Начальный обрезанный фрагмент и незавершённая последняя строка не
+интерпретируются как событие. Ошибки UTF-8/JSON/schema/размера, rename races и недоступные файлы учитываются
+без raw content/path/error в ответе. Descriptor закрывается в том же запросе.
+
+Endpoint — существующий FastAPI sync worker path: SQL и file IO не выполняются в event loop.
+Чтение имеет ограниченные row/byte/line/response buffers; новый background service или глобальный cache
+не создаётся. Старые события вне хвостов могут оставаться в физических файлах, но в этот bounded view
+не попадают: это явно read_limit, а не утверждение их удаления. Для полного исторического произвольного
+поиска позже потребуется отдельно согласованный долговременный event index; LOG.4 его не создаёт.
+
+### API и доступ
+
+`GET /api/admin/generation-runs/{run_id}/timeline?pageSize=50&cursor=...`
+
+- run_id — UUID; pageSize 1–100, default 50; cursor — opaque string до 1024 символов.
+- ADMIN и OWNER используют существующий require_admin и могут читать безопасную диагностику указанного
+  run. USER получает 403, anonymous — 401. Принадлежность берётся из GenerationRun.user_id в SQL, не из
+  client correlation/header/cursor. Совпадение диагностических ID не даёт прав.
+- Несуществующий Run — 404 GENERATION_NOT_FOUND. Невозможность проверить Run/source of truth —
+  503 TIMELINE_UNAVAILABLE; чтение JSONL не обходит этот контроль.
+- Ошибка отдельного Activity/AI Usage/JSONL источника даёт доступную частичную историю с state источника.
+- Некорректный cursor — 422 TIMELINE_CURSOR_INVALID; изменившийся view — 409 TIMELINE_CHANGED.
+- Ответ имеет Cache-Control: no-store и Pragma: no-cache. Клиентского пути к журналу, export и UI нет.
+
+Ответ TimelineResponse типизирован в timeline_models.py:
+
+| Поле | Контракт для LOG.5.1 |
+| --- | --- |
+| run | Текущие безопасные поля SQL snapshot; UUID владельца/диалога, persisted origin, статус/времена, проверенные provider/model/code. Нет idempotency key, legacy header, текста сообщений |
+| entries | До pageSize записей: id, kind, sources, link, event v1, ordering_evidence |
+| kind=event | Реальный сохранённый диагностический envelope; id=`event:<event_id>` |
+| kind=usage_receipt | Явная v1-проекция существующего AIUsageEvent; id=`usage:<receipt_id>`, event_id и usage_event_id берутся из его реального PK, новых UUID/событий не создаётся |
+| sources | activity/ai_usage/jsonl; available/partial/missing/unavailable, truncated, bounded read/invalid/legacy counters. Это стоимость чтения источника, не число стадий генерации |
+| completeness | unknown/partial, reason codes и confirmed_event_loss=null, если потери для данного run не доказаны |
+| snapshot_at, view_id | UTC cutoff для событий / идентификатор именно этого авторизованного набора фактов и текущей Run-проекции |
+| next_cursor, has_more | Следующая страница **в пределах удержанного view**, не обещание чтения всей истории вне лимитов |
+| causal_order | false при противоречивом parent cycle; fallback порядок детерминирован, но не объявляется причинным |
+
+У receipt нет выдуманных parent/sequence/instance, recorded_at остаётся null. Вызовы до создания run
+сохраняют generation_run_id=null и link=operation_root. Metadata receipt повторно проходит AI_USAGE
+allowlist: неизвестная модель/строка не выдаётся; неизвестные токены не заменяются нулём. Цена и бюджетные
+суммы не агрегируются, источник финансовой истины не меняется. UI должен группировать по usage_event_id,
+не считать receipt и диагностическую проекцию дополнительными AI-попытками.
+
+### Доказательство связей
+
+Прямая связь требует generation_run_id этого Run, совпадающий user_id, непротиворечивые conversation_id
+и известный persisted root. Явное указание другого run/user/root исключает запись даже при совпадающем
+request/usage/parent ID. Эти вторичные поля сами по себе не расширяют набор событий.
+
+Root-only связь требует persisted диагностический root, ровно один существующий Run с этим root
+(probe без user-фильтра обнаруживает и межпользовательскую коллизию), совпадающего владельца и допустимого
+conversation. При известном origin_request_id требуется его совпадение; известные instance IDs не должны
+противоречить origin. Для ещё не привязанного user_id=null дополнительно обязательна полная совпадающая
+origin request/instance tuple. При неоднозначном root root-only события исключаются.
+Legacy correlation_id и сходство timestamps/model/content не используются. Исторический NULL origin не
+заполняется при чтении: допустимы только доказанные прямые run-связи, остальные стадии неизвестны.
+Security Audit/category=security не выдаётся через Timeline, включая OWNER; его права/канонический store
+не расширяются этим API. Actor и subject остаются отдельными v1-полями, не становятся владельцем run.
+
+### Дедупликация, порядок и пагинация
+
+Одинаковые валидные envelopes с одним event_id объединяются, sources сохраняет оба подтверждения.
+Противоречащий файл не перезаписывает SQL Activity. У двух противоречащих файловых копий без канонической
+SQL-копии нет победителя: обе исключаются с event_conflict независимо от физического порядка.
+
+Явные parent_event_id задают topological order и имеют приоритет над clock skew. Между независимыми
+узлами — UTC created_at, instance/request/usage IDs и стабильный entry id; физический SQL/file порядок
+не доказательство причинности. Отсутствующий parent не ищется по всему диску/чужим scope.
+ordering_evidence=local_sequence добавляется только к parent-linked паре с теми же подтверждёнными
+instance/request/run/usage и sequence+1. Иначе sequence возвращается как локальное наблюдение и не
+создаёт ребра: отдельные spans могут сбрасывать его даже в одном request/instance. После restart sequence
+не глобален. Цикл сохраняет безопасные факты в fallback UTC/ID порядке, сообщает parent_cycle/causal_order=false.
+
+Максимум **1024 entries** в одном удержанном view, **512 KiB итогового ответа**, включая обе записи receipt/event,
+metadata и cursor. Byte cap может уменьшить страницу относительно pageSize. После первой страницы cursor
+содержит фиксированный cutoff, Run id, offset и digest авторизованного набора. Это проверка согласованности,
+не credential/signature и не способ доступа. Каждая страница заново проверяет роли/Run/все связи и лимиты.
+Изменение видимых событий, поздний flush, ротация с потерей выбранных фактов или изменение Run даёт 409:
+LOG.5.1 должен обновить список с первой страницы. Unrelated строки не меняют digest выбранного набора.
+
+### Полнота, privacy и границы
+
+Ни один ответ не объявляет best-effort историю complete. unknown означает отсутствие доказательства
+полноты, partial — замеченное ограничение чтения/источника/валидности/связей. reason codes:
+best_effort, run_active, origin_unknown, ambiguous_root, source_unavailable, read_limit, invalid_records,
+legacy_records, missing_parent, event_conflict, parent_cycle. Часть счётчиков JSONL относится ко всему
+прочитанному окну, а не к потерям выбранной генерации. Ротация, лимит, legacy или missing parent не
+доказывают потерю событий: глобальные drop counters writer нельзя приписать конкретному run, поэтому
+confirmed_event_loss здесь остаётся null. UI обязан показывать эти ограничения и отличать их от loss=true.
+
+Все выдаваемые поля проходят v1/per-event validation; SQL envelope сверяется с его колонками.
+Нет prompts/replies/Memory/document content, произвольных URL/headers/credentials/SQL/raw exceptions,
+сырых JSONL, resource_name/path и чужих событий. Исторические технические строки вне текущей server
+allowlist не расширяют допустимые значения. Read API не вызывает AI, не создаёт receipt/финансовую запись,
+не меняет Memory/RAG/Run и не делает writer flush. Прежняя HTTP/security диагностика чтений остаётся прежней.
+
+### Проверки LOG.4
+
+Новые deterministic тесты используют isolated SQLite и synthetic JSONL/tmp_path; AI не вызывается.
+Наличие/роли endpoint сначала подтверждены красным тестом. Проверены: все сохранённые стадии завершённого
+fixture без заявления complete, active/legacy/restart, main/compact/Stop/reconnect/Memory, root-only scope,
+коллизия root, чужие user/run, receipt projection, dedup/conflict/corruption/partial append, недоступные sources,
+parent/clock/sequence/cycle ordering, cursor/refresh, SQL LIMIT branches, byte/page/window/line caps, symlink
+rejection и privacy. Golden OpenAPI дополнен только новым путём и шестью именованными схемами; старые
+API assertions сохранены. Схема БД не менялась, PostgreSQL-specific SQL/locking/writes не добавлялись.
+
+Финальная профильная матрица: **390 passed, 1 skipped / 11.18s**, exit 0, без предупреждений.
+Skip — существующий test_postgresql_delivery_protects_identity_without_blocking_role_update:
+PostgreSQL row-lock compatibility, недоступная для SQLite fixture; это не пропуск Timeline-теста.
+Схема/locking/writes PostgreSQL не менялись, отдельный PG-прогон не требовался и не заявляется.
+
+```bash
+cd backend
+PYTHON_DOTENV_DISABLED=1 .venv/bin/python -m pytest -q --tb=short --show-capture=no \
+  tests/test_admin_analytics.py tests/test_admin_users.py tests/test_security_audit.py \
+  tests/test_generation_timeline.py tests/test_backend_contracts.py tests/test_event_contracts.py \
+  tests/test_diagnostic_storage.py tests/test_diagnostic_context.py tests/test_observability.py \
+  tests/test_generation_observability.py tests/test_ai_call_observability.py tests/test_ai_financial_diagnostics.py \
+  tests/test_generation_diagnostics.py tests/test_generation_reconnect.py tests/test_independent_generations.py \
+  tests/test_context_diagnostics.py tests/test_memory_diagnostics.py tests/test_memory_diagnostics_storage.py \
+  tests/test_agent_diagnostics_delivery.py tests/test_user_activity_generation.py \
+  tests/test_user_activity_storage.py tests/test_telemetry_writers.py
+```
+
+git diff --check пройден. Это профильная приёмка, не полный backend-прогон. Frontend/S3/deployment,
+рабочая БД, пользовательский .env и реальные AI-вызовы не использовались. Блокеров LOG.4 в проверенном
+объёме не выявлено. К контракту интерфейса LOG.5.1 готово, сам этап и последующие работы не начаты.
+Применены skill-router, Software Architecture, TDD и Verification Before Completion.

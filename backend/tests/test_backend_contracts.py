@@ -14,7 +14,8 @@ BASELINE = Path(__file__).resolve().parents[2] / "docs/backend-architecture/stag
 def test_openapi_matches_stage_1():
 	baseline = json.loads((BASELINE / "openapi.json").read_text(encoding="utf-8"))
 	current = app.openapi()
-	admin_additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity"}
+	admin_additions = {"/api/admin/usage", "/api/admin/usage/users", "/api/admin/usage/events", "/api/admin/activity",
+		"/api/admin/generation-runs/{run_id}/timeline"}
 	project_additions = {
 		"/api/projects": {"get", "post"},
 		"/api/projects/{project_id}": {"get", "patch", "delete"},
@@ -27,6 +28,7 @@ def test_openapi_matches_stage_1():
 	for path, methods in project_additions.items():
 		assert set(current["paths"][path]) == methods
 	new_schemas = {"ProjectNamePayload", "ConversationCreatePayload", "ConversationProjectPayload"}
+	new_schemas |= {"TimelineResponse", "RunSnapshot", "TimelineEntry", "EventEnvelope", "SourceInfo", "Completeness"}
 	assert set(current["components"]["schemas"]) - set(baseline["components"]["schemas"]) == new_schemas
 	current = deepcopy(current)
 	create_schema = current["components"]["schemas"]["ConversationCreatePayload"]
