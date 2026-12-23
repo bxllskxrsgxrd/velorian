@@ -264,3 +264,13 @@
 
 .chat-page__project-link { display: flex !important; align-items: center; gap: 8px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (min-width: 761px) { .chat-page__topbar:has(.chat-page__project-link) { display: flex; left: 24px; } .chat-page__topbar:has(.chat-page__project-link) > button:first-child { display: none; } }
+
+@include tablet {
+	.app-shell--chat-route .chat-page__topbar { display: none; }
+
+	.app-shell--chat-route .chat-page,
+	:root[data-compact='true'] .app-shell--chat-route .chat-page {
+		padding-top: calc(80px + env(safe-area-inset-top, 0px));
+		scroll-padding-top: calc(80px + env(safe-area-inset-top, 0px));
+	}
+}

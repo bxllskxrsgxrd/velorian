@@ -12,6 +12,7 @@ import { useToast } from '../../hooks/useToast';
 import { ChatSidebar } from '../ChatSidebar/ChatSidebar';
 import { FilePreviewModal } from '../FilePreviewModal/FilePreviewModal';
 import type { Project } from '../../api/projectsApi';
+import { MobileChatNavbar } from './MobileChatNavbar';
 
 function downloadText(name: string, content: string, type: string) {
 	const url = URL.createObjectURL(new Blob([content], { type }));
@@ -129,7 +130,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 	}
 
 	return (
-		<div className="app-shell">
+		<div className={`app-shell${chatMatch ? ' app-shell--chat-route' : ''}`}>
 			<ChatSidebar
 				user={user}
 				activeConversationId={activeConversationId}
@@ -164,6 +165,7 @@ export function AppLayout({ user, onLogout }: { user: AuthUser; onLogout: () => 
 				onOpenSettings={() => openStandaloneSection('/settings')}
 				onOpenAdmin={() => openStandaloneSection('/admin')}
 			/>
+			{chatMatch && <MobileChatNavbar key={`${user.id}:${activeConversationId ?? 'new'}`} conversationId={activeConversationId} onNew={handleNew} />}
 			<Outlet context={{ onExport: handleExport, projectRevision, projectUpdates, onProjectLoaded }} />
 			{sidebarOpen && (
 				<button

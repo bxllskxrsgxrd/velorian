@@ -10,7 +10,6 @@ import {
 import type { AuthUser, ConversationSummary } from '../../types/chat';
 import {
 	NewChatIcon,
-	EditIcon,
 	KnowledgeIcon,
 	LogoutIcon,
 	MoreIcon,
@@ -41,6 +40,7 @@ import { IconButton } from '../ui/IconButton/IconButton';
 import { Button } from '../ui/Button/Button';
 import { ProjectSection } from './ProjectSection';
 import { ConversationSearchDialog } from './ConversationSearchDialog';
+import { ConversationMenu } from './ConversationMenu';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -134,7 +134,6 @@ export function ChatSidebar(props: ChatSidebarProps) {
 	const setDialog = useSidebarStore((state) => state.setDialog);
 	const draftTitle = useSidebarStore((state) => state.draftTitle);
 	const setDraftTitle = useSidebarStore((state) => state.setDraftTitle);
-	const openSidebarDialog = useSidebarStore((state) => state.openDialog);
 	const closeMenus = useSidebarStore((state) => state.closeMenus);
 	const sidebarRef = useRef<HTMLElement>(null);
 	const searchReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -174,10 +173,6 @@ export function ChatSidebar(props: ChatSidebarProps) {
 		document.addEventListener('keydown', handleEscape);
 		return () => document.removeEventListener('keydown', handleEscape);
 	}, [trashConfirmation, trashOpen]);
-
-	function openDialog(type: 'rename' | 'delete', conversation: ConversationSummary) {
-		openSidebarDialog(type, conversation);
-	}
 
 	const currentChat = allConversations.find((conversation) => conversation.id === props.activeConversationId);
 
@@ -453,19 +448,7 @@ export function ChatSidebar(props: ChatSidebarProps) {
 								<MoreIcon />
 							</button>
 							{conversationMenuId === conversation.id && (
-								<div className="chat-sidebar__context-menu">
-									<button type="button" onClick={() => openDialog('rename', conversation)}>
-										<EditIcon />
-										Переименовать
-									</button>
-									<button
-										className="chat-sidebar__danger"
-										type="button"
-										onClick={() => openDialog('delete', conversation)}
-									>
-										<TrashIcon />В корзину
-									</button>
-								</div>
+								<ConversationMenu conversation={conversation} />
 							)}
 						</div>
 					))}

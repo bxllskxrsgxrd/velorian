@@ -407,7 +407,7 @@ describe('ChatPage lazy conversation creation', () => {
 		const prompt = await screen.findByRole('textbox', { name: /введите запрос/i });
 		await waitFor(() => expect(prompt).toHaveFocus());
 
-		const newChatButton = screen.getByRole('button', { name: 'Новый чат' });
+		const newChatButton = within(document.querySelector('.chat-sidebar') as HTMLElement).getByRole('button', { name: 'Новый чат' });
 		newChatButton.focus();
 		fireEvent.click(newChatButton);
 		await waitFor(() => expect(prompt).toHaveFocus());
