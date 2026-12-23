@@ -190,7 +190,7 @@ _register("GENERATION_RECONNECT_FAILED", "agent", "ERROR", fields={**_SUB, **FAU
 for _name, _stage in (("GENERATION_TASK_MISSING", "state_recovery"), ("GENERATION_SHUTDOWN_REQUESTED", "shutdown")):
     _register(_name, "agent", "WARNING", fields={"error_stage": choices(_stage), "partial_chars": COUNT}, actor="agent")
 _register("GENERATION_SUBSCRIBER_OVERFLOW", "agent", "WARNING", fields={"partial_chars": COUNT}, actor="agent")
-_register("MEMORY_JOB_SKIPPED", "agent", "WARNING", actor="agent", fields={"result": choices("shutdown", "queue_full")})
+_register("MEMORY_JOB_SKIPPED", "agent", "WARNING", actor="agent", fields={"result": choices("shutdown", "queue_full", "not_extractable", "duplicate")})
 _register("MEMORY_JOB_CANCELLED", "agent", "WARNING", actor="agent", fields={"result": choices("cancelled")})
 _register("MEMORY_JOB_FAILED", "agent", "WARNING", actor="agent", fields={"exception_type": EXCEPTION})
 _register("STORAGE_COMPENSATION_RETAINED", "system", "INFO WARNING", fields={"exception_type": EXCEPTION,
@@ -199,6 +199,24 @@ _register("STORAGE_COMPENSATION_FAILED", "system", "WARNING", fields={"exception
           "result": choices("object_retained_or_unknown")})
 
 # Registration alone does not add SQL writes or change existing profile/admin projections.
+_AGENT_COUNTS = 'candidate_count selected_count excluded_count filtered_count overridden_count ranked_count deduplicated_count limit global_count project_count unassigned_count proposed_count applied_count stale_count unknown_write_count ambiguous_count extraction_attempt_count queue_depth message_count before_count after_count summary_count memory_count document_truncated_count entity_count identifier_count measurement_count'.split()
+_AGENT_ESTIMATES = ['estimated_'+name+'_tokens' for name in ('system','summary','history','memory','document','knowledge','user','input')]
+_AGENT_FIELDS = {name:COUNT for name in [*_AGENT_COUNTS,*_AGENT_ESTIMATES,'context_budget','max_input_budget','history_budget','effective_history_budget','context_attached_count']}
+_AGENT_FIELDS.update(attempt=ATTEMPT,source=choices('knowledge','documents'),mode=choices('search','list'),
+    reason=choices('none','history_budget','context_budget','input_budget','empty_query','no_candidates','no_overlap','limit',
+        'not_extractable','duplicate','shutdown','queue_full','source_unconfirmed','claim_unconfirmed','claim_not_acquired',
+        'legacy_history_unknown','provider_unavailable','extraction_failed','extraction_failed_or_invalid','empty_patch','persisted','persistence_unconfirmed',
+        'provider_context_rejected','approach_not_found','no_active_items_for_approach','no_active_items_for_filters',
+        'no_active_items','metadata_scope_only','approach_scope_only','no_meaningful_search_terms','matched','no_textual_overlap','listed'),
+    result=choices('valid','invalid','empty','included','excluded'))
+for _name in ('CONTEXT_BUILD_STARTED','CONTEXT_BUILD_FINISHED','CONTEXT_PROTECTED_FACTS','CONTEXT_COMPACT_RETRY',
+    'MEMORY_RETRIEVAL_STARTED','MEMORY_RETRIEVAL_FINISHED','MEMORY_JOB_QUEUED',
+    'MEMORY_EXTRACTION_STARTED','MEMORY_EXTRACTION_FINISHED','MEMORY_EXTRACTION_SKIPPED',
+    'MEMORY_PATCH_VALIDATED','MEMORY_PATCH_SAVED','RAG_RETRIEVAL_STARTED','RAG_RETRIEVAL_FINISHED',
+    'KNOWLEDGE_RETRIEVAL','KNOWLEDGE_RETRIEVAL_EMPTY'):
+    _register(_name,'agent','INFO WARNING ERROR',statuses=frozenset({'started','success','error','cancelled','skipped'}),
+        actor='agent',fields=_AGENT_FIELDS,errors=APP_ERROR_CODES|{'INTERNAL_ERROR'})
+
 for _name in ("auth.registered", "auth.login", "auth.logout", "conversation.created", "conversation.deleted",
               "conversation.restored", "knowledge.created", "knowledge.deleted", "knowledge.file_uploaded",
               "knowledge.restored", "knowledge.saved_from_message", "file.uploaded", "file.generated",

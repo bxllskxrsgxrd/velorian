@@ -965,3 +965,125 @@ queue overflow/SQL failure без отказа бизнес-операций, Se
 test_rejected_rated_knowledge_bundle_does_not_log_success подтверждает отсутствие ложного события после
 этого rollback. Исправление сценария требует отдельной задачи. Политика Activity остаётся best effort,
 retention/историческое обезличивание не расширены. LOG.3.1 и последующие этапы не начаты.
+
+## LOG.3.1 — Context Builder, Memory и RAG
+
+Исходная ревизия `f77dc4925676571cb4289e2c81293991e2f45025`. Новая диагностика — best-effort
+agent milestones в существующем registry v1 и JSONL writer. Новых таблиц, миграций, SQL writers,
+зависимостей, публичных API и инфраструктуры нет. Activity, Security Audit, AI Usage и ledger не меняют
+назначения/гарантий. LOG.3.2, TTFT и подробная телеметрия провайдеров не реализованы.
+
+### События и точки регистрации
+
+| События | Где / подтверждённый смысл |
+| --- | --- |
+| CONTEXT_BUILD_STARTED / CONTEXT_BUILD_FINISHED | build_chat_context: вход, длительность и результат реального построения; full attempt |
+| CONTEXT_PROTECTED_FACTS | _branch_summary_context_text: результат уже выполняемого parsing registry, количества entities/identifiers/measurement groups; не содержимое |
+| CONTEXT_COMPACT_RETRY | Worker только после существующего решения действительно начать compact retry без частичной выдачи; before/after/excluded message counts, attempt=compact |
+| MEMORY_RETRIEVAL_STARTED / MEMORY_RETRIEVAL_FINISHED | retrieve_relevant_memory: scoped SQL, safety filtering, preference override, ranking, встреченная дедупликация и выбор |
+| MEMORY_JOB_QUEUED | После принятия в существующую очередь; queue_depth, не обещание dispatch или завершения |
+| MEMORY_EXTRACTION_STARTED / MEMORY_EXTRACTION_FINISHED | _extract_and_store_memory: жизненный цикл операции, включая eligibility/claim/skip, extraction attempt, validation и persistence |
+| MEMORY_EXTRACTION_SKIPPED | claim_memory_extraction после commit: duplicate receipt, legacy_history_unknown или provider_unavailable |
+| MEMORY_PATCH_VALIDATED | validate_memory_patch: длительность, результат valid/empty/invalid, предложенные/выбранные/исключённые количества |
+| MEMORY_PATCH_SAVED | Только после успешного commit всей patch вместе с receipt; агрегаты фактически наблюдавшихся writes/freshness/dedup/ambiguity |
+| RAG_RETRIEVAL_STARTED / RAG_RETRIEVAL_FINISHED | KnowledgeRetrievalService search/list и реальный document-chunk lookup; source=knowledge/documents, mode, длительность, bounded counts/reason |
+| KNOWLEDGE_RETRIEVAL / KNOWLEDGE_RETRIEVAL_EMPTY | Прежний log_knowledge_retrieval: безопасная проекция результата и включения в контекст, без query/title/filter values/hash |
+
+Прежние MEMORY_JOB_SKIPPED/CANCELLED/FAILED и BRANCH_SUMMARY_METRICS сохранены. Для первого добавлены
+только not_extractable/duplicate к существующим shutdown/queue_full. Порядок MemoryJob, per-user gate,
+durable claim до AI и запрет повторного dispatch не менялись. Прежние расширенные summary debug metrics
+остаются под своими development flags; production получает summary_count/estimated_summary_tokens и
+агрегат protected-facts из реального Context Builder, без нового анализа текста.
+
+### Metadata и точность измерений
+
+Разрешены только общая конечная схема агрегатов COUNT/DURATION и enums attempt/source/mode/reason/result.
+Неизвестные имена, строки, отрицательные/нечисловые значения и превышения лимитов отвергаются контрактом.
+Новых labels с user/run/project/query нет; TECHNICAL_EVENTS использует уже существующие event/level.
+
+Context Builder передаёт уже вычисленные estimated_system/summary/history/memory/document/knowledge/user/input_tokens,
+context_budget/max_input_budget/history_budget/effective_history_budget, summary_count/memory_count,
+context_attached_count/document_truncated_count и eligible history candidate/selected/excluded counts.
+Токены **оценочные**, не actual provider usage. Категории document и knowledge разделяют прежний
+knowledge_tokens aggregate; сумма категорий равна прежнему total_tokens. Дополнительной токенизации нет.
+History counts относятся к подходящей истории после проверки ветки и summary coverage, без current message;
+они не являются размером всей таблицы messages. Причины сокращения: history_budget/context_budget/input_budget.
+
+Memory candidate_count — строки после существующего owner/scope SQL, а не количество всех пользовательских
+фактов. filtered_count отражает safety filter, overridden_count — применённый project preference override;
+ranked_count — положительно оценённые записи. deduplicated_count считает дубли, встретившиеся до остановки
+по limit, не делает дополнительного полного прохода. global/project/unassigned_count относятся к выбранным
+результатам. reason=limit означает достижение границы, не доказательство дополнительных релевантных записей.
+
+В validation считаются элементы исходных допустимых containers и итоговой нормализованной patch.
+extraction_attempt_count означает вход в существующую функцию extraction, **не доказательство отправки
+платного запроса**. Провайдерная ошибка и invalid result могут возвращать одинаковое None: такой исход
+помечается extraction_failed_or_invalid, без ложного утверждения о выполненной validation. Операция со
+skipped result не становится выполненным AI-вызовом из-за события STARTED.
+
+applied_count/stale_count собираются по результату прежнего SQL, без изменения UPSERT/freshness condition
+или дополнительных запросов. PostgreSQL driver может вернуть неизвестный rowcount: тогда используется
+уже читаемая provenance для доказанного несовпадения source (отклонённый более старый/equal источник),
+а неоднозначные writes считаются unknown_write_count. Неизвестный applied_count не заменяется нулём;
+он исключается из metadata. Неподтверждённый commit не публикует PATCH_SAVED; error/cancelled FINISHED
+не объявляет tentative applied_count подтверждённым. Receipt/patch остаются операционным источником истины.
+
+RAG counts относятся к уже ограниченной SQL/ранжированной выборке. Для list не вычисляется неизвестное
+число результатов за SQL LIMIT. Причины остаются существующими конечными кодами (нет active items,
+approach/filter mismatch, no_textual_overlap, matched/listed и т.д.). Document retrieval также отмечает
+empty_query/no_candidates/no_overlap с сохранением прежнего fallback. Пустой attachment_ids не запускает
+поиск и не создаёт RAG pair. Project Context по-прежнему не вызывает общую KB/KnowledgeApproach;
+поиск подтверждённых документов самого диалога остаётся допустимым. Никакого поиска ради диагностики нет.
+
+### Корреляция, доставка и ошибки
+
+core/agent_diagnostics снимает существующие event links LOG.1.1, строит/сериализует v1 и передаёт запись
+существующему velorian.observability/SnapshotQueueHandler. Общая схема проверяется повторно перед JSONL IO.
+Блокирующего физического IO в новых producers нет. ContextVar хранит только агрегаты текущего этапа;
+вложенные этапы и параллельные операции изолированы. Локальный span наследует подтверждённый parent и
+имеет свою последовательность, не реконструирует её по timestamp и не является глобальной timeline.
+MemoryJob сохраняет свой исходный diagnostic_context при queue/pump/thread/async boundaries; чужой job
+его не заменяет. run/project/user связываются только существующим подтверждённым контекстом.
+Standalone/исторические вызовы без origin имеют NULL links в v1, а не выдуманный request/run задним числом.
+
+duration_ms — monotonic длительность этапа, включая дочернюю обработку и enqueue начала, без ожидания
+физического flush; это не TTFT и не provider latency. Контекст/Memory/RAG errors сохраняют исходное
+исключение или отмену. В event попадает только allowlisted AppError code, иначе INTERNAL_ERROR; даже
+ошибка чтения свойства code не заменяет исходное исключение. Отказ sink/metrics или переполнение queue
+не меняет бизнес-результат; ёмкости, bounded batch/flush/shutdown и метрики потерь LOG.1.2 сохранены.
+Доставка best effort, без exactly-once/durable spool. Новых задач, AI-вызовов или SQL-запросов нет.
+
+Metadata не содержит prompt/message/context, summary/protected facts, Memory facts, KB/query/embeddings,
+названия документов/файлов, headers/credentials или raw exceptions. Удалён прежний query/results/title/
+metadataFilters/queryHash из KB log во всех окружениях, включая development. Лимиты 4 KiB metadata и
+8 KiB полного envelope сохраняются; события не создаются на каждый токен, chunk или элемент Memory.
+Обезличивание внешнего JSONL/backup и расширенный retention не добавлены.
+
+### Проверки
+
+Синтетические данные, mock AI, временный SQLite и отдельные PostgreSQL schemas в Compose-проекте
+velorian-log31. S3/frontend/full backend/deployment не запускались, рабочие dotenv/БД не использовались.
+
+- Расширенная профильная матрица: **740 passed / 30.54s**, включая Context/Memory/RAG, API/OpenAPI,
+  scoped Memory/provenance/validation/concurrency/durable receipts, GenerationRun/Stop/reconnect/compact,
+  Security Audit, Projects, User Activity, writers/contracts и AI budgets/accounting.
+- После уточнения safe error access, причин None result и PostgreSQL known/unknown counts:
+  **491 passed / 9.98s** в адресной матрице изменённых компонентов и прямых зависимостей.
+- **2 passed / 0.80s** на реальном изолированном PostgreSQL: unassigned/project scope, receipt dedup,
+  свежий/устаревший patch, known/unknown diagnostics при неизменном SQL и сохранении новых данных.
+  Наборы пересекаются; их количества не суммируются.
+
+Первичный широкий прогон: 737 passed / 1 failed — test_bootstrap_and_cli_creation_roll_back_on_audit_failure
+из-за owner, оставленного общими API-тестами. Повтор выполнен с прежним порядком Security Audit до API;
+тест и бизнес-логика не ослаблялись/не менялись, окончательная матрица выше прошла. Первичный PG-прогон
+выявил неизвестный driver rowcount; окончательная диагностика сохраняет unknown и подтверждённую freshness.
+Docker daemon первоначально был остановлен; использован установленный Docker Desktop, новых зависимостей нет.
+
+Проверены успешное построение/сокращение/summary/protected facts, scoped retrieval/ranking/dedup,
+validation/commit/freshness/duplicate receipt, background и параллельная корреляция, cancellation/rollback,
+реальный RAG и его отсутствие для общей KB в project context, privacy, compact без лишних вызовов,
+overflow/ошибка sink без изменения основного результата и сохранение исходного исключения.
+Новые пропуски/ошибки предварительно воспроизведены падающими регрессиями; старые тесты не ослаблены.
+Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+Ограничения: best-effort JSONL, NULL неподтверждённых links/чисел, прежний debug-only summary trace,
+неизменённый известный дефект rated-response KB из LOG.2.3. LOG.3.2 не начат.

@@ -20,6 +20,7 @@ from app.knowledge.knowledge_retrieval import search_terms
 from app.core.models import StructuredMemoryItem, Conversation, Message, GenerationRun, GenerationRunStatus, Project, utc_now
 from app.core.config import settings
 from app.core.database import SessionLocal
+from app.core import agent_diagnostics as diagnostic
 
 
 NamedMemoryCategory = Literal["project", "preferences"]
@@ -322,8 +323,10 @@ def _valid_memory_value(value: object, *, depth: int = 0) -> bool:
 	return False
 
 
+@diagnostic.trace(None,'MEMORY_PATCH_VALIDATED')
 def validate_memory_patch(patch: object) -> StructuredMemory:
 	"""Keep independently valid facts from the extractor's untrusted JSON."""
+	diagnostic.note(result='invalid')
 	if not isinstance(patch, dict) or set(patch) != {"project", "preferences", "decisions"}:
 		raise ValueError("Invalid memory patch structure")
 	project_source = patch["project"] if isinstance(patch["project"], dict) else {}
@@ -367,6 +370,10 @@ def validate_memory_patch(patch: object) -> StructuredMemory:
 			continue
 		if isinstance(decision, str) or len(json.dumps(decision, ensure_ascii=False, separators=(",", ":"))) <= MAX_MEMORY_DECISION_LENGTH:
 			decisions.append(decision)
+	proposed_count = len(project_source)+len(preferences_source)+len(decisions_source)
+	selected_count = len(project)+len(preferences)+len(decisions)
+	diagnostic.note(proposed_count=proposed_count,selected_count=selected_count,excluded_count=max(0,proposed_count-selected_count),
+		result='valid' if selected_count else 'empty')
 	return {"project": project, "preferences": preferences, "decisions": decisions}
 
 
@@ -447,6 +454,7 @@ def _override_global_preferences(items: list[StructuredMemoryItem]) -> list[Stru
 		and item.name is not None and normalize_preference_name(item.name) in overridden)]
 
 
+@diagnostic.trace('MEMORY_RETRIEVAL_STARTED','MEMORY_RETRIEVAL_FINISHED')
 def retrieve_relevant_memory(
 	db: Session,
 	user_id: str,
@@ -457,13 +465,18 @@ def retrieve_relevant_memory(
 ) -> list[StructuredMemoryItem]:
 	query_terms = search_terms(query)
 	if not query_terms or limit <= 0:
+		diagnostic.note(candidate_count=0,selected_count=0,reason='empty_query' if not query_terms else 'limit')
 		return []
 	items = list(db.scalars(
 		select(StructuredMemoryItem)
 		.where(*_memory_read_filter(user_id, conversation_id))
 		.order_by(StructuredMemoryItem.updated_at.desc(), StructuredMemoryItem.id),
 	))
-	items = _override_global_preferences([item for item in items if is_safe_memory_fact(item.name, item.value)])
+	candidate_count = len(items)
+	safe_items = [item for item in items if is_safe_memory_fact(item.name, item.value)]
+	items = _override_global_preferences(safe_items)
+	diagnostic.note(candidate_count=candidate_count,filtered_count=candidate_count-len(safe_items),
+		overridden_count=len(safe_items)-len(items),limit=limit)
 	scored: list[tuple[float, int, StructuredMemoryItem]] = []
 	for recency_rank, item in enumerate(items):
 		name_terms = search_terms(item.name or "")
@@ -490,11 +503,16 @@ def retrieve_relevant_memory(
 		if fingerprint is not None:
 			fingerprint = (item.scope, item.project_id, *fingerprint)
 			if fingerprint in seen:
+				diagnostic.count(deduplicated_count=1)
 				continue
 			seen.add(fingerprint)
 		selected.append(item)
 		if len(selected) >= limit:
 			break
+	diagnostic.note(ranked_count=len(scored),selected_count=len(selected),excluded_count=candidate_count-len(selected),
+		global_count=sum(item.scope=='global' for item in selected),project_count=sum(item.scope=='project' for item in selected),
+		unassigned_count=sum(item.scope=='unassigned' for item in selected),
+		reason='no_candidates' if not candidate_count else 'no_overlap' if not scored else 'limit' if len(selected)==limit else 'none')
 	return selected
 
 
@@ -557,7 +575,7 @@ def _upsert_named_memory(
 	condition = StructuredMemoryItem.source_created_at.is_(None)
 	if source is not None:
 		condition = or_(condition, StructuredMemoryItem.source_created_at < source.created_at)
-	db.execute(statement.on_conflict_do_update(
+	write_result = db.execute(statement.on_conflict_do_update(
 		index_elements=(["user_id", "project_id", "category", "name"] if scope_values["scope"] == "project" else ["user_id", "category", "name"]),
 		index_where=(text("scope = 'project' AND name IS NOT NULL") if scope_values["scope"] == "project" else text("scope = 'unassigned' AND name IS NOT NULL")),
 		set_=dict(value=value, updated_at=utc_now(), **provenance), where=condition,
@@ -566,6 +584,13 @@ def _upsert_named_memory(
 		*scope_filter, StructuredMemoryItem.category == category,
 		StructuredMemoryItem.name == name_to_write,
 	).execution_options(populate_existing=True))
+	# Reuse the already-read provenance when drivers do not expose an affected row count.
+	if write_result.rowcount==0:diagnostic.count(stale_count=1)
+	elif write_result.rowcount==1:diagnostic.count(applied_count=1)
+	elif item is not None and ((source is not None and item.source_generation_run_id!=source.generation_run_id)
+		or (source is None and item.source_created_at is not None)):
+		diagnostic.count(stale_count=1)
+	else:diagnostic.count(unknown_write_count=1)
 	if commit:
 		db.commit()
 	return item

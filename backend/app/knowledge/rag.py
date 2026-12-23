@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.models import DocumentChunk
+from app.core import agent_diagnostics as diagnostic
 
 
 TOKEN_PATTERN = re.compile(r"[\w-]+", re.UNICODE)
@@ -49,16 +50,25 @@ def retrieve_chunks(
 ) -> list[DocumentChunk]:
 	if attachment_ids is not None and not attachment_ids:
 		return []
+	return _retrieve_chunks(db,conversation_id,query,limit,attachment_ids)
+
+
+@diagnostic.trace('RAG_RETRIEVAL_STARTED','RAG_RETRIEVAL_FINISHED')
+def _retrieve_chunks(db,conversation_id,query,limit,attachment_ids):
+	diagnostic.note(source='documents',mode='search',limit=limit)
 	statement = select(DocumentChunk).where(DocumentChunk.conversation_id == conversation_id)
 	if attachment_ids is not None:
 		statement = statement.where(DocumentChunk.attachment_id.in_(attachment_ids))
 	chunks = list(db.scalars(statement.order_by(DocumentChunk.id.desc()).limit(600)))
+	def report_chunks(selected,reason):
+		diagnostic.note(candidate_count=len(chunks),selected_count=len(selected),excluded_count=len(chunks)-len(selected),reason=reason)
+		return selected
 	if not chunks:
-		return []
+		return report_chunks([],'no_candidates')
 
 	query_terms = _terms(query)
 	if not query_terms:
-		return list(reversed(chunks[:limit]))
+		return report_chunks(list(reversed(chunks[:limit])),'empty_query')
 
 	document_terms = [_terms(chunk.content) for chunk in chunks]
 	document_count = len(chunks)
@@ -77,7 +87,8 @@ def retrieve_chunks(
 			scored.append((score, chunk))
 
 	if not scored:
-		return list(reversed(chunks[: min(2, limit)]))
+		return report_chunks(list(reversed(chunks[: min(2, limit)])),'no_overlap')
 
 	scored.sort(key=lambda item: item[0], reverse=True)
-	return [chunk for _, chunk in scored[:limit]]
+	diagnostic.note(ranked_count=len(scored))
+	return report_chunks([chunk for _, chunk in scored[:limit]],'matched')

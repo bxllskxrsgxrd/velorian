@@ -8,6 +8,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.chat.memory import resolve_memory_source
 from app.core.models import GenerationRun, MemoryExtractionRun, utc_now
 from app.core.migrations import SCHEMA_MIGRATIONS
+from app.core.agent_diagnostics import emit
 
 
 MIGRATION_VERSION = "20261217_02_memory_extraction_runs"
@@ -35,6 +36,9 @@ def claim_memory_extraction(db, user_id: str, run_id: str, *, provider_available
         error_code=reason,
     ).on_conflict_do_nothing(index_elements=["generation_run_id"]).returning(MemoryExtractionRun.generation_run_id))
     db.commit()  # A confirmed durable claim is required before any AI dispatch.
+    if claimed is None or reason:
+        emit('MEMORY_EXTRACTION_SKIPPED',status='skipped',reason='duplicate' if claimed is None else
+            'legacy_history_unknown' if reason=='LEGACY_HISTORY_UNKNOWN' else 'provider_unavailable')
     return claimed is not None and reason is None
 
 

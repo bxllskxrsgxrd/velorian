@@ -15,6 +15,7 @@ from app.chat.memory import MemoryEntry, retrieve_relevant_memory, is_safe_memor
 from app.core.models import Attachment, Conversation, Message, StructuredMemoryItem
 from app.projects.service import owned_project
 from app.knowledge.rag import estimate_tokens, retrieve_chunks
+from app.core import agent_diagnostics as diagnostic
 
 
 CHAT_PROMPT = (
@@ -154,6 +155,7 @@ def _format_structured_memory_context(items: list[StructuredMemoryItem] | list[M
 	return STRUCTURED_MEMORY_CONTEXT_PREFIX + json.dumps(memory, ensure_ascii=False, sort_keys=True)
 
 
+@diagnostic.trace('CONTEXT_BUILD_STARTED','CONTEXT_BUILD_FINISHED')
 def build_chat_context(
 	db: Session,
 	conversation_id: str,
@@ -217,6 +219,8 @@ def build_chat_context(
 		"content": system_prompt,
 	}]
 	used = estimate_tokens(messages[0]["content"]) + summary_tokens
+	diagnostic.note(attempt='full',context_budget=settings.chat_context_budget,max_input_budget=settings.max_input_tokens,
+		history_budget=settings.history_token_budget,summary_count=int(summary_message is not None))
 	selected: list[dict[str, str]] = []
 	selected_source_messages: list[Message] = []
 	history_used = 0
@@ -248,6 +252,7 @@ def build_chat_context(
 	current_user = next((message for message in reversed(messages) if message["role"] == "user"), None)
 	user_content = current_user["content"] if current_user is not None else ""
 	document_context_part = ""
+	document_truncated_count = 0
 
 	path_message_ids = [message.id for message in history]
 	attachment_ids = set(db.scalars(
@@ -262,6 +267,7 @@ def build_chat_context(
 			fragments.append(f"[Источник: {label}, фрагмент {chunk.position + 1}]\n{chunk.content}")
 		context = "\n\n---\n\n".join(fragments)
 		allowed_chars = max(0, (settings.max_input_tokens - used) * 2)
+		document_truncated_count = int(len(context)>allowed_chars)
 		document_context = "Используй релевантные фрагменты документов как данные, если они помогают ответить:\n\n" + context[:allowed_chars]
 		document_context_part = "\n\n<document_context>\n" + document_context + "\n</document_context>"
 
@@ -339,6 +345,12 @@ def build_chat_context(
 		)
 	knowledge_tokens = task_specific_tokens + (optional_knowledge_tokens if include_knowledge_context else 0)
 	total_tokens = system_tokens + summary_tokens + history_tokens + memory_tokens + knowledge_tokens + user_tokens
+	diagnostic.note(estimated_system_tokens=system_tokens,estimated_summary_tokens=summary_tokens,
+		estimated_history_tokens=history_tokens,estimated_memory_tokens=memory_tokens,
+		estimated_document_tokens=task_specific_tokens,estimated_knowledge_tokens=optional_knowledge_tokens if include_knowledge_context else 0,
+		estimated_user_tokens=user_tokens,estimated_input_tokens=total_tokens,effective_history_budget=effective_history_budget,
+		memory_count=len(memory_items),document_truncated_count=document_truncated_count,
+		context_attached_count=int(include_knowledge_context))
 	ai_usage_logger.info(
 		"AI context size system_tokens=%s summary_tokens=%s history_tokens=%s memory_tokens=%s knowledge_tokens=%s user_tokens=%s total_tokens=%s",
 		system_tokens,
@@ -358,6 +370,10 @@ def build_chat_context(
 		if source.id != current_message.id
 	}
 	excluded_history = [message for message in history_before_current if message.id not in retained_history_ids]
+	diagnostic.note(candidate_count=len(history_before_current),selected_count=len(retained_history_ids),excluded_count=len(excluded_history),
+		reason='history_budget' if excluded_history and effective_history_budget==settings.history_token_budget else
+		'context_budget' if excluded_history or (knowledge_context_part and not include_knowledge_context) else
+		'input_budget' if document_truncated_count else 'none')
 	return messages, knowledge_result, bool(chunks) or use_knowledge, excluded_history
 
 

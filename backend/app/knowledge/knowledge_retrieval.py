@@ -1,6 +1,3 @@
-import hashlib
-import json
-import logging
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -11,9 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.models import KnowledgeApproach, KnowledgeItem
+from app.core import agent_diagnostics as diagnostic
 
 
-logger = logging.getLogger("velorian")
 KnowledgeIntent = Literal["list", "search"]
 TOKEN_PATTERN = re.compile(r"[^\W_]+", re.UNICODE)
 STOP_WORDS = {
@@ -291,10 +288,21 @@ class KnowledgeRetrievalService:
 	def __init__(self, retriever: KnowledgeRetriever):
 		self.retriever = retriever
 
+	@diagnostic.trace('RAG_RETRIEVAL_STARTED','RAG_RETRIEVAL_FINISHED')
 	def search(self, db: Session, user_id: str, options: KnowledgeSearchOptions) -> KnowledgeRetrievalResult:
-		return self.retriever.search(db, user_id, options)
+		diagnostic.note(source='knowledge',mode='search',limit=options.limit)
+		result = self.retriever.search(db, user_id, options)
+		_retrieval_measurements(result)
+		return result
 
+	@diagnostic.trace('RAG_RETRIEVAL_STARTED','RAG_RETRIEVAL_FINISHED')
 	def list(self, db: Session, user_id: str, options: KnowledgeSearchOptions) -> KnowledgeRetrievalResult:
+		diagnostic.note(source='knowledge',mode='list',limit=options.limit)
+		result = self._list(db,user_id,options)
+		_retrieval_measurements(result)
+		return result
+
+	def _list(self, db: Session, user_id: str, options: KnowledgeSearchOptions) -> KnowledgeRetrievalResult:
 		owned_count = db.scalar(select(func.count()).select_from(KnowledgeItem).where(
 			KnowledgeItem.user_id == user_id, KnowledgeItem.deleted_at.is_(None),
 		)) or 0
@@ -340,27 +348,16 @@ class KnowledgeRetrievalService:
 		))
 
 
+def _retrieval_measurements(result):
+	diagnostic.note(candidate_count=result.candidate_count,ranked_count=result.matched_count,
+		selected_count=len(result.items),excluded_count=max(0,result.candidate_count-len(result.items)),reason=result.reason)
+
+
 def log_knowledge_retrieval(result: KnowledgeRetrievalResult, *, user_id: str, query: str, search_mode: str, context_attached: bool) -> None:
-	payload: dict[str, object] = {
-		"event": "KNOWLEDGE_RETRIEVAL" if result.items else "KNOWLEDGE_RETRIEVAL_EMPTY",
-		"userId": user_id, "searchMode": search_mode, "intent": result.mode,
-		"retriever": settings.knowledge_search_driver, "approachRequested": result.requested_approach,
-		"approachId": result.approach_id, "approachExists": result.approach_exists,
-		"metadataFilters": dict(result.applied_filters),
-		"ownedItemsAvailable": result.owned_items_count, "activeItemsAvailable": result.active_items_count,
-		"candidatesAfterApproachFilter": result.candidate_count, "matched": result.matched_count,
-		"returned": len(result.items), "reason": result.reason, "fallbackUsed": result.fallback_used,
-		"contextAttached": context_attached,
-	}
-	if settings.app_env == "development":
-		payload["query"] = query
-		payload["results"] = [
-			{"title": match.item.title, "score": match.score, "rating": match.item.rating, "sourceType": match.item.source_type}
-			for match in result.matches
-		]
-	else:
-		payload["queryHash"] = hashlib.sha256(query.encode("utf-8")).hexdigest()[:12]
-	logger.info(json.dumps(payload, ensure_ascii=False))
+	# Preserve the call contract, not the former query/title/filter/hash logging.
+	diagnostic.emit('KNOWLEDGE_RETRIEVAL' if result.items else 'KNOWLEDGE_RETRIEVAL_EMPTY',
+		source='knowledge',mode=result.mode,candidate_count=result.candidate_count,selected_count=len(result.items),
+		excluded_count=max(0,result.candidate_count-len(result.items)),context_attached_count=int(context_attached),reason=result.reason)
 
 
 def create_knowledge_retrieval_service() -> KnowledgeRetrievalService:

@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from app.chat.memory import MemorySource, should_extract_memory
 from app.core.observability import log_technical_event
 from app.core.diagnostic_context import DiagnosticContext, capture_context, diagnostic_scope
+from app.core.agent_diagnostics import emit
 
 
 @dataclass(frozen=True)
@@ -52,13 +53,17 @@ class MemoryTaskManager:
         if job.diagnostic_context is None:
             job = replace(job, diagnostic_context=capture_context())
         if not should_extract_memory(job.text):
+            self._log('MEMORY_JOB_SKIPPED',job,result='not_extractable')
             return False
         if job.run_id in self._active or any(item.run_id == job.run_id for item, _ in self._pending):
+            self._log('MEMORY_JOB_SKIPPED',job,result='duplicate')
             return False
         if self._closed or len(self._pending) >= self.queue_limit:
             self._log('MEMORY_JOB_SKIPPED', job, result='shutdown' if self._closed else 'queue_full')
             return False
         self._pending.append((job, process))
+        with diagnostic_scope(job.diagnostic_context):
+            emit('MEMORY_JOB_QUEUED',queue_depth=len(self._pending))
         self._pump()
         return True
 

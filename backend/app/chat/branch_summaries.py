@@ -439,6 +439,9 @@ def _branch_summary_context_text(text: str) -> str:
 	if BRANCH_SUMMARY_PROTECTED_FACTS_START not in text:
 		return text
 	facts, valid = _parse_branch_summary_protected_facts(text)
+	from app.core.agent_diagnostics import emit
+	emit('CONTEXT_PROTECTED_FACTS',result='valid' if valid else 'invalid',entity_count=len(facts.entities),
+		identifier_count=len(facts.identifiers),measurement_count=len(facts.measurements))
 	if not valid or facts.entities or facts.identifiers or facts.measurements:
 		return text
 	# Keep the canonical registry in storage and in subsequent summary requests.

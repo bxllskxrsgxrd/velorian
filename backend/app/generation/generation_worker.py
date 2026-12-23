@@ -45,6 +45,7 @@ from app.chat.memory_extractions import claim_memory_extraction, finish_memory_e
 from app.core.models import Attachment, Conversation, GenerationRun, GenerationRunStatus, KnowledgeItem, Message, StructuredMemoryItem, utc_now
 from app.core.observability import defer_activity_event, log_technical_event, safe_db_driver_code
 from app.core.diagnostic_context import DiagnosticContext, capture_context, diagnostic_scope
+from app.core import agent_diagnostics as diagnostic
 
 
 logger = logging.getLogger("velorian")
@@ -213,6 +214,7 @@ def _begin_memory_write(db: Session) -> None:
 		db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
+@diagnostic.trace('MEMORY_EXTRACTION_STARTED','MEMORY_EXTRACTION_FINISHED')
 async def _extract_and_store_memory(
 	user_id: str,
 	user_message: str,
@@ -222,9 +224,12 @@ async def _extract_and_store_memory(
 	source_generation_run_id: str | None = None,
 	expected_source: MemorySource | None = None,
 ) -> None:
+	diagnostic.note(extraction_attempt_count=0,stale_count=0,applied_count=0,reason='none')
 	if not should_extract_memory(user_message):
+		diagnostic.note(status='skipped',reason='not_extractable')
 		return
 	if source_generation_run_id is None and (conversation_id is not None or expected_source is not None):
+		diagnostic.note(status='skipped',reason='source_unconfirmed')
 		logger.warning("Memory source unconfirmed: reason=missing_generation")
 		return
 	claimed = False
@@ -246,9 +251,11 @@ async def _extract_and_store_memory(
 			async with _memory_scope_guard(source):
 				claimed = await run_memory_db(claim)
 		except Exception as error:
+			diagnostic.note(status='skipped',reason='claim_unconfirmed')
 			logger.warning("Memory claim unconfirmed: error_type=%s", type(error).__name__)
 			return
 		if not claimed:
+			diagnostic.note(status='skipped',reason='claim_not_acquired')
 			return
 	async def finish_failure(status, code):
 		if not claimed:
@@ -262,19 +269,24 @@ async def _extract_and_store_memory(
 		except Exception as error:
 			logger.warning("Memory terminal state unconfirmed: error_type=%s", type(error).__name__)
 	try:
+		diagnostic.note(extraction_attempt_count=1)
 		patch = await _extract_memory_patch(
 			user_message, user_id=user_id, conversation_id=conversation_id, correlation_id=correlation_id)
 	except asyncio.CancelledError:
 		await finish_failure("interrupted", "CANCELLED")
 		raise
 	except Exception:
+		diagnostic.note(status='error',reason='extraction_failed')
 		await finish_failure("failed", "EXTRACTION_FAILED")
 		return
 	if patch is None:
+		diagnostic.note(status='error',reason='extraction_failed_or_invalid')
 		await finish_failure("failed", "EXTRACTION_FAILED_OR_INVALID")
 		return
 	if not any(patch.values()) and not claimed:
+		diagnostic.note(status='skipped',reason='empty_patch')
 		return
+	diagnostic.note(proposed_count=sum(len(values) for values in patch.values()))
 	def persist():
 		with SessionLocal() as db:
 			commit_attempted = False
@@ -294,6 +306,7 @@ async def _extract_and_store_memory(
 					try:
 						upsert_preference_memory(db, user_id, name, value, commit=False, source=source)
 					except AmbiguousPreferenceError:
+						diagnostic.count(ambiguous_count=1)
 						logger.warning("Memory preference skipped: reason=ambiguous_existing_entries")
 				existing_decisions = list(db.scalars(select(StructuredMemoryItem.value).where(
 					*memory_scope_filter(user_id, source), StructuredMemoryItem.category == "decisions")))
@@ -302,10 +315,14 @@ async def _extract_and_store_memory(
 					if decision not in existing_decisions:
 						add_memory_decision(db, user_id, decision, commit=False, source=source)
 						existing_decisions.append(decision)
+						diagnostic.count(applied_count=1)
+					else:diagnostic.count(deduplicated_count=1)
 				if claimed:
 					finish_memory_extraction(db, user_id, source_generation_run_id, "completed")
 				commit_attempted = True
 				db.commit()
+				diagnostic.note(reason='persisted')
+				diagnostic.emit('MEMORY_PATCH_SAVED',**diagnostic.measurements())
 				return True
 			except Exception as error:
 				db.rollback()
@@ -322,6 +339,7 @@ async def _extract_and_store_memory(
 		logger.warning("Memory persistence failed: error_type=%s commit_outcome=unconfirmed", type(error).__name__)
 		persisted = False
 	if not persisted:
+		diagnostic.note(status='error',reason='persistence_unconfirmed')
 		await finish_failure("failed", "PERSISTENCE_UNCONFIRMED")
 
 
@@ -783,6 +801,8 @@ async def _execute_chat_generation_impl(
 			compact_messages = _compact_ai_messages(spec.ai_messages)
 			if answer_parts or not _should_retry_with_compact_context(error) or compact_messages == spec.ai_messages:
 				raise
+			diagnostic.emit('CONTEXT_COMPACT_RETRY',attempt='compact',before_count=len(spec.ai_messages),
+				after_count=len(compact_messages),excluded_count=len(spec.ai_messages)-len(compact_messages),reason='provider_context_rejected')
 			logger.warning(
 				"AI rejected full context; retrying with compact context: error_type=%s status=%s request_id=%s",
 				type(error).__name__,
