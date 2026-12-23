@@ -23,10 +23,12 @@ def _legacy_user_engine(tmp_path):
 		))
 		connection.execute(text(
 			"INSERT INTO users (id, email, login, password_hash, created_at) VALUES "
-			"('first', 'first@example.com', 'first', 'hash-one', '2026-01-01'), "
-			"('second', 'second@example.com', 'second', 'hash-two', '2026-01-02')"
+			"('10000000-0000-4000-8000-000000000001', 'first@example.com', 'first', 'hash-one', '2026-01-01'), "
+			"('10000000-0000-4000-8000-000000000002', 'second@example.com', 'second', 'hash-two', '2026-01-02')"
 		))
 		_add_user_roles(connection)
+		from app.core.models import SecurityAuditEvent
+		SecurityAuditEvent.__table__.create(connection)
 	return engine
 
 
@@ -79,13 +81,13 @@ def test_bootstrap_owner_cli_is_one_time_and_rejects_unknown_user(tmp_path, monk
 	monkeypatch.setattr(admin_cli, "engine", engine)
 	monkeypatch.setattr(admin_cli, "init_database", lambda: None)
 
-	assert admin_cli.main(["bootstrap-owner", "--user-id", "first"]) == 0
+	assert admin_cli.main(["bootstrap-owner", "--user-id", "10000000-0000-4000-8000-000000000001"]) == 0
 	assert "назначен владельцем" in capsys.readouterr().out
 	with engine.connect() as connection:
-		assert connection.scalar(text("SELECT role FROM users WHERE id = 'first'")) == "owner"
-		assert connection.scalar(text("SELECT role FROM users WHERE id = 'second'")) == "user"
+		assert connection.scalar(text("SELECT role FROM users WHERE id = '10000000-0000-4000-8000-000000000001'")) == "owner"
+		assert connection.scalar(text("SELECT role FROM users WHERE id = '10000000-0000-4000-8000-000000000002'")) == "user"
 
-	assert admin_cli.main(["bootstrap-owner", "--user-id", "second"]) == 1
+	assert admin_cli.main(["bootstrap-owner", "--user-id", "10000000-0000-4000-8000-000000000002"]) == 1
 	assert "повторная инициализация запрещена" in capsys.readouterr().err
 	with pytest.raises(BootstrapOwnerError, match="не найден"):
 		bootstrap_owner("missing", engine)
@@ -93,6 +95,6 @@ def test_bootstrap_owner_cli_is_one_time_and_rejects_unknown_user(tmp_path, monk
 		assert connection.scalar(text("SELECT COUNT(*) FROM users WHERE role = 'owner'")) == 1
 	with pytest.raises(IntegrityError):
 		with engine.begin() as connection:
-			connection.execute(text("UPDATE users SET role = 'owner' WHERE id = 'second'"))
+			connection.execute(text("UPDATE users SET role = 'owner' WHERE id = '10000000-0000-4000-8000-000000000002'"))
 
 	engine.dispose()

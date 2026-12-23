@@ -175,6 +175,7 @@ def test_create_role_change_audits_is_idempotent(tmp_path):
 	columns = {column["name"] for column in inspect(engine).get_columns("role_change_audits")}
 	assert columns == {
 		"id", "actor_user_id", "target_user_id", "old_role", "new_role", "created_at", "correlation_id",
+		"diagnostic_correlation_id", "request_id", "instance_id", "diagnostic_schema_version",
 	}
 
 
@@ -198,9 +199,11 @@ def test_create_observability_events_is_idempotent(tmp_path):
 		"id", "user_id", "conversation_id", "correlation_id", "purpose", "task_type", "provider",
 		"model", "prompt_version", "reasoning_effort", "status", "input_tokens", "output_tokens",
 		"cached_tokens", "total_tokens", "latency_ms", "estimated_cost_usd", "created_at",
+		"diagnostic_correlation_id", "request_id", "generation_run_id",
 	}
 	assert {column["name"] for column in inspector.get_columns("activity_events")} == {
 		"id", "user_id", "event_type", "resource_type", "resource_id", "status", "correlation_id", "created_at",
+		"diagnostic_correlation_id", "request_id", "generation_run_id", "diagnostic_schema_version", "diagnostic_envelope", "recorded_at",
 	}
 	assert {index["name"] for index in inspector.get_indexes("ai_usage_events")} >= {
 		"ix_ai_usage_events_user_created", "ix_ai_usage_events_model_created",
@@ -230,6 +233,7 @@ def test_create_generation_runs_is_idempotent(tmp_path):
 		"id", "user_id", "conversation_id", "branch_anchor_message_id", "assistant_message_id",
 		"idempotency_key", "correlation_id", "provider", "model", "status", "error_code",
 		"created_at", "updated_at", "started_at", "finished_at",
+		"diagnostic_correlation_id", "origin_request_id", "origin_instance_id",
 	}
 	assert {index["name"] for index in inspector.get_indexes("generation_runs")} >= {
 		"ix_generation_runs_user_status_updated",

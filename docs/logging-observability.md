@@ -1,8 +1,10 @@
-# Logging & Observability — LOG.0–LOG.6
+# Logging & Observability — LOG.0–LOG.7
 
 ## Статус и границы
 
-Текущий этап: LOG.6, retention, ротация, ограничение места и мониторинг обслуживания журналов.
+LOG.7 завершён с вердиктом **GO для объединения с main**. Полный протокол:
+[logging-final-acceptance.md](logging-final-acceptance.md). Это не допуск реальных пользователей;
+реальное развёртывание остаётся отдельным направлением Production Readiness.
 Исторические разделы ниже сохраняют фактические границы прежних этапов; контракт Timeline
 описан в LOG.4, readers/UI — в LOG.5.1, экспорт и разрешённое исключение для миграции — в LOG.5.2.
 
@@ -1859,3 +1861,17 @@ LOG_MAINTENANCE_STALE после max(900s, 3×interval) без успешног�
 остаются его задачей. Эксплуатационные ограничения: soft quota, best-effort JSONL, finite read window,
 нельзя прервать зависший kernel IO, нет отдельного agent/error файла, usage retention отложен.
 Применены skill-router, Software Architecture, TDD и Verification Before Completion.
+
+## LOG.7 — итоговая комплексная приёмка
+
+Проверен application HEAD `2cfa8840a6087ede66137e19083f31886cd1effa`. Вердикт **GO**, Critical/High
+в проверенном объёме не обнаружены. Полный backend: 1100 passed, 2 SQLite skips; frontend: 265 passed;
+PG/S3: 72 passed; PG Logging: 46 passed. Наборы пересекаются; дополнительные boundary/browser/live
+probes и условия окружения приведены в [финальном протоколе](logging-final-acceptance.md).
+
+В рамках приёмки исправлены только test isolation/schema/UUID fixtures, добавлены test-only configs
+и воспроизводимые harnesses; продуктовый код, схемы/retention/API не менялись. Измеренный overhead
+не скрывается: stress p95 до +42.9% относительно main, default read-only control +3.9% при 15 сессиях;
+профили не являются production SLO. Закрытая Alpha всё ещё требует реального host/TLS/IAM/offsite/
+providers/budgets/notifications review. Неизвестные стоимости и finite/lossy история остаются такими.
+LOG.8, merge и deployment не выполнялись.

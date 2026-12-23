@@ -121,6 +121,11 @@ def test_analytics_scopes_nulls_pagination_filters_and_read_only(client, monkeyp
         for suffix in ['usage/events','activity']:
             assert client.get('/api/profile/'+suffix, params={'userId':uid}).json()['total'] == 0
         assert client.get('/api/profile/security', params={'userId':uid}).json()['account']['id'] == actor
+        if role == UserRole.OWNER:
+            from app.core.models import User
+            with SessionLocal() as db:
+                db.get(User, actor).role = UserRole.USER
+                db.commit()
     with SessionLocal() as db:
         for cls, rows in before.items():
             assert [tuple(row) for row in db.execute(select(cls.__table__).order_by(cls.id))] == rows
