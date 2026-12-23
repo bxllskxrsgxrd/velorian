@@ -26,8 +26,8 @@ export function AdminGenerationsPage() {
 	return <AdminShell section="generations" title="Генерации" description="Состояние запусков и зарегистрированное использование AI">
 		<div className="profile-analytics admin-analytics observability">
 			<div className="profile-analytics__filters">
-				<CustomSelect value={filters.period} options={PROFILE_PERIOD_OPTIONS} ariaLabel="Период" onChange={(period) => change({ period: period as GenerationFilters['period'] })} />
 				{(['userId', 'provider', 'model'] as const).map((key) => <label key={key}>{({ userId: 'ID пользователя', provider: 'Провайдер', model: 'Модель' })[key]}<input value={filters[key] ?? ''} maxLength={key === 'model' ? 160 : 36} onChange={(e) => change({ [key]: e.target.value })} /></label>)}
+				<CustomSelect value={filters.period} options={PROFILE_PERIOD_OPTIONS} ariaLabel="Период" onChange={(period) => change({ period: period as GenerationFilters['period'] })} />
 				<CustomSelect value={filters.status ?? ''} options={[{ value: '', label: 'Все статусы' }, ...Object.entries(RUN_LABELS).map(([value, label]) => ({ value, label }))]} ariaLabel="Статус генерации" onChange={(status) => change({ status: status as RunStatus | '' })} />
 			</div>
 			<div className="profile-analytics__toolbar"><Button variant="outline" onClick={() => setReload((n) => n + 1)}>Обновить</Button></div>
@@ -64,8 +64,8 @@ export function AdminAgentActivityPage() {
 	return <AdminShell section="agent" title="Действия агента" description="Context Builder, Memory, RAG и этапы AI-вызовов">
 		<div className="profile-analytics admin-analytics observability">
 			<div className="profile-analytics__filters">
-				<CustomSelect value={filters.period} options={PROFILE_PERIOD_OPTIONS} ariaLabel="Период" onChange={(period) => change({ period: period as AgentFilters['period'] })} />
 				<label>ID пользователя<input value={filters.userId ?? ''} maxLength={36} onChange={(e) => change({ userId: e.target.value })} /></label>
+				<CustomSelect value={filters.period} options={PROFILE_PERIOD_OPTIONS} ariaLabel="Период" onChange={(period) => change({ period: period as AgentFilters['period'] })} />
 				<CustomSelect value={filters.eventType ?? ''} options={[{ value: '', label: 'Все события' }, ...Object.entries(DIAGNOSTIC_LABELS).filter(([key]) => !key.includes('.')).map(([value, label]) => ({ value, label }))]} ariaLabel="Тип события" onChange={(eventType) => change({ eventType })} />
 				<CustomSelect value={filters.status ?? ''} options={[{ value: '', label: 'Все статусы' }, ...['started', 'success', 'error', 'cancelled', 'skipped'].map((value) => ({ value, label: ({ started: 'Начато', success: 'Успешно', error: 'Ошибка', cancelled: 'Отменено', skipped: 'Пропущено' })[value]! }))]} ariaLabel="Статус события" onChange={(status) => change({ status })} />
 			</div>
@@ -90,8 +90,8 @@ export function AdminSecurityPage() {
 	return <AdminShell section="security" title="Безопасность" description="Канонический аудит безопасности и изменений ролей">
 		<div className="profile-analytics admin-analytics observability">
 			<div className="profile-analytics__filters">
-				<CustomSelect value={filters.period} options={PROFILE_PERIOD_OPTIONS} ariaLabel="Период" onChange={(period) => change({ period: period as SecurityFilters['period'] })} />
 				{(['actorUserId', 'subjectUserId'] as const).map((key) => <label key={key}>{key === 'actorUserId' ? 'ID исполнителя' : 'ID субъекта'}<input value={filters[key] ?? ''} maxLength={36} onChange={(e) => change({ [key]: e.target.value })} /></label>)}
+				<CustomSelect value={filters.period} options={PROFILE_PERIOD_OPTIONS} ariaLabel="Период" onChange={(period) => change({ period: period as SecurityFilters['period'] })} />
 				<CustomSelect value={filters.eventType ?? ''} options={[{ value: '', label: 'Все события' }, ...Object.entries(DIAGNOSTIC_LABELS).filter(([key]) => key.startsWith('security.') || key === 'admin.role_changed').map(([value, label]) => ({ value, label }))]} ariaLabel="Тип события" onChange={(eventType) => change({ eventType })} />
 				<CustomSelect value={filters.status ?? ''} options={[{ value: '', label: 'Все статусы' }, { value: 'success', label: 'Успешно' }, { value: 'denied', label: 'Отказ' }]} ariaLabel="Статус события" onChange={(status) => change({ status })} />
 			</div>

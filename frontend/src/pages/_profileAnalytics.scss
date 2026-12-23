@@ -1,7 +1,14 @@
 .profile-analytics {
+	--analytics-control-height: 40px;
+	--analytics-control-padding-y: 9px;
 	display: grid;
 	gap: 22px;
 	padding-top: 4px;
+}
+
+:root[data-compact='true'] .profile-analytics {
+	--analytics-control-height: 36px;
+	--analytics-control-padding-y: 7px;
 }
 
 .profile-analytics__toolbar {
@@ -9,12 +16,17 @@
 	justify-content: flex-end;
 }
 
-.profile-analytics__toolbar label {
+.profile-analytics__toolbar label,
+.profile-analytics__filters label {
 	display: grid;
 	gap: 6px;
-	width: min(190px, 100%);
+	min-width: 0;
 	color: var(--color-text-secondary);
 	font-size: 12px;
+}
+
+.profile-analytics__toolbar label {
+	width: min(190px, 100%);
 }
 
 .profile-analytics__stats {
@@ -37,24 +49,30 @@
 
 .profile-analytics__filters {
 	display: grid;
-	grid-template-columns: repeat(3, minmax(0, 1fr));
+	grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+	align-items: end;
 	gap: 10px;
 }
 
-.profile-analytics__filters--activity {
-	grid-template-columns: repeat(2, minmax(0, 260px));
-}
-
+.profile-analytics__filters input,
 .profile-analytics .custom-select__trigger {
-	min-height: 40px;
-	padding: 9px 11px;
+	width: 100%;
+	min-width: 0;
+	height: var(--analytics-control-height);
+	min-height: var(--analytics-control-height);
+	padding: var(--analytics-control-padding-y) 11px;
 	border: 1px solid var(--color-border);
 	border-radius: 10px;
 	color: var(--color-text-primary);
 	background: color-mix(in srgb, var(--color-bg-canvas) 45%, transparent);
+	font: inherit;
+	font-size: 12px;
+	line-height: 18px;
 }
 
+.profile-analytics__filters input:focus-visible,
 .profile-analytics .custom-select__trigger:focus-visible {
+	outline: none;
 	box-shadow: var(--focus-ring);
 }
 
@@ -173,14 +191,12 @@
 		justify-content: stretch;
 	}
 
-	.profile-analytics__toolbar label,
-	.profile-analytics__filters--activity {
+	.profile-analytics__toolbar label {
 		width: 100%;
 	}
 
 	.profile-analytics__stats,
 	.profile-analytics__filters,
-	.profile-analytics__filters--activity,
 	.profile-analytics__account-grid {
 		grid-template-columns: minmax(0, 1fr);
 	}

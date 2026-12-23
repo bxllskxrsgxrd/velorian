@@ -38,7 +38,7 @@ export function ProfileActivityPage() {
 	return (
 		<ProfileShell section="activity" title="Активность" description="История значимых действий в вашей учётной записи">
 			<div className="profile-analytics">
-				<div className="profile-analytics__filters profile-analytics__filters--activity">
+				<div className="profile-analytics__filters">
 					<CustomSelect
 						value={period}
 						options={PROFILE_PERIOD_OPTIONS}

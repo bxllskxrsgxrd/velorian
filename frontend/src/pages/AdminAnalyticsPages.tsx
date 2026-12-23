@@ -81,8 +81,8 @@ function UsageView({ userId }: { userId?: string }) {
 		<div className="profile-analytics admin-analytics">
 			{userId && <p><Link to="/admin/usage">Общая аналитика</Link>{' · '}<Link to={`/admin/users/${encodeURIComponent(userId)}/activity`}>Активность пользователя</Link></p>}
 			<div className="profile-analytics__filters">
-				<CustomSelect value={period} options={PROFILE_PERIOD_OPTIONS} onChange={(value) => changeFilter((next) => setPeriod(next as ProfilePeriod), value)} ariaLabel="Период статистики" />
 				{([[provider, setProvider, 'Провайдер'], [model, setModel, 'Модель'], [purpose, setPurpose, 'Тип запроса']] as const).map(([value, setter, label]) => <label key={label}>{label}<input aria-label={label} value={value} onChange={(e) => changeFilter(setter, e.target.value)} /></label>)}
+				<CustomSelect value={period} options={PROFILE_PERIOD_OPTIONS} onChange={(value) => changeFilter((next) => setPeriod(next as ProfilePeriod), value)} ariaLabel="Период статистики" />
 				<CustomSelect value={status} options={STATUS_OPTIONS} onChange={(value) => changeFilter((next) => setStatus(next as UsageStatus | ''), value)} ariaLabel="Фильтр по статусу" />
 			</div>
 			<ViewState state={summary} retry={() => setReload((n) => n + 1)}>{(data) => <>
